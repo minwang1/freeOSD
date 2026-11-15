@@ -65,6 +65,15 @@ dotnet build .\MonitorControl.sln --no-restore -m:1 -v:minimal
 dotnet run --project .\src\MonitorControl.App\MonitorControl.App.csproj
 ```
 
+When building from a Codex sandbox on Windows, the sandbox may mark generated executables with a low-integrity label. To build an executable without that label, set `BaseOutputPath` to a writable directory outside the sandbox worktree:
+
+```powershell
+$buildRoot = 'C:\Build\freeOSD\' # Choose a writable path outside the sandbox worktree.
+dotnet build .\src\MonitorControl.App\MonitorControl.App.csproj --no-restore -m:1 -v:minimal -p:BaseOutputPath=$buildRoot
+```
+
+The app executable is written under `Debug\net10.0` or `Release\net10.0` beneath `$buildRoot`, depending on the selected configuration.
+
 Run the hardware-independent Core checks:
 
 ```powershell
