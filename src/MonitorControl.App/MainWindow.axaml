@@ -235,12 +235,27 @@
                             <Grid ColumnDefinitions="230,*" ColumnSpacing="14" IsVisible="{Binding HasProfilesOrEditing}">
                                 <StackPanel Spacing="8">
                                     <TextBlock Text="{loc:Loc '已保存预设'}" FontWeight="SemiBold" />
-                                    <ListBox ItemsSource="{Binding Profiles}" SelectedItem="{Binding SelectedProfile, Mode=TwoWay}" IsEnabled="{Binding CanChangeProfileSelection}" MaxHeight="340">
+                                    <!-- 预设列表与右侧设置项列表共用 soft-select-list：选中行使用柔和的强调色背景，
+                                         避免窗口级 AccentStrong 背景让预设名称和数量文字难以辨认。 -->
+                                    <ListBox ItemsSource="{Binding Profiles}" Classes="soft-select-list" SelectedItem="{Binding SelectedProfile, Mode=TwoWay}"
+                                             IsEnabled="{Binding CanChangeProfileSelection}" MaxHeight="340">
+                                        <ListBox.Styles>
+                                            <Style Selector="ListBox.soft-select-list ListBoxItem:selected /template/ ContentPresenter">
+                                                <Setter Property="Background" Value="{arc:ArcDesignTokenResource AccentSubtle}" />
+                                                <Setter Property="Foreground" Value="{arc:ArcDesignTokenResource Foreground}" />
+                                            </Style>
+                                            <Style Selector="ListBox.soft-select-list TextBlock.preset-item-count">
+                                                <Setter Property="Foreground" Value="{arc:ArcDesignTokenResource TextSecondary}" />
+                                            </Style>
+                                            <Style Selector="ListBox.soft-select-list ListBoxItem:selected TextBlock.preset-item-count">
+                                                <Setter Property="Foreground" Value="{arc:ArcDesignTokenResource Foreground}" />
+                                            </Style>
+                                        </ListBox.Styles>
                                         <ListBox.ItemTemplate>
                                             <DataTemplate x:DataType="core:MonitorProfile">
                                                 <StackPanel Spacing="3" Margin="4">
                                                     <TextBlock Text="{Binding Name}" FontWeight="SemiBold" />
-                                                    <TextBlock Text="{Binding SettingCount, StringFormat='{}{0} 个设置项'}" Foreground="{arc:ArcDesignTokenResource TextSecondary}" FontSize="12" />
+                                                    <TextBlock Classes="preset-item-count" Text="{Binding SettingCount, StringFormat='{}{0} 个设置项'}" FontSize="12" />
                                                 </StackPanel>
                                             </DataTemplate>
                                         </ListBox.ItemTemplate>
@@ -264,7 +279,14 @@
                                             <TextBlock Grid.Column="1" Text="{loc:Loc '保存值'}" Foreground="{arc:ArcDesignTokenResource TextSecondary}" />
                                             <TextBlock Grid.Column="2" Text="{loc:Loc '启用'}" HorizontalAlignment="Right" Foreground="{arc:ArcDesignTokenResource TextSecondary}" />
                                         </Grid>
-                                        <ListBox ItemsSource="{Binding ProfileSettingItems}" SelectedItem="{Binding SelectedProfileSetting, Mode=TwoWay}" MaxHeight="250">
+                                        <ListBox ItemsSource="{Binding ProfileSettingItems}" Classes="soft-select-list" SelectedItem="{Binding SelectedProfileSetting, Mode=TwoWay}" MaxHeight="250">
+                                            <ListBox.Styles>
+                                                <!-- 与左侧“已保存预设”列表使用同一组主题 token，保证两列选中行颜色一致。 -->
+                                                <Style Selector="ListBox.soft-select-list ListBoxItem:selected /template/ ContentPresenter">
+                                                    <Setter Property="Background" Value="{arc:ArcDesignTokenResource AccentSubtle}" />
+                                                    <Setter Property="Foreground" Value="{arc:ArcDesignTokenResource Foreground}" />
+                                                </Style>
+                                            </ListBox.Styles>
                                             <ListBox.ItemTemplate>
                                                 <DataTemplate x:DataType="vm:ProfileSettingItemViewModel">
                                                     <Grid ColumnDefinitions="*,180,Auto" ColumnSpacing="8" Margin="0,4">
