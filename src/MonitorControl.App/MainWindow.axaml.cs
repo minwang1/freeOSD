@@ -76,6 +76,8 @@ public partial class MainWindow : Window
         _viewModel.PickDisplayColorProfileFileAsync = PickDisplayColorProfileFileAsync;
         _viewModel.PromptRgbProfileFileNameAsync = PromptRgbProfileFileNameAsync;
         _viewModel.ConfirmGeneratedRgbProfileDeletionAsync = ConfirmGeneratedRgbProfileDeletionAsync;
+        _viewModel.ResolveUnsavedProfileEditsAsync = PromptUnsavedProfileEditsAsync;
+        _viewModel.ConfirmDiscardProfileEditsAsync = ConfirmDiscardProfileEditsAsync;
         DataContext = _viewModel;
         ConfigureAppearancePickers(appearanceMode, accentColor, language);
         if (this.FindControl<TextBlock>("VersionText") is { } versionText)
@@ -85,6 +87,14 @@ public partial class MainWindow : Window
         Closing += SaveWindowSettings;
         Closing += CloseToTray;
         Closed += OnClosed;
+        PropertyChanged += (_, change) =>
+        {
+            if (change.Property == Window.WindowStateProperty && WindowState == WindowState.Minimized && TrayAvailable)
+            {
+                ShowInTaskbar = false;
+                Hide();
+            }
+        };
     }
 
     private void ConfigureAppearancePickers(AppearanceMode appearanceMode, AccentColor accentColor, UiLanguage language)
@@ -340,28 +350,104 @@ public partial class MainWindow : Window
             _viewModel.PickDisplayColorProfileFileAsync = null;
             _viewModel.PromptRgbProfileFileNameAsync = null;
             _viewModel.ConfirmGeneratedRgbProfileDeletionAsync = null;
+            _viewModel.ResolveUnsavedProfileEditsAsync = null;
+            _viewModel.ConfirmDiscardProfileEditsAsync = null;
             _viewModel.Dispose();
         }
     }
 
-    private void OnControlTabClick(object? sender, Avalonia.Interactivity.RoutedEventArgs eventArgs)
+    private async Task<string?> PromptUnsavedProfileEditsAsync()
     {
-        if (_viewModel is not null) _viewModel.IsControlTab = true;
+        var message = new TextBlock
+        {
+            Text = T("有未保存的预设修改。要保存、放弃还是继续编辑？"),
+            TextWrapping = Avalonia.Media.TextWrapping.Wrap,
+            Margin = new Avalonia.Thickness(20, 18, 20, 12)
+        };
+        var stayButton = new ArcButton { Content = T("继续编辑"), MinWidth = 100, Variant = TKCode.Arc.ButtonVariant.Secondary, Size = TKCode.Arc.ControlSize.Small };
+        var discardButton = new ArcButton { Content = T("放弃修改"), MinWidth = 100, Variant = TKCode.Arc.ButtonVariant.Secondary, Size = TKCode.Arc.ControlSize.Small };
+        var saveButton = new ArcButton { Content = T("保存修改"), MinWidth = 100, Variant = TKCode.Arc.ButtonVariant.Primary, Size = TKCode.Arc.ControlSize.Small };
+        var buttons = new StackPanel
+        {
+            Orientation = Avalonia.Layout.Orientation.Horizontal,
+            HorizontalAlignment = Avalonia.Layout.HorizontalAlignment.Right,
+            Spacing = 10,
+            Margin = new Avalonia.Thickness(20, 8, 20, 16),
+            Children = { stayButton, discardButton, saveButton }
+        };
+        var dialog = new Window
+        {
+            Title = T("未保存的预设修改"),
+            Width = 520,
+            Height = 190,
+            MinWidth = 520,
+            MinHeight = 190,
+            MaxWidth = 520,
+            MaxHeight = 190,
+            WindowStartupLocation = WindowStartupLocation.CenterOwner,
+            CanResize = false,
+            Content = new StackPanel { Spacing = 8, Children = { message, buttons } }
+        };
+        stayButton.Click += (_, _) => dialog.Close("stay");
+        discardButton.Click += (_, _) => dialog.Close("discard");
+        saveButton.Click += (_, _) => dialog.Close("save");
+        return await dialog.ShowDialog<string?>(this);
     }
 
-    private void OnColorManagementTabClick(object? sender, Avalonia.Interactivity.RoutedEventArgs eventArgs)
+    private async Task<bool> ConfirmDiscardProfileEditsAsync()
     {
-        if (_viewModel is not null) _viewModel.IsColorManagementTab = true;
+        var message = new TextBlock
+        {
+            Text = T("放弃对预设所做的未保存修改吗？"),
+            TextWrapping = Avalonia.Media.TextWrapping.Wrap,
+            Margin = new Avalonia.Thickness(20, 18, 20, 12)
+        };
+        var cancelButton = new ArcButton { Content = T("继续编辑"), MinWidth = 100, Variant = TKCode.Arc.ButtonVariant.Secondary, Size = TKCode.Arc.ControlSize.Small };
+        var discardButton = new ArcButton { Content = T("放弃修改"), MinWidth = 100, Variant = TKCode.Arc.ButtonVariant.Danger, Size = TKCode.Arc.ControlSize.Small };
+        var buttons = new StackPanel
+        {
+            Orientation = Avalonia.Layout.Orientation.Horizontal,
+            HorizontalAlignment = Avalonia.Layout.HorizontalAlignment.Right,
+            Spacing = 10,
+            Margin = new Avalonia.Thickness(20, 8, 20, 16),
+            Children = { cancelButton, discardButton }
+        };
+        var dialog = new Window
+        {
+            Title = T("放弃预设修改"),
+            Width = 520,
+            Height = 190,
+            MinWidth = 520,
+            MinHeight = 190,
+            MaxWidth = 520,
+            MaxHeight = 190,
+            WindowStartupLocation = WindowStartupLocation.CenterOwner,
+            CanResize = false,
+            Content = new StackPanel { Spacing = 8, Children = { message, buttons } }
+        };
+        cancelButton.Click += (_, _) => dialog.Close(false);
+        discardButton.Click += (_, _) => dialog.Close(true);
+        return await dialog.ShowDialog<bool>(this);
     }
 
-    private void OnProfilesTabClick(object? sender, Avalonia.Interactivity.RoutedEventArgs eventArgs)
+    private async void OnControlTabClick(object? sender, Avalonia.Interactivity.RoutedEventArgs eventArgs)
     {
-        if (_viewModel is not null) _viewModel.IsProfilesTab = true;
+        if (_viewModel is not null && await _viewModel.PrepareForLeavingProfileEditorAsync()) _viewModel.IsControlTab = true;
     }
 
-    private void OnSettingsTabClick(object? sender, Avalonia.Interactivity.RoutedEventArgs eventArgs)
+    private async void OnColorManagementTabClick(object? sender, Avalonia.Interactivity.RoutedEventArgs eventArgs)
     {
-        if (_viewModel is not null) _viewModel.IsSettingsTab = true;
+        if (_viewModel is not null && await _viewModel.PrepareForLeavingProfileEditorAsync()) _viewModel.IsColorManagementTab = true;
+    }
+
+    private async void OnProfilesTabClick(object? sender, Avalonia.Interactivity.RoutedEventArgs eventArgs)
+    {
+        if (_viewModel is not null && await _viewModel.PrepareForLeavingProfileEditorAsync()) _viewModel.IsProfilesTab = true;
+    }
+
+    private async void OnSettingsTabClick(object? sender, Avalonia.Interactivity.RoutedEventArgs eventArgs)
+    {
+        if (_viewModel is not null && await _viewModel.PrepareForLeavingProfileEditorAsync()) _viewModel.IsSettingsTab = true;
     }
 
     private async Task<(string? ExecutablePath, string? ProfileName)?> AddAutomationRuleDialogAsync(

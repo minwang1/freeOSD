@@ -167,10 +167,9 @@ public sealed partial class ControlViewModel : ObservableObject
         0x16 => ("红色增益", 0, []),
         0x18 => ("绿色增益", 0, []),
         0x1A => ("蓝色增益", 0, []),
-        0x14 => ("色彩预设", 0,
+        0x14 => ("色温", 0,
         [
-            new(0x01, "sRGB"), new(0x04, "5000 K"), new(0x05, "6500 K"),
-            new(0x06, "7500 K"), new(0x08, "9300 K"), new(0x0B, "用户 1"), new(0x0C, "用户 2")
+            new(0x04, "5000 K"), new(0x05, "6500 K"), new(0x06, "7500 K"), new(0x08, "9300 K")
         ]),
         0x60 => ("输入源", 0,
         [

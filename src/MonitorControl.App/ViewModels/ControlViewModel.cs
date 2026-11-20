@@ -65,9 +65,13 @@ public sealed partial class ControlViewModel : ObservableObject
     private bool _loginStartupEnabled;
     private string _loginStartupStatus = "";
     private MonitorProfile? _selectedProfile;
+    private MonitorProfile? _draftProfile;
+    private bool _isEditingProfile;
+    private string _draftProfileName = "";
+    private bool _isConfirmingProfileDelete;
+    private ProfileSettingItemViewModel? _selectedProfileSetting;
     private bool _isLoadingProfiles;
     private bool _isAutomationEnabled;
-    private bool _isDisplayModeAutomationEnabled;
     private string _automationStatus = "";
     private ApplicationProfileRule? _selectedAutomationRule;
     private MonitorProfile? _defaultAutomationProfile;
@@ -123,9 +127,14 @@ public sealed partial class ControlViewModel : ObservableObject
         RetryRefreshRateRestoreCommand = new AsyncCommand(RetryRefreshRateRestoreAsync,
             () => _restoreFailureTrialId is not null);
         ToggleHdrCommand = new AsyncCommand(ToggleHdrAsync, () => IsHdrSupported && SelectedMonitor is not null);
-        SaveProfileCommand = new AsyncCommand(SaveProfileAsync, () => SelectedMonitor is not null && !string.IsNullOrWhiteSpace(ProfileName));
-        ApplyProfileCommand = new AsyncCommand(ApplyProfileAsync, () => SelectedMonitor is not null && SelectedProfile is not null && !IsLoading);
-        DeleteProfileCommand = new AsyncCommand(DeleteProfileAsync, () => SelectedProfile is not null);
+        SaveProfileCommand = new AsyncCommand(SaveProfileAsync, () => SelectedMonitor is not null && !string.IsNullOrWhiteSpace(ProfileName) && !IsEditingProfile);
+        ApplyProfileCommand = new AsyncCommand(ApplyProfileAsync, () => SelectedMonitor is not null && SelectedProfile is not null && !IsLoading && !IsEditingProfile);
+        DeleteProfileCommand = new AsyncCommand(RequestDeleteProfileAsync, () => SelectedProfile is not null && !IsEditingProfile && !IsConfirmingProfileDelete);
+        ConfirmDeleteProfileCommand = new AsyncCommand(DeleteProfileAsync, () => SelectedProfile is not null && IsConfirmingProfileDelete);
+        CancelDeleteProfileCommand = new AsyncCommand(() => { IsConfirmingProfileDelete = false; return Task.CompletedTask; });
+        EditProfileCommand = new AsyncCommand(BeginEditProfileAsync, () => SelectedProfile is not null && SelectedMonitor is not null && !IsEditingProfile);
+        SaveProfileEditsCommand = new AsyncCommand(SaveProfileEditsAsync, () => IsEditingProfile && !string.IsNullOrWhiteSpace(DraftProfileName));
+        CancelProfileEditsCommand = new AsyncCommand(CancelProfileEditsAsync, () => IsEditingProfile);
         AddAutomationRuleCommand = new AsyncCommand(AddAutomationRuleAsync, CanAddAutomationRule);
         RemoveAutomationRuleCommand = new AsyncCommand(RemoveAutomationRuleAsync, () => SelectedAutomationRule is not null);
         RefreshDisplayColorProfilesCommand = new AsyncCommand(LoadDisplayColorProfilesAsync, () => _displayColorProfileService?.IsSupported == true && SelectedMonitor is not null);
@@ -171,11 +180,80 @@ public sealed partial class ControlViewModel : ObservableObject
     }
     public string HdrStatus { get => Localize(_hdrStatus); private set => SetField(ref _hdrStatus, value); }
     public ObservableCollection<MonitorProfile> Profiles { get; } = [];
+    public ObservableCollection<ProfileSettingItemViewModel> ProfileSettingItems { get; } = [];
+    public ObservableCollection<DisplayMode> AvailableProfileDisplayModes { get; } = [];
+    public ProfileSettingItemViewModel? SelectedProfileSetting
+    {
+        get => _selectedProfileSetting;
+        set => SetField(ref _selectedProfileSetting, value);
+    }
+    public bool IsEditingProfile
+    {
+        get => _isEditingProfile;
+        private set
+        {
+            if (!SetField(ref _isEditingProfile, value)) return;
+            if (SaveProfileEditsCommand is AsyncCommand save) save.RaiseCanExecuteChanged();
+            if (CancelProfileEditsCommand is AsyncCommand cancel) cancel.RaiseCanExecuteChanged();
+            if (EditProfileCommand is AsyncCommand edit) edit.RaiseCanExecuteChanged();
+            OnPropertyChanged(nameof(CanEditProfiles));
+            OnPropertyChanged(nameof(CanChangeProfileSelection));
+            OnPropertyChanged(nameof(CanChangeMonitorSelection));
+            OnPropertyChanged(nameof(IsNotEditingProfile));
+            OnPropertyChanged(nameof(HasProfileDetail));
+            OnPropertyChanged(nameof(HasProfilesOrEditing));
+            OnPropertyChanged(nameof(IsNotEditingOrConfirmingDelete));
+            OnPropertyChanged(nameof(CanChangeProfileSelection));
+            OnPropertyChanged(nameof(CanChangeMonitorSelection));
+            RaiseProfileCommands();
+        }
+    }
+    public bool IsConfirmingProfileDelete
+    {
+        get => _isConfirmingProfileDelete;
+        private set
+        {
+            if (!SetField(ref _isConfirmingProfileDelete, value)) return;
+            if (DeleteProfileCommand is AsyncCommand request) request.RaiseCanExecuteChanged();
+            if (ConfirmDeleteProfileCommand is AsyncCommand confirm) confirm.RaiseCanExecuteChanged();
+            OnPropertyChanged(nameof(IsNotEditingOrConfirmingDelete));
+        }
+    }
+    public bool CanEditProfiles => IsEditingProfile;
+    public bool CanChangeProfileSelection => !IsEditingProfile && !IsConfirmingProfileDelete;
+    public bool CanChangeMonitorSelection => HasMonitors && CanChangeProfileSelection;
+    public bool IsNotEditingProfile => !IsEditingProfile;
+    public bool IsNotEditingOrConfirmingDelete => !IsEditingProfile && !IsConfirmingProfileDelete;
+    public bool HasProfileDetail => HasSelectedProfile || IsEditingProfile;
+    public bool HasProfilesOrEditing => HasProfiles || IsEditingProfile;
+    public async Task<bool> PrepareForLeavingProfileEditorAsync()
+    {
+        if (!IsEditingProfile) return true;
+        if (ResolveUnsavedProfileEditsAsync is null) return false;
+        var choice = await ResolveUnsavedProfileEditsAsync();
+        if (choice == "save")
+        {
+            await SaveProfileEditsAsync();
+            return !IsEditingProfile;
+        }
+        if (choice == "discard")
+        {
+            await DiscardProfileEditsAsync();
+            return true;
+        }
+        return false;
+    }
+    public string DraftProfileName { get => _draftProfileName; set { if (SetField(ref _draftProfileName, value) && SaveProfileEditsCommand is AsyncCommand command) command.RaiseCanExecuteChanged(); } }
     public bool HasProfiles => Profiles.Count > 0;
     public bool HasNoProfiles => Profiles.Count == 0;
     public ICommand SaveProfileCommand { get; }
     public ICommand ApplyProfileCommand { get; }
     public ICommand DeleteProfileCommand { get; }
+    public ICommand ConfirmDeleteProfileCommand { get; }
+    public ICommand CancelDeleteProfileCommand { get; }
+    public ICommand EditProfileCommand { get; }
+    public ICommand SaveProfileEditsCommand { get; }
+    public ICommand CancelProfileEditsCommand { get; }
     public ObservableCollection<ApplicationProfileRule> AutomationRules { get; } = [];
     public ICommand AddAutomationRuleCommand { get; }
     public ICommand RemoveAutomationRuleCommand { get; }
@@ -218,6 +296,8 @@ public sealed partial class ControlViewModel : ObservableObject
         SelectedMonitor is not null && SelectedDisplayColorProfile is { IsDefault: false } profile &&
         Path.GetFileName(profile.Path).StartsWith("MonitorControl-RGB-", StringComparison.OrdinalIgnoreCase);
     public Func<string, Task<string?>>? PromptRgbProfileFileNameAsync { get; set; }
+    public Func<Task<string?>>? ResolveUnsavedProfileEditsAsync { get; set; }
+    public Func<Task<bool>>? ConfirmDiscardProfileEditsAsync { get; set; }
     public Func<string, Task<bool>>? ConfirmGeneratedRgbProfileDeletionAsync { get; set; }
     public Func<Task<string?>>? PickDisplayColorProfileFileAsync { get; set; }
     public bool IsAutomationSupported => _foregroundApplicationMonitor is not null;
@@ -230,22 +310,15 @@ public sealed partial class ControlViewModel : ObservableObject
         set
         {
             if (!SetField(ref _isAutomationEnabled, value)) return;
-            OnPropertyChanged(nameof(CanAutomateDisplayModeChanges));
             _ = SetAutomationEnabledAsync(value);
             if (!_isLoadingAutomationSettings) _ = SaveAutomationRulesAsync();
         }
     }
-    public bool IsDisplayModeAutomationEnabled
-    {
-        get => _isDisplayModeAutomationEnabled;
-        set
-        {
-            if (!SetField(ref _isDisplayModeAutomationEnabled, value)) return;
-            if (!_isLoadingAutomationSettings) _ = SaveAutomationRulesAsync();
-        }
-    }
-    public bool CanAutomateDisplayModeChanges => IsAutomationEnabled && SelectedMonitor is not null &&
+    public bool CanAutomateSelectedProfileDisplayMode => IsAutomationSupported && SelectedMonitor is { } monitor &&
+        string.Equals(SelectedProfile?.MonitorIdentity ?? _draftProfile?.MonitorIdentity, monitor.Id.Value, StringComparison.OrdinalIgnoreCase) &&
         _displaySettingsBackend is not null && _refreshRateTrialCoordinator is not null && CanSetResolution && CanSetRefreshRate;
+    public bool HasSelectedProfileDisplayMode => ProfileSettingItems.Any(item => item.Key == "display-mode");
+    public bool HasSelectedProfile => SelectedProfile is not null;
     public string AutomationStatus { get => Localize(_automationStatus); private set => SetField(ref _automationStatus, value); }
     public ApplicationProfileRule? SelectedAutomationRule { get => _selectedAutomationRule; set { if (SetField(ref _selectedAutomationRule, value) && RemoveAutomationRuleCommand is AsyncCommand command) command.RaiseCanExecuteChanged(); } }
     public MonitorProfile? DefaultAutomationProfile
@@ -324,7 +397,7 @@ public sealed partial class ControlViewModel : ObservableObject
     }
     public string LoginStartupStatus { get => Localize(_loginStartupStatus); private set => SetField(ref _loginStartupStatus, value); }
 
-    public MonitorProfile? SelectedProfile { get => _selectedProfile; set { if (SetField(ref _selectedProfile, value)) { RaiseProfileCommands(); RaiseAutomationCommands(); } } }
+    public MonitorProfile? SelectedProfile { get => _selectedProfile; set { if (SetField(ref _selectedProfile, value)) { RaiseProfileCommands(); RaiseAutomationCommands(); OnPropertyChanged(nameof(CanAutomateSelectedProfileDisplayMode)); OnPropertyChanged(nameof(HasSelectedProfileDisplayMode)); OnPropertyChanged(nameof(HasSelectedProfile)); OnPropertyChanged(nameof(HasProfileDetail)); RebuildProfileSettingItems(value); if (EditProfileCommand is AsyncCommand edit) edit.RaiseCanExecuteChanged(); } } }
     public bool IsLoadingProfiles { get => _isLoadingProfiles; private set => SetField(ref _isLoadingProfiles, value); }
 
     public bool HasRefreshRateSection => _displaySettingsBackend is not null;
@@ -352,7 +425,7 @@ public sealed partial class ControlViewModel : ObservableObject
         {
             if (!SetField(ref _canSetRefreshRate, value)) return;
             RaiseRefreshRateCommandState();
-            OnPropertyChanged(nameof(CanAutomateDisplayModeChanges));
+            OnPropertyChanged(nameof(CanAutomateSelectedProfileDisplayMode));
         }
     }
     public DisplayMode? SelectedRefreshRateMode
@@ -381,7 +454,7 @@ public sealed partial class ControlViewModel : ObservableObject
         {
             if (!SetField(ref _canSetResolution, value)) return;
             RaiseRefreshRateCommandState();
-            OnPropertyChanged(nameof(CanAutomateDisplayModeChanges));
+            OnPropertyChanged(nameof(CanAutomateSelectedProfileDisplayMode));
         }
     }
     public string? ResolutionError
@@ -483,8 +556,9 @@ public sealed partial class ControlViewModel : ObservableObject
             var previousDisplayName = GetSelectedDisplayName(_selectedMonitor);
             if (!SetField(ref _selectedMonitor, value)) return;
             RaiseSelectionProperties();
+            OnPropertyChanged(nameof(CanChangeMonitorSelection));
             RaiseProfileCommands();
-            OnPropertyChanged(nameof(CanAutomateDisplayModeChanges));
+            OnPropertyChanged(nameof(CanAutomateSelectedProfileDisplayMode));
             if (ApplyRgbAdjustmentCommand is AsyncCommand rgbCommand) rgbCommand.RaiseCanExecuteChanged();
             var nextDisplayName = GetSelectedDisplayName(value);
             if (!string.Equals(previousDisplayName, nextDisplayName, StringComparison.OrdinalIgnoreCase))
@@ -838,6 +912,7 @@ public sealed partial class ControlViewModel : ObservableObject
             var allModes = uniqueModes.ToArray();
             _availableDisplayModes = allModes;
             _availableDisplayModesMonitorId = monitor.Id.Value;
+            if (SelectedProfile is not null || IsEditingProfile) RebuildProfileSettingItems(SelectedProfile);
             foreach (var mode in allModes
                          .GroupBy(mode => (mode.Width, mode.Height, mode.BitsPerPixel))
                          .Select(group => group.OrderByDescending(mode => mode.IsCurrent).First())

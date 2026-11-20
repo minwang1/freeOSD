@@ -37,6 +37,10 @@
             <Setter Property="Foreground" Value="{arc:ArcDesignTokenResource AccentStrong}" />
             <Setter Property="FontWeight" Value="SemiBold" />
         </Style>
+        <Style Selector="ListBoxItem:selected /template/ ContentPresenter">
+            <Setter Property="Background" Value="{arc:ArcDesignTokenResource AccentStrong}" />
+            <Setter Property="Foreground" Value="White" />
+        </Style>
     </Window.Styles>
     <Grid RowDefinitions="Auto,*,Auto" Background="{arc:ArcDesignTokenResource Background}">
         <Border Grid.Row="0" Background="{arc:ArcDesignTokenResource Surface}" Padding="20,14" BorderBrush="{arc:ArcDesignTokenResource BorderSubtle}" BorderThickness="0,0,0,1"
@@ -47,7 +51,7 @@
                 <arc:Combobox Grid.Row="1" Grid.Column="1" MinWidth="240" Classes="field-picker"
                           ItemsSource="{Binding Monitors}"
                           SelectedItem="{Binding SelectedMonitor, Mode=TwoWay}"
-                          IsEnabled="{Binding HasMonitors}">
+                          IsEnabled="{Binding CanChangeMonitorSelection}">
                     <arc:Combobox.ItemTemplate>
                         <DataTemplate x:DataType="core:MonitorDescriptor">
                             <TextBlock Text="{Binding Name}" />
@@ -58,7 +62,7 @@
                     <Ellipse Width="8" Height="8" Fill="{arc:ArcDesignTokenResource AccentStrong}" VerticalAlignment="Center" IsVisible="{Binding IsConnected}" />
                     <TextBlock Text="{Binding ConnectionStatus}" VerticalAlignment="Center" Foreground="{arc:ArcDesignTokenResource TextSecondary}" />
                 </StackPanel>
-                <arc:Button Grid.Row="1" Grid.Column="3" Classes="field-action" Content="{loc:Loc Header.Rescan}" Command="{Binding RescanCommand}" Variant="Secondary" />
+                <arc:Button Grid.Row="1" Grid.Column="3" Classes="field-action" Content="{loc:Loc Header.Rescan}" Command="{Binding RescanCommand}" IsEnabled="{Binding CanChangeProfileSelection}" Variant="Secondary" />
             </Grid>
         </Border>
 
@@ -99,7 +103,7 @@
                         </StackPanel>
                     </Border>
 
-                    <Border IsVisible="{Binding HasMonitors}" Background="{arc:ArcDesignTokenResource Surface}" BorderBrush="{arc:ArcDesignTokenResource BorderSubtle}" BorderThickness="1" CornerRadius="{arc:ArcDesignTokenResource RadiusPanel}" Padding="22">
+                    <Border Background="{arc:ArcDesignTokenResource Surface}" BorderBrush="{arc:ArcDesignTokenResource BorderSubtle}" BorderThickness="1" CornerRadius="{arc:ArcDesignTokenResource RadiusPanel}" Padding="22">
                         <StackPanel Spacing="16">
                             <TextBlock Text="{loc:Loc '画面与色彩'}" FontSize="{arc:ArcDesignTokenResource TypeLG}" FontWeight="SemiBold" />
                             <ItemsControl ItemsSource="{Binding ControlPanelContinuousControls}">
@@ -223,20 +227,70 @@
                         <StackPanel Spacing="12">
                             <TextBlock Text="{loc:Loc '显示器预设'}" FontSize="{arc:ArcDesignTokenResource TypeLG}" FontWeight="SemiBold" />
                             <TextBlock Text="{loc:Loc '保存当前已确认的 VCP 控件值和已应用的 RGB 校准参数。应用时会逐项写入并验证；自动切换也会应用匹配预设中的 RGB 校准。'}" Foreground="{arc:ArcDesignTokenResource TextSecondary}" TextWrapping="Wrap" />
-                            <Grid ColumnDefinitions="*,Auto" RowDefinitions="Auto,Auto" ColumnSpacing="8" RowSpacing="4">
-                                <TextBlock Text="{loc:Loc '预设名称'}" />
+                            <Grid ColumnDefinitions="*,Auto,Auto" RowDefinitions="Auto,Auto" ColumnSpacing="8" RowSpacing="4">
+                                <TextBlock Text="{loc:Loc '预设名称'}" Grid.ColumnSpan="2" />
                                 <arc:Input Grid.Row="1" Classes="field-picker" Placeholder="{loc:Loc '输入预设名称'}" Text="{Binding ProfileName, Mode=TwoWay}" />
                                 <arc:Button Grid.Row="1" Grid.Column="1" Classes="field-action" Content="{loc:Loc '保存当前设置'}" Command="{Binding SaveProfileCommand}" Variant="Primary" />
                             </Grid>
-                            <Grid ColumnDefinitions="*,Auto,Auto" RowDefinitions="Auto,Auto" ColumnSpacing="8" RowSpacing="4">
-                                <TextBlock Text="{loc:Loc '已保存预设'}" Grid.ColumnSpan="3" />
-                                <arc:Combobox x:Name="ProfilePicker" Grid.Row="1" Classes="field-picker" ItemsSource="{Binding Profiles}" SelectedItem="{Binding SelectedProfile, Mode=TwoWay}">
-                                    <arc:Combobox.ItemTemplate>
-                                        <DataTemplate x:DataType="core:MonitorProfile"><TextBlock Text="{Binding Name}" /></DataTemplate>
-                                    </arc:Combobox.ItemTemplate>
-                                </arc:Combobox>
-                                <arc:Button Grid.Row="1" Grid.Column="1" Classes="field-action" Content="{loc:Loc '应用预设'}" Command="{Binding ApplyProfileCommand}" Variant="Primary" />
-                                <arc:Button Grid.Row="1" Grid.Column="2" Classes="field-action" Content="{loc:Loc '删除'}" Command="{Binding DeleteProfileCommand}" Variant="Danger" />
+                            <Grid ColumnDefinitions="230,*" ColumnSpacing="14" IsVisible="{Binding HasProfilesOrEditing}">
+                                <StackPanel Spacing="8">
+                                    <TextBlock Text="{loc:Loc '已保存预设'}" FontWeight="SemiBold" />
+                                    <ListBox ItemsSource="{Binding Profiles}" SelectedItem="{Binding SelectedProfile, Mode=TwoWay}" IsEnabled="{Binding CanChangeProfileSelection}" MaxHeight="340">
+                                        <ListBox.ItemTemplate>
+                                            <DataTemplate x:DataType="core:MonitorProfile">
+                                                <StackPanel Spacing="3" Margin="4">
+                                                    <TextBlock Text="{Binding Name}" FontWeight="SemiBold" />
+                                                    <TextBlock Text="{Binding SettingCount, StringFormat='{}{0} 个设置项'}" Foreground="{arc:ArcDesignTokenResource TextSecondary}" FontSize="12" />
+                                                </StackPanel>
+                                            </DataTemplate>
+                                        </ListBox.ItemTemplate>
+                                    </ListBox>
+                                    <TextBlock Text="{loc:Loc '还没有已保存的预设。请先连接显示器并保存当前设置。'}" Foreground="{arc:ArcDesignTokenResource TextSecondary}" IsVisible="{Binding HasNoProfiles}" TextWrapping="Wrap" />
+                                </StackPanel>
+                                <Border Grid.Column="1" Padding="14" CornerRadius="8" Background="{arc:ArcDesignTokenResource Surface}" IsVisible="{Binding HasProfileDetail}">
+                                    <StackPanel Spacing="10">
+                                        <Grid ColumnDefinitions="*,Auto,Auto,Auto" ColumnSpacing="8">
+                                            <TextBlock Text="{Binding SelectedProfile.Name}" FontSize="18" FontWeight="SemiBold" IsVisible="{Binding IsNotEditingProfile}" VerticalAlignment="Center" />
+                                            <arc:Input Text="{Binding DraftProfileName, Mode=TwoWay}" IsVisible="{Binding IsEditingProfile}" Placeholder="{loc:Loc '预设名称'}" />
+                                            <arc:Button Grid.Column="1" Content="{loc:Loc '应用预设'}" Command="{Binding ApplyProfileCommand}" IsVisible="{Binding IsNotEditingProfile}" Variant="Primary" />
+                                            <arc:Button Grid.Column="2" Content="{loc:Loc '修改预设'}" Command="{Binding EditProfileCommand}" IsVisible="{Binding IsNotEditingProfile}" />
+                                            <arc:Button Grid.Column="3" Content="{loc:Loc '删除'}" Command="{Binding DeleteProfileCommand}" IsVisible="{Binding IsNotEditingProfile}" Variant="Danger" />
+                                            <arc:Button Grid.Column="1" Content="{loc:Loc '保存修改'}" Command="{Binding SaveProfileEditsCommand}" IsVisible="{Binding IsEditingProfile}" Variant="Primary" />
+                                            <arc:Button Grid.Column="2" Content="{loc:Loc '取消'}" Command="{Binding CancelProfileEditsCommand}" IsVisible="{Binding IsEditingProfile}" />
+                                        </Grid>
+                                        <TextBlock Text="{loc:Loc '预设设置项'}" FontWeight="SemiBold" />
+                                        <Grid ColumnDefinitions="*,180,Auto" ColumnSpacing="8">
+                                            <TextBlock Text="{loc:Loc '设置项'}" Foreground="{arc:ArcDesignTokenResource TextSecondary}" />
+                                            <TextBlock Grid.Column="1" Text="{loc:Loc '保存值'}" Foreground="{arc:ArcDesignTokenResource TextSecondary}" />
+                                            <TextBlock Grid.Column="2" Text="{loc:Loc '启用'}" Foreground="{arc:ArcDesignTokenResource TextSecondary}" />
+                                        </Grid>
+                                        <ListBox ItemsSource="{Binding ProfileSettingItems}" SelectedItem="{Binding SelectedProfileSetting, Mode=TwoWay}" MaxHeight="250">
+                                            <ListBox.ItemTemplate>
+                                                <DataTemplate x:DataType="vm:ProfileSettingItemViewModel">
+                                                    <Grid ColumnDefinitions="*,180,Auto" ColumnSpacing="8" Margin="0,3">
+                                                        <TextBlock Text="{Binding DisplayName}" VerticalAlignment="Center" />
+                                                        <arc:Combobox Grid.Column="1" ItemsSource="{Binding Options}" SelectedItem="{Binding SelectedOption, Mode=TwoWay}" IsEnabled="{Binding CanEdit}" IsVisible="{Binding UsesDropdown}">
+                                                            <arc:Combobox.ItemTemplate><DataTemplate x:DataType="vm:ProfileSettingOptionViewModel"><TextBlock Text="{Binding LocalizedLabel}" /></DataTemplate></arc:Combobox.ItemTemplate>
+                                                        </arc:Combobox>
+                                                        <arc:Slider Grid.Column="1" Minimum="0" Maximum="{Binding SliderMaximum}" Value="{Binding SliderValue, Mode=TwoWay}" IsEnabled="{Binding CanEditSlider}" IsVisible="{Binding UsesSlider}" VerticalAlignment="Center" />
+                                                        <arc:Input Grid.Column="1" Text="{Binding Value, Mode=TwoWay}" IsEnabled="{Binding CanEditValue}" IsVisible="{Binding UsesTextInput}" />
+                                                        <arc:Switch Grid.Column="2" IsChecked="{Binding IsEnabled, Mode=TwoWay}" IsEnabled="{Binding CanEdit}" />
+                                                    </Grid>
+                                                </DataTemplate>
+                                            </ListBox.ItemTemplate>
+                                        </ListBox>
+
+                                        <Border Padding="10" CornerRadius="6" Background="{arc:ArcDesignTokenResource Surface}" IsVisible="{Binding IsConfirmingProfileDelete}">
+                                            <StackPanel Spacing="8">
+                                                <TextBlock Text="{loc:Loc '确认删除所选预设及其关联的应用规则吗？'}" TextWrapping="Wrap" />
+                                                <StackPanel Orientation="Horizontal" Spacing="8">
+                                                    <arc:Button Content="{loc:Loc '确认删除'}" Command="{Binding ConfirmDeleteProfileCommand}" Variant="Danger" />
+                                                    <arc:Button Content="{loc:Loc '取消'}" Command="{Binding CancelDeleteProfileCommand}" />
+                                                </StackPanel>
+                                            </StackPanel>
+                                        </Border>
+                                    </StackPanel>
+                                </Border>
                             </Grid>
                             <TextBlock Text="{Binding ProfileStatus}" Foreground="{arc:ArcDesignTokenResource TextSecondary}" TextWrapping="Wrap" />
                             <Separator Margin="0,4" />
@@ -271,11 +325,6 @@
                                     </arc:Combobox.ItemTemplate>
                                 </arc:Combobox>
                             </Grid>
-                            <arc:Switch Content="{loc:Loc '自动应用预设中的分辨率和刷新率（需先启用前台应用切换）'}"
-                                        IsChecked="{Binding IsDisplayModeAutomationEnabled, Mode=TwoWay}"
-                                        IsEnabled="{Binding CanAutomateDisplayModeChanges}" VerticalAlignment="Center" />
-                            <TextBlock Text="{loc:Loc '启用后，应用规则会在切换预设时切换到保存的显示模式；每次切换仍有 15 秒自动回滚，并在读回成功后自动确认。此选项默认关闭。'}"
-                                       Foreground="{arc:ArcDesignTokenResource TextSecondary}" TextWrapping="Wrap" />
                             <TextBlock Text="{loc:Loc '添加规则时可搜索已安装程序，或使用上一个前台程序。程序规则优先匹配；未命中时应用默认预设。删除预设会同步移除关联规则，自动应用会跳过输入源设置。'}"
                                        Foreground="{arc:ArcDesignTokenResource TextSecondary}" TextWrapping="Wrap" />
                             <TextBlock Text="{loc:Loc '还没有已保存的预设。请先在上方保存预设，再创建应用规则。'}"

@@ -62,7 +62,7 @@ public sealed class ProfileStore
         try
         {
             Directory.CreateDirectory(_directory);
-            var destination = Path.Combine(_directory, MakeFileName(normalized.Name) + ".json");
+            var destination = GetProfilePath(normalized.Name);
             var temp = destination + ".tmp";
             await using (var stream = new FileStream(temp, FileMode.Create, FileAccess.Write, FileShare.None, 4096, true))
             {
@@ -81,12 +81,29 @@ public sealed class ProfileStore
         await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            var path = Path.Combine(_directory, MakeFileName(profileName.Trim()) + ".json");
-            if (!File.Exists(path)) return false;
+            var normalizedName = profileName.Trim();
+            var exactPath = GetProfilePath(normalizedName);
+            var path = File.Exists(exactPath)
+                ? exactPath
+                : Directory.Exists(_directory)
+                    ? Directory.EnumerateFiles(_directory, "*.json", SearchOption.TopDirectoryOnly)
+                        .FirstOrDefault(candidate => string.Equals(ReadProfileName(candidate), normalizedName, StringComparison.OrdinalIgnoreCase))
+                    : null;
+            if (path is null || !File.Exists(path)) return false;
             File.Delete(path);
             return true;
         }
         finally { _gate.Release(); }
+    }
+
+    private static string? ReadProfileName(string path)
+    {
+        try
+        {
+            using var stream = File.OpenRead(path);
+            return JsonSerializer.Deserialize<ProfileDocument>(stream, JsonOptions)?.Profile.Name;
+        }
+        catch (JsonException) { return null; }
     }
 
     private static string MakeFileName(string name)
@@ -95,6 +112,8 @@ public sealed class ProfileStore
         var safe = new string(name.Select(character => invalid.Contains(character) ? '_' : character).ToArray()).Trim('.', ' ');
         return string.IsNullOrWhiteSpace(safe) ? "profile" : safe;
     }
+
+    private string GetProfilePath(string name) => Path.Combine(_directory, MakeFileName(name) + ".json");
 
     private sealed record ProfileDocument(int SchemaVersion, MonitorProfile Profile);
 }

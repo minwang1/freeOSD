@@ -1,3 +1,5 @@
+using System.Text.Json.Serialization;
+
 namespace MonitorControl.Core.Models;
 
 /// <summary>Presentation metadata for a validated mapping; it never stores an applied value.</summary>
@@ -27,7 +29,16 @@ public sealed record MonitorProfile(
     bool? HdrEnabled = null,
     RgbGainAdjustment? RgbGainAdjustment = null,
     string? ColorProfilePath = null,
-    DisplayModePreference? DisplayMode = null);
+    DisplayModePreference? DisplayMode = null,
+    bool ApplyDisplayModeAutomatically = false,
+    IReadOnlyList<byte>? DisabledVcpCodes = null,
+    bool RgbEnabled = true,
+    bool ColorProfileEnabled = true,
+    bool HdrApplyEnabled = true)
+{
+    [JsonIgnore]
+    public int SettingCount => VcpValues.Count + (HdrEnabled is null ? 0 : 1) + (RgbGainAdjustment is null ? 0 : 1) + (ColorProfilePath is null ? 0 : 1) + (DisplayMode is null ? 0 : 1);
+}
 
 /// <summary>
 /// Portable display-mode preference captured from the active mode. Platform-specific
@@ -55,5 +66,4 @@ public sealed record InstalledApplication(string DisplayName, string ExecutableP
 public sealed record ApplicationAutomationSettings(
     IReadOnlyList<ApplicationProfileRule> Rules,
     string? DefaultProfileName,
-    bool IsEnabled = false,
-    bool ApplyDisplayModeAutomatically = false);
+    bool IsEnabled = false);

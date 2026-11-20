@@ -27,8 +27,10 @@ public sealed partial class ControlViewModel : ObservableObject
             var profiles = await _profileStore.LoadAllAsync();
             Profiles.Clear();
             foreach (var profile in profiles) Profiles.Add(profile);
+            if (SelectedProfile is null && Profiles.Count > 0) SelectedProfile = Profiles[0];
             OnPropertyChanged(nameof(HasProfiles));
             OnPropertyChanged(nameof(HasNoProfiles));
+            OnPropertyChanged(nameof(HasProfilesOrEditing));
             if (DefaultAutomationProfile is null && _pendingDefaultProfileName is not null)
                 DefaultAutomationProfile = Profiles.FirstOrDefault(item => string.Equals(item.Name, _pendingDefaultProfileName, StringComparison.OrdinalIgnoreCase));
             RaiseAutomationCommands();
@@ -42,6 +44,11 @@ public sealed partial class ControlViewModel : ObservableObject
     {
         var monitor = SelectedMonitor;
         if (monitor is null || string.IsNullOrWhiteSpace(ProfileName)) return;
+        if (Profiles.Any(profile => string.Equals(profile.Name, ProfileName.Trim(), StringComparison.OrdinalIgnoreCase)))
+        {
+            ProfileStatus = $"预设“{ProfileName.Trim()}”已存在，请选择它并使用“修改预设”。";
+            return;
+        }
         var values = new Dictionary<byte, uint>();
         foreach (var control in ContinuousControls.Concat(DiscreteControls))
             if (control.TryGetConfirmedValue(out var value)) values[control.Code] = value;
@@ -55,6 +62,12 @@ public sealed partial class ControlViewModel : ObservableObject
                 activeMode.RefreshRateDenominator, activeMode.ScanLineOrdering, activeMode.Orientation);
             RgbGainAdjustment? rgb = null;
             string? colorProfilePath = null;
+            bool? hdrEnabled = null;
+            if (_displaySettingsBackend is not null && IsHdrSupported)
+            {
+                var hdrState = await _displaySettingsBackend.GetHdrStateAsync(monitor.Id);
+                hdrEnabled = hdrState.IsSupported ? hdrState.IsEnabled : null;
+            }
             if (_displayColorProfileService?.IsSupported == true && GetSelectedDisplayName(monitor) is { } displayName)
             {
                 var activePath = await _displayColorProfileService.GetActiveProfilePathAsync(displayName);
@@ -85,12 +98,13 @@ public sealed partial class ControlViewModel : ObservableObject
 
             var profile = new MonitorProfile(ProfileStore.CurrentSchemaVersion, ProfileName.Trim(), DateTimeOffset.UtcNow,
                 monitor.Id.Value, values, new Dictionary<string, IdentifiedControlMetadata>(),
-                RgbGainAdjustment: rgb, ColorProfilePath: colorProfilePath, DisplayMode: displayModePreference);
+                HdrEnabled: hdrEnabled, RgbGainAdjustment: rgb, ColorProfilePath: colorProfilePath, DisplayMode: displayModePreference);
             await _profileStore.SaveAsync(profile);
             ProfileName = "";
             await LoadProfilesAsync();
             SelectedProfile = Profiles.FirstOrDefault(item => string.Equals(item.Name, profile.Name, StringComparison.OrdinalIgnoreCase));
             ProfileStatus = $"已保存预设“{profile.Name}”，包含 {values.Count} 项 VCP 控件" +
+                (profile.HdrEnabled is { } savedHdr ? $"及 HDR（{(savedHdr ? "开启" : "关闭")}）" : "") +
                 (profile.RgbGainAdjustment is { } savedRgb ? $"及 RGB（{savedRgb.RedPercent}/{savedRgb.GreenPercent}/{savedRgb.BluePercent}%）" : "") +
                 (profile.ColorProfilePath is { } savedColorPath ? $"及 ICC（{Path.GetFileName(savedColorPath)}）" : "") +
                 (displayModePreference is { } savedMode ? $"及显示模式（{savedMode.Width}×{savedMode.Height} @ {savedMode.RefreshRateNumerator / (double)savedMode.RefreshRateDenominator:0.##} Hz）" : "") + ".";
@@ -103,7 +117,9 @@ public sealed partial class ControlViewModel : ObservableObject
         if (SelectedProfile is not { } profile) return;
         try
         {
-            await _profileStore.DeleteAsync(profile.Name);
+            if (!await _profileStore.DeleteAsync(profile.Name))
+                throw new FileNotFoundException($"找不到预设“{profile.Name}”对应的文件。请重新加载预设后重试。");
+            IsConfirmingProfileDelete = false;
             SelectedProfile = null;
             await LoadProfilesAsync();
             var removedRules = AutomationRules.Where(rule => string.Equals(rule.ProfileName, profile.Name, StringComparison.OrdinalIgnoreCase)).ToArray();
@@ -115,6 +131,12 @@ public sealed partial class ControlViewModel : ObservableObject
             ProfileStatus = $"已删除预设“{profile.Name}”。";
         }
         catch (Exception exception) { ProfileStatus = $"删除预设失败：{exception.Message}"; }
+    }
+
+    private Task RequestDeleteProfileAsync()
+    {
+        if (SelectedProfile is not null) IsConfirmingProfileDelete = true;
+        return Task.CompletedTask;
     }
 
     private async Task ApplyProfileAsync()
@@ -134,7 +156,7 @@ public sealed partial class ControlViewModel : ObservableObject
         {
             if (!string.Equals(profile.MonitorIdentity, monitor.Id.Value, StringComparison.OrdinalIgnoreCase))
                 issues.Add("显示模式预设属于另一台显示器，已跳过以避免误应用。");
-            else if (skipInputSource && !IsDisplayModeAutomationEnabled)
+            else if (skipInputSource && !profile.ApplyDisplayModeAutomatically)
                 DiagnosticLog.Write("INFO", "profile.display-mode.apply.skipped", $"profile={profile.Name}; reason=automatic-display-mode-switching-disabled");
             else
             {
@@ -143,8 +165,43 @@ public sealed partial class ControlViewModel : ObservableObject
                 else issues.Add($"显示模式：{modeResult}");
             }
         }
+        if (profile.HdrEnabled is { } hdrEnabled)
+        {
+            if (!profile.HdrApplyEnabled)
+            {
+                DiagnosticLog.Write("INFO", "profile.hdr.apply.skipped", $"profile={profile.Name}; reason=setting-disabled");
+            }
+            else if (!string.Equals(profile.MonitorIdentity, monitor.Id.Value, StringComparison.OrdinalIgnoreCase))
+            {
+                issues.Add("HDR 预设属于另一台显示器，已跳过以避免误应用。");
+            }
+            else if (_displaySettingsBackend is null || !IsHdrSupported)
+            {
+                issues.Add("当前平台不支持 HDR 控制，已跳过预设中的 HDR 设置。");
+            }
+            else
+            {
+                try
+                {
+                    DiagnosticLog.Write("INFO", "profile.hdr.apply.started", $"profile={profile.Name}; hdr={hdrEnabled}");
+                    await _displaySettingsBackend.SetHdrStateAsync(monitor.Id, hdrEnabled);
+                    var actual = await _displaySettingsBackend.GetHdrStateAsync(monitor.Id);
+                    if (actual.IsSupported && actual.IsEnabled != hdrEnabled)
+                        throw new InvalidOperationException($"HDR 读回不匹配：期望 {hdrEnabled}，实际 {actual.IsEnabled}。");
+                    IsHdrEnabled = actual.IsEnabled;
+                    applied++;
+                    DiagnosticLog.Write("INFO", "profile.hdr.apply.completed", $"profile={profile.Name}; hdr={IsHdrEnabled}");
+                }
+                catch (Exception exception)
+                {
+                    DiagnosticLog.Write("ERROR", "profile.hdr.apply.failed", $"profile={profile.Name}; error={exception}");
+                    issues.Add($"HDR：{Localize("HDR 设置失败：")}{exception.Message}");
+                }
+            }
+        }
         foreach (var entry in profile.VcpValues.OrderBy(pair => pair.Key))
         {
+            if ((profile.DisabledVcpCodes ?? []).Contains(entry.Key)) continue;
             if (skipInputSource && entry.Key == 0x60)
             {
                 DiagnosticLog.Write("INFO", "profile.vcp.apply.skipped", $"profile={profile.Name}; code=0x60; reason=automation-input-source-protected");
@@ -171,7 +228,7 @@ public sealed partial class ControlViewModel : ObservableObject
             catch (Exception exception) { issues.Add($"{control.Name} (0x{entry.Key:X2}): {exception.Message}"); }
         }
 
-        if (profile.ColorProfilePath is { } colorProfilePath && profile.RgbGainAdjustment is null)
+        if (profile.ColorProfilePath is { } colorProfilePath && profile.RgbGainAdjustment is null && profile.ColorProfileEnabled)
         {
             if (!string.Equals(profile.MonitorIdentity, monitor.Id.Value, StringComparison.OrdinalIgnoreCase))
             {
@@ -209,7 +266,7 @@ public sealed partial class ControlViewModel : ObservableObject
             DiagnosticLog.Write("WARN", "profile.color.settings.conflict", $"profile={profile.Name}; colorProfile={profile.ColorProfilePath}; rgb={profile.RgbGainAdjustment}; policy=rgb-adjustment-takes-precedence");
         }
 
-        if (profile.RgbGainAdjustment is { } rgb)
+        if (profile.RgbGainAdjustment is { } rgb && profile.RgbEnabled)
         {
             if (!string.Equals(profile.MonitorIdentity, monitor.Id.Value, StringComparison.OrdinalIgnoreCase))
             {
@@ -269,6 +326,289 @@ public sealed partial class ControlViewModel : ObservableObject
         else ProfileStatus = summary;
     }
 
+    private void RebuildProfileSettingItems(MonitorProfile? profile)
+    {
+        ProfileSettingItems.Clear();
+        AvailableProfileDisplayModes.Clear();
+        foreach (var availableMode in _availableDisplayModes) AvailableProfileDisplayModes.Add(availableMode);
+        if (profile is null)
+        {
+            OnPropertyChanged(nameof(HasSelectedProfileDisplayMode));
+            return;
+        }
+        // When the selected monitor does not match the preset's monitor, the live controls
+        // belong to a different device and their options/maximums cannot be trusted for editing.
+        // Preserve saved values as read-only until the matching monitor is selected.
+        var monitorMismatch = SelectedMonitor is { } monitor &&
+            !string.Equals(monitor.Id.Value, profile.MonitorIdentity, StringComparison.OrdinalIgnoreCase);
+        var editableForCurrentMonitor = !monitorMismatch;
+        var disabledCodes = profile.DisabledVcpCodes ?? [];
+        foreach (var item in profile.VcpValues.OrderBy(pair => pair.Key))
+        {
+            var control = ContinuousControls.Concat(DiscreteControls).FirstOrDefault(candidate => candidate.Code == item.Key);
+            var name = item.Key == 0x14 ? "色温" : control?.DisplayName ?? $"VCP 0x{item.Key:X2}";
+            // IsEnabled reflects the stored disabled state only; editability is separate.
+            var isEnabled = !disabledCodes.Contains(item.Key);
+            ProfileSettingItemViewModel setting;
+            if (control is { IsContinuous: true })
+            {
+                // Brightness/contrast and similar continuous VCP values are edited with a
+                // 0–100 slider per UI-DESIGN.md section 5, mapped to the hardware VCP range.
+                // VcpControlViewModel.Maximum is a double that always holds a whole uint value
+                // (it is computed from Math.Max(1u, maximum) in the constructor), so the cast is safe.
+                var maximum = control?.Maximum is { } m ? (uint)m : 100u;
+                setting = new ProfileSettingItemViewModel(
+                    $"vcp:{item.Key:X2}", name, item.Value.ToString(), isEnabled, item.Key,
+                    usesSlider: true, vcpMaximum: maximum,
+                    canEditForCurrentMonitor: editableForCurrentMonitor);
+            }
+            else
+            {
+                setting = new ProfileSettingItemViewModel($"vcp:{item.Key:X2}", name, item.Value.ToString(), isEnabled, item.Key,
+                    canEditForCurrentMonitor: editableForCurrentMonitor);
+                if (control is { IsContinuous: false })
+                {
+                    // Use only the live options reported by the selected monitor. Never fall back to
+                    // the static Describe(...) list, which can contain values the monitor does not support.
+                    var options = control.Options.ToArray();
+                    foreach (var option in options) setting.AddOption(option.Value.ToString(), option.LocalizedLabel);
+                    if (options.All(option => option.Value != item.Value))
+                        setting.AddOption(item.Value.ToString(), $"当前值 0x{item.Value:X2}（未映射，不可用）", isAvailable: false);
+                }
+            }
+            ProfileSettingItems.Add(setting);
+        }
+        if (profile.RgbGainAdjustment is { } rgb)
+            ProfileSettingItems.Add(new ProfileSettingItemViewModel("rgb", "RGB 校准", $"{rgb.RedPercent},{rgb.GreenPercent},{rgb.BluePercent}", profile.RgbEnabled,
+                canEditForCurrentMonitor: editableForCurrentMonitor));
+        if (profile.ColorProfilePath is { } path)
+        {
+            var setting = new ProfileSettingItemViewModel("icc", "ICC 配置文件", path, profile.ColorProfileEnabled,
+                canEditForCurrentMonitor: editableForCurrentMonitor);
+            AddIccOptions(setting);
+            ProfileSettingItems.Add(setting);
+        }
+        if (profile.DisplayMode is { } savedDisplayMode)
+        {
+            var selectedMode = AvailableProfileDisplayModes.FirstOrDefault(mode =>
+                mode.Width == savedDisplayMode.Width && mode.Height == savedDisplayMode.Height &&
+                mode.BitsPerPixel == savedDisplayMode.BitsPerPixel && mode.RefreshRateNumerator == savedDisplayMode.RefreshRateNumerator &&
+                mode.RefreshRateDenominator == savedDisplayMode.RefreshRateDenominator && mode.ScanLineOrdering == savedDisplayMode.ScanLineOrdering &&
+                mode.Orientation == savedDisplayMode.Orientation);
+            var savedLabel = $"{savedDisplayMode.Width} × {savedDisplayMode.Height} @ {savedDisplayMode.RefreshRateNumerator / (double)savedDisplayMode.RefreshRateDenominator:0.##} Hz";
+            var setting = new ProfileSettingItemViewModel("display-mode", "分辨率与刷新率", selectedMode?.ModeId ?? "", profile.ApplyDisplayModeAutomatically,
+                canEditForCurrentMonitor: editableForCurrentMonitor && CanAutomateSelectedProfileDisplayMode);
+            AddDisplayModeOptions(setting);
+            if (selectedMode is null)
+                setting.AddOption("unsupported-saved-mode", $"{savedLabel}（当前不可用）");
+            else
+                setting.Value = selectedMode.ModeId;
+            ProfileSettingItems.Add(setting);
+        }
+        if (profile.HdrEnabled is { } savedHdr && _displaySettingsBackend is not null && IsHdrSupported)
+        {
+            var hdrSetting = new ProfileSettingItemViewModel("hdr", "HDR", savedHdr ? "开启" : "关闭", profile.HdrApplyEnabled,
+                canEditForCurrentMonitor: editableForCurrentMonitor);
+            hdrSetting.AddOption("开启", "开启");
+            hdrSetting.AddOption("关闭", "关闭");
+            ProfileSettingItems.Add(hdrSetting);
+        }
+        OnPropertyChanged(nameof(HasSelectedProfileDisplayMode));
+    }
+
+    private bool SelectedMonitorIsMismatched(MonitorProfile profile) =>
+        SelectedMonitor is { } monitor &&
+        !string.Equals(monitor.Id.Value, profile.MonitorIdentity, StringComparison.OrdinalIgnoreCase);
+
+    private void AddIccOptions(ProfileSettingItemViewModel setting)
+    {
+        foreach (var colorProfile in DisplayColorProfiles)
+            setting.AddOption(colorProfile.Path, colorProfile.IsDefault ? $"{colorProfile.Name}（默认）" : colorProfile.Name);
+        if (!setting.Options.Any(option => string.Equals(option.Value, setting.Value, StringComparison.OrdinalIgnoreCase)))
+            setting.AddOption(setting.Value, Path.GetFileName(setting.Value));
+    }
+
+    private void AddDisplayModeOptions(ProfileSettingItemViewModel setting)
+    {
+        foreach (var mode in AvailableProfileDisplayModes)
+        {
+            var label = $"{mode.Width} × {mode.Height} @ {mode.RefreshRateHz} Hz" + (mode.IsCurrent ? "（当前）" : "");
+            setting.AddOption(mode.ModeId, label);
+        }
+    }
+
+    private async Task BeginEditProfileAsync()
+    {
+        if (SelectedProfile is not { } profile) return;
+        if (_displayColorProfileService?.IsSupported == true)
+        {
+            await LoadDisplayColorProfilesAsync();
+            RebuildProfileSettingItems(profile);
+        }
+        _draftProfile = profile with
+        {
+            VcpValues = new Dictionary<byte, uint>(profile.VcpValues),
+            DisabledVcpCodes = profile.DisabledVcpCodes?.ToArray()
+        };
+        DraftProfileName = profile.Name;
+        // When the preset belongs to another monitor, editors stay read-only and no stored
+        // value or enabled flag may be mutated. Allow renaming only while preserving everything else.
+        var editingAllowedForProfile = !SelectedMonitorIsMismatched(profile);
+        foreach (var item in ProfileSettingItems)
+        {
+            var editableByMode = item.Key != "display-mode" || CanAutomateSelectedProfileDisplayMode;
+            item.CanEdit = editingAllowedForProfile && item.CanEditForCurrentMonitor && editableByMode;
+        }
+        if (!editingAllowedForProfile)
+            ProfileStatus = $"所选预设属于另一台显示器（{profile.MonitorIdentity}），当前显示器不可编辑其设置；仅可重命名。";
+        IsEditingProfile = true;
+        RaiseProfileCommands();
+    }
+
+    private async Task SaveProfileEditsAsync()
+    {
+        if (_draftProfile is not { } draft || string.IsNullOrWhiteSpace(DraftProfileName)) return;
+        // When the selected monitor doesn't match the preset's monitor, live controls belong to
+        // a different device; skip option/range validation and preserve saved values as-is.
+        var monitorMismatch = SelectedMonitorIsMismatched(draft);
+        var vcp = new Dictionary<byte, uint>();
+        var disabled = new List<byte>();
+        foreach (var item in ProfileSettingItems)
+        {
+            if (item.VcpCode is { } code)
+            {
+                if (!uint.TryParse(item.Value, out var value)) { ProfileStatus = $"{item.Name} 的值必须是非负整数。"; return; }
+                if (!monitorMismatch)
+                {
+                    var control = ContinuousControls.Concat(DiscreteControls).FirstOrDefault(candidate => candidate.Code == code);
+                    if (control is { IsContinuous: true } && value > control.Maximum)
+                    { ProfileStatus = $"{item.Name} 的值不能超过 {control.Maximum:0}。"; return; }
+                    if (control is { IsContinuous: false } && control.Options.All(option => option.Value != value))
+                    { ProfileStatus = $"{item.Name} 的值不在当前显示器支持的选项中。"; return; }
+                }
+                vcp[code] = value;
+                if (!item.IsEnabled) disabled.Add(code);
+            }
+        }
+        try
+        {
+            draft = draft with
+            {
+                Name = DraftProfileName.Trim(), VcpValues = vcp, DisabledVcpCodes = disabled,
+                HdrEnabled = GetEditedHdrEnabled(ProfileSettingItems),
+                HdrApplyEnabled = ProfileSettingItems.FirstOrDefault(item => item.Key == "hdr")?.IsEnabled ?? draft.HdrApplyEnabled,
+                RgbGainAdjustment = GetEditedRgb(ProfileSettingItems),
+                ColorProfilePath = GetEditedColorProfilePath(ProfileSettingItems),
+                DisplayMode = GetEditedDisplayMode(ProfileSettingItems, draft),
+                RgbEnabled = ProfileSettingItems.FirstOrDefault(item => item.Key == "rgb")?.IsEnabled ?? draft.RgbEnabled,
+                ColorProfileEnabled = ProfileSettingItems.FirstOrDefault(item => item.Key == "icc")?.IsEnabled ?? draft.ColorProfileEnabled,
+                ApplyDisplayModeAutomatically = ProfileSettingItems.FirstOrDefault(item => item.Key == "display-mode")?.IsEnabled ?? draft.ApplyDisplayModeAutomatically
+            };
+            if (!string.Equals(draft.Name, SelectedProfile?.Name, StringComparison.OrdinalIgnoreCase) && Profiles.Any(item => string.Equals(item.Name, draft.Name, StringComparison.OrdinalIgnoreCase)))
+            { ProfileStatus = "已有同名预设，请更换名称。"; return; }
+            await _profileStore.SaveAsync(draft);
+            if (SelectedProfile is { } original)
+            {
+                if (!string.Equals(original.Name, draft.Name, StringComparison.OrdinalIgnoreCase))
+                {
+                    if (!await _profileStore.DeleteAsync(original.Name))
+                        throw new FileNotFoundException($"预设已另存为“{draft.Name}”，但无法移除旧名称“{original.Name}”的文件。");
+                    foreach (var oldRule in AutomationRules.Where(rule => string.Equals(rule.ProfileName, original.Name, StringComparison.OrdinalIgnoreCase)).ToArray())
+                    {
+                        var ruleIndex = AutomationRules.IndexOf(oldRule);
+                        AutomationRules[ruleIndex] = oldRule with { ProfileName = draft.Name };
+                        if (ReferenceEquals(SelectedAutomationRule, oldRule)) SelectedAutomationRule = AutomationRules[ruleIndex];
+                    }
+                    if (AutomationRules.Any(rule => string.Equals(rule.ProfileName, draft.Name, StringComparison.OrdinalIgnoreCase)))
+                        await SaveAutomationRulesAsync();
+                }
+                // Whether renamed or replaced in place, keep the fallback picker selection valid:
+                // if DefaultAutomationProfile referred to the original record, point it at the replacement.
+                if (string.Equals(DefaultAutomationProfile?.Name, original.Name, StringComparison.OrdinalIgnoreCase))
+                    DefaultAutomationProfile = draft;
+            }
+            var oldIndex = SelectedProfile is { } old ? Profiles.IndexOf(old) : -1;
+            if (oldIndex >= 0) Profiles[oldIndex] = draft; else Profiles.Add(draft);
+            OnPropertyChanged(nameof(HasProfiles));
+            OnPropertyChanged(nameof(HasNoProfiles));
+            OnPropertyChanged(nameof(HasProfilesOrEditing));
+            SelectedProfile = draft;
+            foreach (var item in ProfileSettingItems) item.CanEdit = false;
+            IsEditingProfile = false;
+            _draftProfile = null;
+            ProfileStatus = $"已保存预设“{draft.Name}”的修改。";
+            RaiseProfileCommands();
+            RaiseAutomationCommands();
+        }
+        catch (Exception exception) { ProfileStatus = $"保存预设失败：{exception.Message}"; }
+    }
+
+    private static RgbGainAdjustment? GetEditedRgb(IEnumerable<ProfileSettingItemViewModel> items)
+    {
+        var item = items.FirstOrDefault(setting => setting.Key == "rgb");
+        if (item is null) return null;
+        var parts = item.Value.Split(',', StringSplitOptions.TrimEntries);
+        if (parts.Length != 3 || !int.TryParse(parts[0], out var red) || !int.TryParse(parts[1], out var green) || !int.TryParse(parts[2], out var blue) ||
+            red is < 50 or > 150 || green is < 50 or > 150 || blue is < 50 or > 150)
+            throw new InvalidOperationException("RGB 校准格式应为 R,G,B，且每项范围为 50–150，例如 100,100,100。");
+        return new RgbGainAdjustment(red, green, blue);
+    }
+
+    private static bool? GetEditedHdrEnabled(IEnumerable<ProfileSettingItemViewModel> items)
+    {
+        var item = items.FirstOrDefault(setting => setting.Key == "hdr");
+        if (item is null) return null;
+        var value = item.Value.Trim();
+        return value switch
+        {
+            "开启" or "On" or "true" or "1" => true,
+            "关闭" or "Off" or "false" or "0" => false,
+            _ => throw new InvalidOperationException("HDR 设置值应为开启或关闭。")
+        };
+    }
+
+    private static string? GetEditedColorProfilePath(IEnumerable<ProfileSettingItemViewModel> items)
+    {
+        var item = items.FirstOrDefault(setting => setting.Key == "icc");
+        if (item is null) return null;
+        var path = item.Value.Trim();
+        if (string.IsNullOrWhiteSpace(path) || !File.Exists(path))
+            throw new InvalidOperationException("ICC 配置文件路径无效或文件不存在。");
+        return path;
+    }
+
+    private DisplayModePreference? GetEditedDisplayMode(IEnumerable<ProfileSettingItemViewModel> items, MonitorProfile profile)
+    {
+        var item = items.FirstOrDefault(setting => setting.Key == "display-mode");
+        if (item is null) return null;
+        var mode = AvailableProfileDisplayModes.FirstOrDefault(candidate => string.Equals(candidate.ModeId, item.Value, StringComparison.Ordinal));
+        if (mode is null)
+        {
+            if (profile.DisplayMode is not null) return profile.DisplayMode;
+            throw new InvalidOperationException("请选择此预设要保存的分辨率和刷新率。");
+        }
+        return new DisplayModePreference(mode.Width, mode.Height, mode.BitsPerPixel, mode.RefreshRateNumerator,
+            mode.RefreshRateDenominator, mode.ScanLineOrdering, mode.Orientation);
+    }
+
+    private async Task CancelProfileEditsAsync()
+    {
+        if (ConfirmDiscardProfileEditsAsync is not null && !await ConfirmDiscardProfileEditsAsync())
+            return;
+        await DiscardProfileEditsAsync();
+    }
+
+    private Task DiscardProfileEditsAsync()
+    {
+        IsEditingProfile = false;
+        _draftProfile = null;
+        OnPropertyChanged(nameof(CanAutomateSelectedProfileDisplayMode));
+        if (SelectedProfile is { } profile) DraftProfileName = profile.Name;
+        RebuildProfileSettingItems(SelectedProfile);
+        RaiseProfileCommands();
+        return Task.CompletedTask;
+    }
+
     private async Task LoadAutomationRulesAsync()
     {
         try
@@ -281,9 +621,7 @@ public sealed partial class ControlViewModel : ObservableObject
             DefaultAutomationProfile = Profiles.FirstOrDefault(item => string.Equals(item.Name, settings.DefaultProfileName, StringComparison.OrdinalIgnoreCase));
             _isAutomationEnabled = settings.IsEnabled && IsAutomationSupported;
             OnPropertyChanged(nameof(IsAutomationEnabled));
-            _isDisplayModeAutomationEnabled = settings.ApplyDisplayModeAutomatically && IsAutomationSupported;
-            OnPropertyChanged(nameof(IsDisplayModeAutomationEnabled));
-            OnPropertyChanged(nameof(CanAutomateDisplayModeChanges));
+            OnPropertyChanged(nameof(CanAutomateSelectedProfileDisplayMode));
             AutomationStatus = IsAutomationSupported
                 ? $"已加载 {AutomationRules.Count} 条应用规则。自动切换{(_isAutomationEnabled ? "已启用" : "已关闭")}。"
                 : "此平台暂不支持前台应用监控。";
@@ -325,7 +663,7 @@ public sealed partial class ControlViewModel : ObservableObject
     private async Task SaveAutomationRulesAsync()
     {
         if (_isLoadingAutomationSettings) return;
-        try { await _automationRuleStore.SaveAsync(new ApplicationAutomationSettings(AutomationRules.ToArray(), DefaultAutomationProfile?.Name, IsAutomationEnabled, IsDisplayModeAutomationEnabled)); }
+        try { await _automationRuleStore.SaveAsync(new ApplicationAutomationSettings(AutomationRules.ToArray(), DefaultAutomationProfile?.Name, IsAutomationEnabled)); }
         catch (Exception exception) { AutomationStatus = $"保存自动化规则失败：{exception.Message}"; }
     }
 
@@ -509,6 +847,7 @@ public sealed partial class ControlViewModel : ObservableObject
         if (SaveProfileCommand is AsyncCommand save) save.RaiseCanExecuteChanged();
         if (ApplyProfileCommand is AsyncCommand apply) apply.RaiseCanExecuteChanged();
         if (DeleteProfileCommand is AsyncCommand delete) delete.RaiseCanExecuteChanged();
+        if (EditProfileCommand is AsyncCommand edit) edit.RaiseCanExecuteChanged();
     }
 
 }
