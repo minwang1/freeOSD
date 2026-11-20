@@ -252,43 +252,36 @@
                                         <Grid ColumnDefinitions="*,Auto,Auto,Auto" ColumnSpacing="8">
                                             <TextBlock Text="{Binding SelectedProfile.Name}" FontSize="18" FontWeight="SemiBold" IsVisible="{Binding IsNotEditingProfile}" VerticalAlignment="Center" />
                                             <arc:Input Text="{Binding DraftProfileName, Mode=TwoWay}" IsVisible="{Binding IsEditingProfile}" Placeholder="{loc:Loc '预设名称'}" />
-                                            <arc:Button Grid.Column="1" Content="{loc:Loc '应用预设'}" Command="{Binding ApplyProfileCommand}" IsVisible="{Binding IsNotEditingProfile}" Variant="Primary" />
-                                            <arc:Button Grid.Column="2" Content="{loc:Loc '修改预设'}" Command="{Binding EditProfileCommand}" IsVisible="{Binding IsNotEditingProfile}" />
-                                            <arc:Button Grid.Column="3" Content="{loc:Loc '删除'}" Command="{Binding DeleteProfileCommand}" IsVisible="{Binding IsNotEditingProfile}" Variant="Danger" />
-                                            <arc:Button Grid.Column="1" Content="{loc:Loc '保存修改'}" Command="{Binding SaveProfileEditsCommand}" IsVisible="{Binding IsEditingProfile}" Variant="Primary" />
-                                            <arc:Button Grid.Column="2" Content="{loc:Loc '取消'}" Command="{Binding CancelProfileEditsCommand}" IsVisible="{Binding IsEditingProfile}" />
+                                            <arc:Button Grid.Column="1" Classes="field-action" Content="{loc:Loc '应用预设'}" Command="{Binding ApplyProfileCommand}" IsVisible="{Binding IsNotEditingProfile}" Variant="Primary" />
+                                            <arc:Button Grid.Column="2" Classes="field-action" Content="{loc:Loc '修改预设'}" Command="{Binding EditProfileCommand}" IsVisible="{Binding IsNotEditingProfile}" />
+                                            <arc:Button Grid.Column="3" Classes="field-action" Content="{loc:Loc '删除'}" Command="{Binding DeleteProfileCommand}" IsVisible="{Binding IsNotEditingProfile}" Variant="Danger" />
+                                            <arc:Button Grid.Column="1" Classes="field-action" Content="{loc:Loc '保存修改'}" Command="{Binding SaveProfileEditsCommand}" IsVisible="{Binding IsEditingProfile}" Variant="Primary" />
+                                            <arc:Button Grid.Column="2" Classes="field-action" Content="{loc:Loc '取消'}" Command="{Binding CancelProfileEditsCommand}" IsVisible="{Binding IsEditingProfile}" />
                                         </Grid>
                                         <TextBlock Text="{loc:Loc '预设设置项'}" FontWeight="SemiBold" />
                                         <Grid ColumnDefinitions="*,180,Auto" ColumnSpacing="8">
                                             <TextBlock Text="{loc:Loc '设置项'}" Foreground="{arc:ArcDesignTokenResource TextSecondary}" />
                                             <TextBlock Grid.Column="1" Text="{loc:Loc '保存值'}" Foreground="{arc:ArcDesignTokenResource TextSecondary}" />
-                                            <TextBlock Grid.Column="2" Text="{loc:Loc '启用'}" Foreground="{arc:ArcDesignTokenResource TextSecondary}" />
+                                            <TextBlock Grid.Column="2" Text="{loc:Loc '启用'}" HorizontalAlignment="Right" Foreground="{arc:ArcDesignTokenResource TextSecondary}" />
                                         </Grid>
                                         <ListBox ItemsSource="{Binding ProfileSettingItems}" SelectedItem="{Binding SelectedProfileSetting, Mode=TwoWay}" MaxHeight="250">
                                             <ListBox.ItemTemplate>
                                                 <DataTemplate x:DataType="vm:ProfileSettingItemViewModel">
-                                                    <Grid ColumnDefinitions="*,180,Auto" ColumnSpacing="8" Margin="0,3">
-                                                        <TextBlock Text="{Binding DisplayName}" VerticalAlignment="Center" />
-                                                        <arc:Combobox Grid.Column="1" ItemsSource="{Binding Options}" SelectedItem="{Binding SelectedOption, Mode=TwoWay}" IsEnabled="{Binding CanEdit}" IsVisible="{Binding UsesDropdown}">
+                                                    <Grid ColumnDefinitions="*,180,Auto" ColumnSpacing="8" Margin="0,4">
+                                                        <TextBlock Text="{Binding DisplayName}" VerticalAlignment="Center" TextWrapping="Wrap" MinWidth="0" />
+                                                        <arc:Combobox Grid.Column="1" Classes="field-picker" ItemsSource="{Binding Options}" SelectedItem="{Binding SelectedOption, Mode=TwoWay}" IsEnabled="{Binding CanEdit}" IsVisible="{Binding UsesDropdown}"
+                                                                MinWidth="0" HorizontalAlignment="Stretch" VerticalAlignment="Center">
                                                             <arc:Combobox.ItemTemplate><DataTemplate x:DataType="vm:ProfileSettingOptionViewModel"><TextBlock Text="{Binding LocalizedLabel}" /></DataTemplate></arc:Combobox.ItemTemplate>
                                                         </arc:Combobox>
-                                                        <arc:Slider Grid.Column="1" Minimum="0" Maximum="{Binding SliderMaximum}" Value="{Binding SliderValue, Mode=TwoWay}" IsEnabled="{Binding CanEditSlider}" IsVisible="{Binding UsesSlider}" VerticalAlignment="Center" />
-                                                        <arc:Input Grid.Column="1" Text="{Binding Value, Mode=TwoWay}" IsEnabled="{Binding CanEditValue}" IsVisible="{Binding UsesTextInput}" />
-                                                        <arc:Switch Grid.Column="2" IsChecked="{Binding IsEnabled, Mode=TwoWay}" IsEnabled="{Binding CanEdit}" />
+                                                        <arc:Slider Grid.Column="1" Minimum="0" Maximum="{Binding SliderMaximum}" Value="{Binding SliderValue, Mode=TwoWay}" IsEnabled="{Binding CanEditSlider}" IsVisible="{Binding UsesSlider}" VerticalAlignment="Center"
+                                                                MinWidth="0" HorizontalAlignment="Stretch" />
+                                                        <arc:Input Grid.Column="1" Classes="field-picker" Text="{Binding Value, Mode=TwoWay}" IsEnabled="{Binding CanEditValue}" IsVisible="{Binding UsesTextInput}"
+                                                                MinWidth="0" HorizontalAlignment="Stretch" VerticalAlignment="Center" />
+                                                        <arc:Switch Grid.Column="2" IsChecked="{Binding IsEnabled, Mode=TwoWay}" IsEnabled="{Binding CanEdit}" HorizontalAlignment="Right" VerticalAlignment="Center" Margin="4,0,0,0" />
                                                     </Grid>
                                                 </DataTemplate>
                                             </ListBox.ItemTemplate>
                                         </ListBox>
-
-                                        <Border Padding="10" CornerRadius="6" Background="{arc:ArcDesignTokenResource Surface}" IsVisible="{Binding IsConfirmingProfileDelete}">
-                                            <StackPanel Spacing="8">
-                                                <TextBlock Text="{loc:Loc '确认删除所选预设及其关联的应用规则吗？'}" TextWrapping="Wrap" />
-                                                <StackPanel Orientation="Horizontal" Spacing="8">
-                                                    <arc:Button Content="{loc:Loc '确认删除'}" Command="{Binding ConfirmDeleteProfileCommand}" Variant="Danger" />
-                                                    <arc:Button Content="{loc:Loc '取消'}" Command="{Binding CancelDeleteProfileCommand}" />
-                                                </StackPanel>
-                                            </StackPanel>
-                                        </Border>
                                     </StackPanel>
                                 </Border>
                             </Grid>

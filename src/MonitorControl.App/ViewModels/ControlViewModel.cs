@@ -68,7 +68,6 @@ public sealed partial class ControlViewModel : ObservableObject
     private MonitorProfile? _draftProfile;
     private bool _isEditingProfile;
     private string _draftProfileName = "";
-    private bool _isConfirmingProfileDelete;
     private ProfileSettingItemViewModel? _selectedProfileSetting;
     private bool _isLoadingProfiles;
     private bool _isAutomationEnabled;
@@ -129,9 +128,7 @@ public sealed partial class ControlViewModel : ObservableObject
         ToggleHdrCommand = new AsyncCommand(ToggleHdrAsync, () => IsHdrSupported && SelectedMonitor is not null);
         SaveProfileCommand = new AsyncCommand(SaveProfileAsync, () => SelectedMonitor is not null && !string.IsNullOrWhiteSpace(ProfileName) && !IsEditingProfile);
         ApplyProfileCommand = new AsyncCommand(ApplyProfileAsync, () => SelectedMonitor is not null && SelectedProfile is not null && !IsLoading && !IsEditingProfile);
-        DeleteProfileCommand = new AsyncCommand(RequestDeleteProfileAsync, () => SelectedProfile is not null && !IsEditingProfile && !IsConfirmingProfileDelete);
-        ConfirmDeleteProfileCommand = new AsyncCommand(DeleteProfileAsync, () => SelectedProfile is not null && IsConfirmingProfileDelete);
-        CancelDeleteProfileCommand = new AsyncCommand(() => { IsConfirmingProfileDelete = false; return Task.CompletedTask; });
+        DeleteProfileCommand = new AsyncCommand(RequestDeleteProfileAsync, () => SelectedProfile is not null && !IsEditingProfile);
         EditProfileCommand = new AsyncCommand(BeginEditProfileAsync, () => SelectedProfile is not null && SelectedMonitor is not null && !IsEditingProfile);
         SaveProfileEditsCommand = new AsyncCommand(SaveProfileEditsAsync, () => IsEditingProfile && !string.IsNullOrWhiteSpace(DraftProfileName));
         CancelProfileEditsCommand = new AsyncCommand(CancelProfileEditsAsync, () => IsEditingProfile);
@@ -202,28 +199,13 @@ public sealed partial class ControlViewModel : ObservableObject
             OnPropertyChanged(nameof(IsNotEditingProfile));
             OnPropertyChanged(nameof(HasProfileDetail));
             OnPropertyChanged(nameof(HasProfilesOrEditing));
-            OnPropertyChanged(nameof(IsNotEditingOrConfirmingDelete));
-            OnPropertyChanged(nameof(CanChangeProfileSelection));
-            OnPropertyChanged(nameof(CanChangeMonitorSelection));
             RaiseProfileCommands();
         }
     }
-    public bool IsConfirmingProfileDelete
-    {
-        get => _isConfirmingProfileDelete;
-        private set
-        {
-            if (!SetField(ref _isConfirmingProfileDelete, value)) return;
-            if (DeleteProfileCommand is AsyncCommand request) request.RaiseCanExecuteChanged();
-            if (ConfirmDeleteProfileCommand is AsyncCommand confirm) confirm.RaiseCanExecuteChanged();
-            OnPropertyChanged(nameof(IsNotEditingOrConfirmingDelete));
-        }
-    }
     public bool CanEditProfiles => IsEditingProfile;
-    public bool CanChangeProfileSelection => !IsEditingProfile && !IsConfirmingProfileDelete;
+    public bool CanChangeProfileSelection => !IsEditingProfile;
     public bool CanChangeMonitorSelection => HasMonitors && CanChangeProfileSelection;
     public bool IsNotEditingProfile => !IsEditingProfile;
-    public bool IsNotEditingOrConfirmingDelete => !IsEditingProfile && !IsConfirmingProfileDelete;
     public bool HasProfileDetail => HasSelectedProfile || IsEditingProfile;
     public bool HasProfilesOrEditing => HasProfiles || IsEditingProfile;
     public async Task<bool> PrepareForLeavingProfileEditorAsync()
@@ -249,8 +231,6 @@ public sealed partial class ControlViewModel : ObservableObject
     public ICommand SaveProfileCommand { get; }
     public ICommand ApplyProfileCommand { get; }
     public ICommand DeleteProfileCommand { get; }
-    public ICommand ConfirmDeleteProfileCommand { get; }
-    public ICommand CancelDeleteProfileCommand { get; }
     public ICommand EditProfileCommand { get; }
     public ICommand SaveProfileEditsCommand { get; }
     public ICommand CancelProfileEditsCommand { get; }
@@ -298,6 +278,8 @@ public sealed partial class ControlViewModel : ObservableObject
     public Func<string, Task<string?>>? PromptRgbProfileFileNameAsync { get; set; }
     public Func<Task<string?>>? ResolveUnsavedProfileEditsAsync { get; set; }
     public Func<Task<bool>>? ConfirmDiscardProfileEditsAsync { get; set; }
+    /// <summary>Set by the owning window to confirm preset deletion with a modal dialog.</summary>
+    public Func<string, Task<bool>>? ConfirmProfileDeletionAsync { get; set; }
     public Func<string, Task<bool>>? ConfirmGeneratedRgbProfileDeletionAsync { get; set; }
     public Func<Task<string?>>? PickDisplayColorProfileFileAsync { get; set; }
     public bool IsAutomationSupported => _foregroundApplicationMonitor is not null;

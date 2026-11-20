@@ -100,4 +100,8 @@ public sealed class ProfileSettingItemViewModel : ObservableObject
 public sealed record ProfileSettingOptionViewModel(string Value, string Label, bool IsAvailable = true)
 {
     public string LocalizedLabel => MonitorControl.App.Services.LocalizationService.Translate(Label);
+
+    // Arc pickers fall back to ToString() when no TextSelector/ItemTemplate is supplied.
+    // Returning the localized label keeps every picker readable in both UI languages.
+    public override string ToString() => LocalizedLabel;
 }

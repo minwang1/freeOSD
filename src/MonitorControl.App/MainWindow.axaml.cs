@@ -7,6 +7,7 @@ using System.Reflection;
 using Avalonia.Controls;
 using Avalonia.Threading;
 using Avalonia.Controls.Templates;
+using Avalonia.Input;
 using Avalonia.Layout;
 using Avalonia.Media;
 using Avalonia.Platform;
@@ -78,6 +79,7 @@ public partial class MainWindow : Window
         _viewModel.ConfirmGeneratedRgbProfileDeletionAsync = ConfirmGeneratedRgbProfileDeletionAsync;
         _viewModel.ResolveUnsavedProfileEditsAsync = PromptUnsavedProfileEditsAsync;
         _viewModel.ConfirmDiscardProfileEditsAsync = ConfirmDiscardProfileEditsAsync;
+        _viewModel.ConfirmProfileDeletionAsync = ConfirmProfileDeletionAsync;
         DataContext = _viewModel;
         ConfigureAppearancePickers(appearanceMode, accentColor, language);
         if (this.FindControl<TextBlock>("VersionText") is { } versionText)
@@ -304,6 +306,56 @@ public partial class MainWindow : Window
         return await dialog.ShowDialog<bool>(this);
     }
 
+    /// <summary>
+    /// Modal confirmation shown before a monitor preset and its app rules are removed.
+    /// Closing the dialog with Esc or the title-bar close button returns false, so the
+    /// caller leaves the profile, rules, default preset, and selection unchanged.
+    /// </summary>
+    private async Task<bool> ConfirmProfileDeletionAsync(string profileName)
+    {
+        var message = new TextBlock
+        {
+            Text = T($"确认删除预设“{profileName}”及其关联的应用规则吗？\n关联的应用规则会一并删除；若它是默认预设，默认预设将被清除。"),
+            TextWrapping = Avalonia.Media.TextWrapping.Wrap,
+            Margin = new Avalonia.Thickness(20, 18, 20, 12)
+        };
+        var cancelButton = new ArcButton { Content = T("取消"), MinWidth = 88, Variant = TKCode.Arc.ButtonVariant.Secondary, Size = TKCode.Arc.ControlSize.Small };
+        var deleteButton = new ArcButton { Content = T("删除"), MinWidth = 110, Variant = TKCode.Arc.ButtonVariant.Danger, Size = TKCode.Arc.ControlSize.Small };
+        var buttons = new StackPanel
+        {
+            Orientation = Avalonia.Layout.Orientation.Horizontal,
+            HorizontalAlignment = Avalonia.Layout.HorizontalAlignment.Right,
+            Spacing = 10,
+            Margin = new Avalonia.Thickness(20, 8, 20, 16),
+            Children = { cancelButton, deleteButton }
+        };
+        var dialog = new Window
+        {
+            Title = T("确认删除"),
+            Width = 520,
+            Height = 210,
+            MinWidth = 520,
+            MinHeight = 210,
+            MaxWidth = 520,
+            MaxHeight = 210,
+            WindowStartupLocation = WindowStartupLocation.CenterOwner,
+            CanResize = false,
+            Content = new StackPanel { Spacing = 8, Children = { message, buttons } }
+        };
+        cancelButton.Click += (_, _) => dialog.Close(false);
+        deleteButton.Click += (_, _) => dialog.Close(true);
+        // Avalonia does not close a window on Esc by itself; treat it as an explicit cancel
+        // so the caller leaves the profile and its rules untouched.
+        dialog.KeyDown += (_, keyEvent) =>
+        {
+            if (keyEvent.Key != Key.Escape) return;
+            keyEvent.Handled = true;
+            dialog.Close(false);
+        };
+        dialog.Opened += (_, _) => cancelButton.Focus();
+        return await dialog.ShowDialog<bool>(this);
+    }
+
     private void CloseToTray(object? sender, WindowClosingEventArgs eventArgs)
     {
         if (AllowClose || !TrayAvailable) return;
@@ -352,6 +404,7 @@ public partial class MainWindow : Window
             _viewModel.ConfirmGeneratedRgbProfileDeletionAsync = null;
             _viewModel.ResolveUnsavedProfileEditsAsync = null;
             _viewModel.ConfirmDiscardProfileEditsAsync = null;
+            _viewModel.ConfirmProfileDeletionAsync = null;
             _viewModel.Dispose();
         }
     }

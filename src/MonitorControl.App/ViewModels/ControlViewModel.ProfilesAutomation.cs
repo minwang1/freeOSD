@@ -112,31 +112,50 @@ public sealed partial class ControlViewModel : ObservableObject
         catch (Exception exception) { ProfileStatus = $"保存预设失败：{exception.Message}"; }
     }
 
-    private async Task DeleteProfileAsync()
+    private async Task DeleteProfileAsync(string profileName)
     {
-        if (SelectedProfile is not { } profile) return;
+        if (string.IsNullOrWhiteSpace(profileName)) return;
+        // Never delete a profile that is no longer the saved selection: the confirmation
+        // dialog names a specific preset and stale state must not remove another one.
+        if (SelectedProfile is not { Name: var selectedName } ||
+            !string.Equals(selectedName, profileName, StringComparison.OrdinalIgnoreCase))
+        {
+            ProfileStatus = $"所选预设已变化，未删除预设“{profileName}”。请重新选择后重试。";
+            return;
+        }
         try
         {
-            if (!await _profileStore.DeleteAsync(profile.Name))
-                throw new FileNotFoundException($"找不到预设“{profile.Name}”对应的文件。请重新加载预设后重试。");
-            IsConfirmingProfileDelete = false;
+            if (!await _profileStore.DeleteAsync(profileName))
+                throw new FileNotFoundException($"找不到预设“{profileName}”对应的文件。请重新加载预设后重试。");
             SelectedProfile = null;
             await LoadProfilesAsync();
-            var removedRules = AutomationRules.Where(rule => string.Equals(rule.ProfileName, profile.Name, StringComparison.OrdinalIgnoreCase)).ToArray();
+            var removedRules = AutomationRules.Where(rule => string.Equals(rule.ProfileName, profileName, StringComparison.OrdinalIgnoreCase)).ToArray();
             foreach (var rule in removedRules) AutomationRules.Remove(rule);
             if (_selectedAutomationRule is not null && removedRules.Contains(_selectedAutomationRule)) SelectedAutomationRule = null;
             if (removedRules.Length > 0) await SaveAutomationRulesAsync();
-            if (string.Equals(DefaultAutomationProfile?.Name, profile.Name, StringComparison.OrdinalIgnoreCase))
+            if (string.Equals(DefaultAutomationProfile?.Name, profileName, StringComparison.OrdinalIgnoreCase))
                 DefaultAutomationProfile = null;
-            ProfileStatus = $"已删除预设“{profile.Name}”。";
+            ProfileStatus = $"已删除预设“{profileName}”。";
         }
         catch (Exception exception) { ProfileStatus = $"删除预设失败：{exception.Message}"; }
     }
 
-    private Task RequestDeleteProfileAsync()
+    /// <summary>
+    /// Asks the owning window to show a modal confirmation, then deletes the preset.
+    /// Cancelling or closing the dialog leaves the profile, its rules, the default preset,
+    /// and the current selection untouched.
+    /// </summary>
+    private async Task RequestDeleteProfileAsync()
     {
-        if (SelectedProfile is not null) IsConfirmingProfileDelete = true;
-        return Task.CompletedTask;
+        if (SelectedProfile is not { } profile) return;
+        // Deleting is destructive, so a missing dialog callback means "not confirmed".
+        if (ConfirmProfileDeletionAsync is null)
+        {
+            ProfileStatus = "删除确认对话框不可用，未删除预设。";
+            return;
+        }
+        if (!await ConfirmProfileDeletionAsync(profile.Name)) return;
+        await DeleteProfileAsync(profile.Name);
     }
 
     private async Task ApplyProfileAsync()
@@ -326,9 +345,20 @@ public sealed partial class ControlViewModel : ObservableObject
         else ProfileStatus = summary;
     }
 
+    /// <summary>
+    /// VCP red/green/blue gain values (0x16/0x18/0x1A) stay in the saved profile for
+    /// compatibility, but they are deliberately not shown as individual rows here. RGB
+    /// calibration is managed as a single design-defined setting and on the color page.
+    /// </summary>
+    private static readonly byte[] HiddenProfileSettingVcpCodes = [0x16, 0x18, 0x1A];
+
     private void RebuildProfileSettingItems(MonitorProfile? profile)
     {
+        // A background capability/mode refresh must not discard edits that are already
+        // in progress.
+        if (IsEditingProfile) return;
         ProfileSettingItems.Clear();
+        SelectedProfileSetting = null;
         AvailableProfileDisplayModes.Clear();
         foreach (var availableMode in _availableDisplayModes) AvailableProfileDisplayModes.Add(availableMode);
         if (profile is null)
@@ -345,6 +375,7 @@ public sealed partial class ControlViewModel : ObservableObject
         var disabledCodes = profile.DisabledVcpCodes ?? [];
         foreach (var item in profile.VcpValues.OrderBy(pair => pair.Key))
         {
+            if (HiddenProfileSettingVcpCodes.Contains(item.Key)) continue;
             var control = ContinuousControls.Concat(DiscreteControls).FirstOrDefault(candidate => candidate.Code == item.Key);
             var name = item.Key == 0x14 ? "色温" : control?.DisplayName ?? $"VCP 0x{item.Key:X2}";
             // IsEnabled reflects the stored disabled state only; editability is separate.
@@ -490,6 +521,15 @@ public sealed partial class ControlViewModel : ObservableObject
                 if (!item.IsEnabled) disabled.Add(code);
             }
         }
+        // The RGB gain rows (0x16/0x18/0x1A) are intentionally hidden from the editor.
+        // Carry their stored values and enabled flags through unchanged so editing or
+        // removing other rows can never silently delete them from the profile.
+        foreach (var code in HiddenProfileSettingVcpCodes)
+        {
+            if (!draft.VcpValues.TryGetValue(code, out var hiddenValue)) continue;
+            vcp[code] = hiddenValue;
+            if ((draft.DisabledVcpCodes ?? []).Contains(code)) disabled.Add(code);
+        }
         try
         {
             draft = draft with
@@ -532,10 +572,10 @@ public sealed partial class ControlViewModel : ObservableObject
             OnPropertyChanged(nameof(HasProfiles));
             OnPropertyChanged(nameof(HasNoProfiles));
             OnPropertyChanged(nameof(HasProfilesOrEditing));
-            SelectedProfile = draft;
             foreach (var item in ProfileSettingItems) item.CanEdit = false;
             IsEditingProfile = false;
             _draftProfile = null;
+            SelectedProfile = draft;
             ProfileStatus = $"已保存预设“{draft.Name}”的修改。";
             RaiseProfileCommands();
             RaiseAutomationCommands();
