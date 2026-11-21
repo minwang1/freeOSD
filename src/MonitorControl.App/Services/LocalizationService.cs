@@ -17,6 +17,7 @@ public sealed class LocalizationService : INotifyPropertyChanged
     private static readonly IReadOnlyDictionary<string, (string Zh, string En)> Texts = new Dictionary<string, (string, string)>
     {
         ["Nav.Control"] = ("◉  控制", "◉  Controls"),
+        ["Nav.Curves"] = ("◐  曲线", "◐  Curves"),
         ["Nav.Profiles"] = ("▣  预设与自动化", "▣  Profiles & Automation"),
         ["Nav.Color"] = ("◈  色彩管理", "◈  Color Management"),
         ["Nav.Settings"] = ("⚙  设置", "⚙  Settings"),
@@ -24,6 +25,8 @@ public sealed class LocalizationService : INotifyPropertyChanged
         ["Header.Rescan"] = ("⟳ 重新扫描", "⟳ Rescan"),
         ["Page.Control"] = ("控制", "Controls"),
         ["Page.ControlDescription"] = ("调节显示器画面、色彩与输入源。只显示当前设备声明支持的控制。", "Adjust display, color, and input source. Only controls supported by this device are shown."),
+        ["Page.Curves"] = ("每日亮度/色温曲线", "Daily Brightness / Color Temperature Curve"),
+        ["Page.CurvesDescription"] = ("按本地时钟在一天内自动调节亮度与色温，曲线按显示器分别保存。", "Adjust brightness and color temperature over the day by local clock; curves are saved per display."),
         ["Page.Color"] = ("色彩管理", "Color Management"),
         ["Page.Profiles"] = ("预设与自动化", "Profiles & Automation"),
         ["Settings.Title"] = ("设置", "Settings"),
@@ -151,7 +154,28 @@ public sealed class LocalizationService : INotifyPropertyChanged
         ("MHC2 结构头不足 36 字节。", "MHC2 structure header is shorter than 36 bytes."), ("MHC2 类型签名不匹配。", "MHC2 type signature does not match."), ("MHC2 保留字段非零。", "MHC2 reserved field is nonzero."), ("LUT 点数 ", "LUT entry count "), (" 超过 Windows 上限 4096。", " exceeds the Windows limit of 4096."),
         ("矩阵数据超出 MHC2 标签边界。", "Matrix data exceeds the MHC2 tag boundary."), ("LUT 数据头超出 MHC2 标签边界。", "LUT data header exceeds the MHC2 tag boundary."), ("LUT 数据类型不是 sf32。", "LUT data type is not sf32."), ("LUT 保留字段非零。", "LUT reserved field is nonzero."), ("LUT 数据超出 MHC2 标签边界。", "LUT data exceeds the MHC2 tag boundary."),
         ("标签头不足 12 字节。", "Tag header is shorter than 12 bytes."), ("标签签名不匹配。", "Tag signature does not match."), ("公式类型数据不足 48 字节。", "Formula type data is shorter than 48 bytes."), ("不支持的 gamma 类型 ", "Unsupported gamma type "), ("表格类型头不足 18 字节。", "Table type header is shorter than 18 bytes."),
-        ("通道数和每通道采样点数必须大于零。", "Channel count and sample count per channel must be greater than zero."), ("每个采样值的字节数 ", "Bytes per sample "), (" 不受支持。", " are not supported."), ("采样表长度不足（需要 ", "Sample table is too short (requires "), (" 字节，标签为 ", " bytes; tag has "), (" 字节）。", " bytes).")
+        ("通道数和每通道采样点数必须大于零。", "Channel count and sample count per channel must be greater than zero."), ("每个采样值的字节数 ", "Bytes per sample "), (" 不受支持。", " are not supported."), ("采样表长度不足（需要 ", "Sample table is too short (requires "), (" 字节，标签为 ", " bytes; tag has "), (" 字节）。", " bytes)."),
+        ("启用", "Enable"), ("禁用", "Disable"),
+        ("曲线已加载。", "Curve loaded."),
+        ("等待显示器数据。", "Waiting for display data."),
+        ("尚未读取显示器能力。", "Display capabilities have not been read yet."),
+        ("已按当前显示器数值创建曲线。", "Curves were created from the display's current values."),
+        ("已加载此显示器保存的曲线设置。", "Loaded the saved curves for this display."),
+        ("正在按本地时间应用曲线。", "Applying curves by local time."),
+        ("两条曲线均已禁用，调度不写入。", "Both curves are disabled; the scheduler writes nothing."),
+        ("未选择显示器，曲线调度已暂停。", "No display selected; curve scheduling is paused."),
+        ("读取曲线设置失败：", "Failed to read curve settings: "),
+        ("保存曲线失败：", "Failed to save curves: "),
+        ("未选择显示器。", "No display is selected."),
+        ("当前显示器没有该控件。", "This display does not expose that control."),
+        ("显示器选择已变化，已跳过本次写入。", "The selected display changed; this write was skipped."),
+        ("此曲线在当前显示器上不可用，未写入。", "This curve is unavailable on the current display; nothing was written."),
+        ("曲线已禁用，未写入。", "The curve is disabled; nothing was written."),
+        ("输出未变化，跳过写入", "Output unchanged; no write was needed"),
+        ("写入失败：", "Write failed: "),
+        ("点击图表空白处添加锚点。", "Click an empty spot on the chart to add an anchor."),
+        ("删除该锚点", "Delete this anchor"),
+        ("锚点列表", "Anchor list")
     ];
 
     public event PropertyChangedEventHandler? PropertyChanged;

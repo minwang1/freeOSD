@@ -240,11 +240,18 @@ public sealed partial class ControlViewModel : ObservableObject
                     var actual = await _backend.ReadVcpAsync(monitor.Id, entry.Key);
                     if (actual.Current != entry.Value) throw new InvalidOperationException($"读回值为 {actual.Current}，目标值为 {entry.Value}。");
                     control.SetReadValue(actual.Current);
+                    if (entry.Key is CurveCapabilityMapper.BrightnessVcpCode or CurveCapabilityMapper.ColorTemperatureVcpCode)
+                        _curveScheduler?.NotifyExternalVcpWrite(monitor.Id, entry.Key, actual.Current, verified: true);
                     applied++;
                 }
                 finally { _deviceGate.Release(); }
             }
-            catch (Exception exception) { issues.Add($"{control.Name} (0x{entry.Key:X2}): {exception.Message}"); }
+            catch (Exception exception)
+            {
+                issues.Add($"{control.Name} (0x{entry.Key:X2}): {exception.Message}");
+                if (entry.Key is CurveCapabilityMapper.BrightnessVcpCode or CurveCapabilityMapper.ColorTemperatureVcpCode)
+                    _curveScheduler?.NotifyExternalVcpWrite(monitor.Id, entry.Key, null, verified: false);
+            }
         }
 
         if (profile.ColorProfilePath is { } colorProfilePath && profile.RgbGainAdjustment is null && profile.ColorProfileEnabled)

@@ -42,6 +42,30 @@ public abstract class ObservableObject : INotifyPropertyChanged
     protected static string Localize(string text) => MonitorControl.App.Services.LocalizationService.Translate(text);
 }
 
+public sealed class RelayCommand : ICommand
+{
+    private readonly Action _execute;
+    private readonly Func<bool>? _canExecute;
+
+    public RelayCommand(Action execute, Func<bool>? canExecute = null)
+    {
+        _execute = execute ?? throw new ArgumentNullException(nameof(execute));
+        _canExecute = canExecute;
+    }
+
+    public event EventHandler? CanExecuteChanged;
+
+    public bool CanExecute(object? parameter) => _canExecute?.Invoke() ?? true;
+
+    public void Execute(object? parameter)
+    {
+        if (!CanExecute(parameter)) return;
+        _execute();
+    }
+
+    public void RaiseCanExecuteChanged() => CanExecuteChanged?.Invoke(this, EventArgs.Empty);
+}
+
 public sealed class AsyncCommand : ICommand
 {
     private readonly Func<Task> _execute;

@@ -488,6 +488,11 @@ public partial class MainWindow : Window
         if (_viewModel is not null && await _viewModel.PrepareForLeavingProfileEditorAsync()) _viewModel.IsControlTab = true;
     }
 
+    private async void OnCurvesTabClick(object? sender, Avalonia.Interactivity.RoutedEventArgs eventArgs)
+    {
+        if (_viewModel is not null && await _viewModel.PrepareForLeavingProfileEditorAsync()) _viewModel.IsCurveTab = true;
+    }
+
     private async void OnColorManagementTabClick(object? sender, Avalonia.Interactivity.RoutedEventArgs eventArgs)
     {
         if (_viewModel is not null && await _viewModel.PrepareForLeavingProfileEditorAsync()) _viewModel.IsColorManagementTab = true;
