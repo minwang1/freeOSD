@@ -20,7 +20,9 @@ public static class CurveEvaluator
     /// <summary>Upper bound on stored anchors; keeps persisted files and hit testing bounded.</summary>
     public const int MaxPoints = 256;
 
-    private const double TimeEpsilon = 0.0001;
+    /// <summary>Absorbs floating-point noise when two anchors are treated as the same minute.</summary>
+    public const double TimeEpsilon = 0.0001;
+
     private const double ValueEpsilon = 0.000001;
 
     /// <summary>Wraps a minute offset into the half-open local day [0, 1440).</summary>
@@ -35,6 +37,14 @@ public static class CurveEvaluator
     /// <summary>
     /// Produces the canonical anchor list: finite values only, sorted by time, one anchor per
     /// distinct time (a later entry replaces an earlier duplicate), capped at <see cref="MaxPoints"/>.
+    ///
+    /// When the cap is exceeded the result is thinned deterministically: the first and last anchor
+    /// are always kept and the remaining ones are dropped in order of how little the polyline would
+    /// change without them (the smallest gap between their surviving neighbours first). Truncating
+    /// the sorted list instead would be both order-dependent and shape-dependent — the same curve
+    /// would survive differently depending on where the surplus anchors happened to sit, and a
+    /// 1440-point generated curve would lose the whole afternoon while keeping a dense midnight
+    /// cluster. Ties break toward the lower minute, so the same input always yields the same list.
     /// </summary>
     public static IReadOnlyList<CurvePoint> Normalize(IReadOnlyList<CurvePoint>? points)
     {
@@ -61,10 +71,85 @@ public static class CurveEvaluator
             }
 
             result.Add(point);
-            if (result.Count == MaxPoints) break;
         }
 
-        return result;
+        return result.Count > MaxPoints ? Thin(result, MaxPoints) : result;
+    }
+
+    /// <summary>
+    /// Reduces an already sorted, distinct-time list to <paramref name="maximum"/> anchors.
+    /// Removal candidates live in a linked list so a removal only touches its two neighbours, and a
+    /// min-heap ordered by (cost, minute) supplies the next drop, which keeps the whole pass at
+    /// O(n log n) even for a hostile input file with far more anchors than the cap.
+    /// </summary>
+    private static IReadOnlyList<CurvePoint> Thin(List<CurvePoint> points, int maximum)
+    {
+        if (maximum <= 0) return Array.Empty<CurvePoint>();
+        if (maximum == 1) return new List<CurvePoint>(1) { points[0] };
+        if (points.Count <= maximum) return points;
+
+        var count = points.Count;
+        var previous = new int[count];
+        var next = new int[count];
+        var alive = new bool[count];
+        var currentCost = new double[count];
+        for (var index = 0; index < count; index++)
+        {
+            previous[index] = index - 1;
+            next[index] = index + 1 < count ? index + 1 : -1;
+            alive[index] = true;
+            currentCost[index] = double.PositiveInfinity;
+        }
+
+        // The endpoints are the curve's identity at the day boundary, so they are never candidates.
+        var candidates = new PriorityQueue<int, (double Cost, double Minute)>(count);
+        for (var index = 1; index < count - 1; index++)
+        {
+            currentCost[index] = RemovalCost(points, previous[index], next[index]);
+            candidates.Enqueue(index, (currentCost[index], points[index].TimeMinutes));
+        }
+
+        var remaining = count;
+        while (remaining > maximum && candidates.Count > 0)
+        {
+            candidates.TryDequeue(out var index, out var entry);
+
+            // Stale entry: the anchor is gone, or a neighbour was removed and its cost moved on.
+            if (!alive[index] || entry.Cost != currentCost[index]) continue;
+
+            alive[index] = false;
+            remaining--;
+
+            var left = previous[index];
+            var right = next[index];
+            if (left >= 0) next[left] = right;
+            if (right >= 0) previous[right] = left;
+
+            Reconsider(left);
+            Reconsider(right);
+        }
+
+        var kept = new List<CurvePoint>(maximum);
+        for (var index = 0; index < count; index++)
+        {
+            if (alive[index]) kept.Add(points[index]);
+        }
+
+        return kept;
+
+        void Reconsider(int neighbour)
+        {
+            if (neighbour <= 0 || neighbour >= count - 1 || !alive[neighbour]) return;
+            var cost = RemovalCost(points, previous[neighbour], next[neighbour]);
+            currentCost[neighbour] = cost;
+            candidates.Enqueue(neighbour, (cost, points[neighbour].TimeMinutes));
+        }
+    }
+
+    private static double RemovalCost(List<CurvePoint> points, int left, int right)
+    {
+        if (left < 0 || right < 0) return double.PositiveInfinity;
+        return Math.Abs(points[right].Value - points[left].Value);
     }
 
     /// <summary>
@@ -255,8 +340,9 @@ public static class CurveEvaluator
     }
 
     /// <summary>
-    /// Produces a storable curve definition: enabled flag preserved, values constrained to the
-    /// reported range/options, and a base value that is usable while no anchor exists.
+    /// Produces a storable curve definition: enabled flag, provenance and generation date preserved,
+    /// values constrained to the reported range/options, and a base value that is usable while no
+    /// anchor exists.
     /// </summary>
     public static CurveSettings Sanitize(CurveSettings? settings, CurveDeviceRange range, double fallbackBaseValue)
     {
@@ -265,7 +351,7 @@ public static class CurveEvaluator
         var baseCandidate = settings is not null && double.IsFinite(settings.BaseValue) ? settings.BaseValue : fallbackBaseValue;
         var points = ClampPoints(settings?.Points ?? Array.Empty<CurvePoint>(), range);
         var baseValue = points.Count == 0 ? ClampToRange(baseCandidate, range) : baseCandidate;
-        return new CurveSettings(isEnabled, baseValue, points);
+        return new CurveSettings(isEnabled, baseValue, points, settings?.Source ?? CurveSource.Manual, settings?.AutoGeneratedDate);
     }
 
     /// <summary>Finds the reported option closest to a sampled value; ties prefer the lower option.</summary>
@@ -288,10 +374,17 @@ public static class CurveEvaluator
         return best;
     }
 
-    /// <summary>Formats a local clock position as HH:mm for status text and diagnostics.</summary>
+    /// <summary>
+    /// Formats a local clock position as HH:mm for status text, anchor lists and diagnostics.
+    ///
+    /// The minute is folded into the daily domain rather than clamped: a solar event that belongs to
+    /// the previous or the next local day is a legitimate wall-clock position, and clamping it to
+    /// 00:00 or 23:59 would silently mislabel it. A value that rounds up to 1440 is midnight.
+    /// </summary>
     public static string FormatClock(double timeMinutes)
     {
-        var total = (int)Math.Round(Math.Clamp(timeMinutes, 0, MinutesPerDay - TimeEpsilon), MidpointRounding.AwayFromZero);
+        var total = (int)Math.Round(NormalizeTime(timeMinutes), MidpointRounding.AwayFromZero);
+        if (total >= MinutesPerDay) total = 0;
         return $"{total / 60:00}:{total % 60:00}";
     }
 

@@ -237,13 +237,3 @@ public static class RefreshRateTrialCoordinatorTests
     }
 }
 
-internal static class Check
-{
-    public static void Equal<T>(T expected, T actual)
-    {
-        if (!EqualityComparer<T>.Default.Equals(expected, actual))
-        {
-            throw new InvalidOperationException($"Expected <{expected}> but got <{actual}>.");
-        }
-    }
-}

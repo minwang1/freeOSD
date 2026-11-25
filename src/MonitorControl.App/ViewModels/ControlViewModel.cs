@@ -292,6 +292,12 @@ public sealed partial class ControlViewModel : ObservableObject
     public Func<string, Task<bool>>? ConfirmProfileDeletionAsync { get; set; }
     public Func<string, Task<bool>>? ConfirmGeneratedRgbProfileDeletionAsync { get; set; }
     public Func<Task<string?>>? PickDisplayColorProfileFileAsync { get; set; }
+    /// <summary>
+    /// Set by the owning window to confirm rebuilding a curve file that cannot be read. The old
+    /// document is copied aside first, so the dialog says what will be kept rather than what will be
+    /// deleted.
+    /// </summary>
+    public Func<Task<bool>>? ConfirmCurveFileResetAsync { get; set; }
     public bool IsAutomationSupported => _foregroundApplicationMonitor is not null;
     public IInstalledApplicationCatalog? InstalledApplicationCatalog => _installedApplicationCatalog;
     public ValueTask<string?> GetPreviousForegroundExecutablePathAsync() =>
@@ -494,6 +500,13 @@ public sealed partial class ControlViewModel : ObservableObject
 
     public void Dispose()
     {
+        DisposeCurveAuto();
+        // 防抖里排着的那一次保存会访问已释放的 VM 与曲线状态，必须在释放前取消掉。
+        _curveSaveDebounce?.Cancel();
+        _curveSaveDebounce?.Dispose();
+        _curveSaveDebounce = null;
+        _brightnessCurve.SettingsChanged -= OnCurveSettingsChanged;
+        _colorTemperatureCurve.SettingsChanged -= OnCurveSettingsChanged;
         _curveScheduler?.Dispose();
         if (_foregroundApplicationMonitor is not null)
         {

@@ -464,16 +464,96 @@
                         <TextBlock Text="{loc:Loc Page.CurvesDescription}" Foreground="{arc:ArcDesignTokenResource TextSecondary}" />
                     </StackPanel>
 
+                    <!-- Automatic curves. The recipe below is turned into ordinary anchors by
+                         CurveAutoBuilder, so the two cards further down keep their shape, capability
+                         gating and storage exactly as they were for manual curves. -->
+                    <Border Background="{arc:ArcDesignTokenResource Surface}" BorderBrush="{arc:ArcDesignTokenResource BorderSubtle}" BorderThickness="1" CornerRadius="{arc:ArcDesignTokenResource RadiusPanel}" Padding="22">
+                        <Grid RowDefinitions="Auto,Auto,Auto,Auto,Auto" RowSpacing="12">
+                            <Grid Grid.Row="0" ColumnDefinitions="*,Auto,Auto" ColumnSpacing="12" VerticalAlignment="Center">
+                                <StackPanel Grid.Column="0" Spacing="4">
+                                    <TextBlock Text="{loc:Loc '自动曲线'}" FontSize="{arc:ArcDesignTokenResource TypeLG}" FontWeight="SemiBold" />
+                                    <TextBlock Text="{loc:Loc '按所在位置的经纬度、时区和当天的日出日落时间生成两条曲线；日期变化时会自动重算。'}"
+                                               Foreground="{arc:ArcDesignTokenResource TextSecondary}" TextWrapping="Wrap" />
+                                </StackPanel>
+                                <arc:Switch Grid.Column="1" Content="{loc:Loc '启用'}" IsChecked="{Binding CurveAuto.IsEnabled, Mode=TwoWay}" VerticalAlignment="Center" />
+                                <arc:Button Grid.Column="2" Classes="field-action" Content="{loc:Loc '按位置重新生成'}"
+                                            Command="{Binding CurveAuto.RegenerateCommand}" />
+                            </Grid>
+
+                            <Grid Grid.Row="1" ColumnDefinitions="Auto,*,Auto,*,Auto,*" ColumnSpacing="8">
+                                <TextBlock Grid.Column="0" Text="{loc:Loc '纬度'}" VerticalAlignment="Center" />
+                                <arc:Input Grid.Column="1" Classes="field-picker" Text="{Binding CurveAuto.LatitudeText, Mode=TwoWay}" />
+                                <TextBlock Grid.Column="2" Text="{loc:Loc '经度'}" VerticalAlignment="Center" />
+                                <arc:Input Grid.Column="3" Classes="field-picker" Text="{Binding CurveAuto.LongitudeText, Mode=TwoWay}" />
+                                <TextBlock Grid.Column="4" Text="{loc:Loc '时区'}" VerticalAlignment="Center" />
+                                <arc:Input Grid.Column="5" Classes="field-picker" Text="{Binding CurveAuto.TimeZoneText, Mode=TwoWay}" />
+                            </Grid>
+
+                            <Grid Grid.Row="2" ColumnDefinitions="Auto,*,Auto,*,Auto,*" ColumnSpacing="8">
+                                <TextBlock Grid.Column="0" Text="{loc:Loc '白天亮度 %'}" VerticalAlignment="Center" />
+                                <arc:Input Grid.Column="1" Classes="field-picker" Text="{Binding CurveAuto.DayBrightnessText, Mode=TwoWay}" />
+                                <TextBlock Grid.Column="2" Text="{loc:Loc '夜间亮度 %'}" VerticalAlignment="Center" />
+                                <arc:Input Grid.Column="3" Classes="field-picker" Text="{Binding CurveAuto.NightBrightnessText, Mode=TwoWay}" />
+                                <TextBlock Grid.Column="4" Text="{loc:Loc '白天色温 K'}" VerticalAlignment="Center" />
+                                <arc:Input Grid.Column="5" Classes="field-picker" Text="{Binding CurveAuto.DayKelvinText, Mode=TwoWay}" />
+                            </Grid>
+
+                            <Grid Grid.Row="3" ColumnDefinitions="Auto,*,Auto,*,Auto,*" ColumnSpacing="8">
+                                <TextBlock Grid.Column="0" Text="{loc:Loc '夜间色温 K'}" VerticalAlignment="Center" />
+                                <arc:Input Grid.Column="1" Classes="field-picker" Text="{Binding CurveAuto.NightKelvinText, Mode=TwoWay}" />
+                                <TextBlock Grid.Column="2" Text="{loc:Loc '早晨过渡 分钟'}" VerticalAlignment="Center" />
+                                <arc:Input Grid.Column="3" Classes="field-picker" Text="{Binding CurveAuto.MorningBlendText, Mode=TwoWay}" />
+                                <TextBlock Grid.Column="4" Text="{loc:Loc '傍晚过渡 分钟'}" VerticalAlignment="Center" />
+                                <arc:Input Grid.Column="5" Classes="field-picker" Text="{Binding CurveAuto.EveningBlendText, Mode=TwoWay}" />
+                            </Grid>
+
+                            <StackPanel Grid.Row="4" Spacing="4">
+                                <TextBlock Text="{Binding CurveAuto.SummaryText}" FontSize="{arc:ArcDesignTokenResource TypeXS}" TextWrapping="Wrap" />
+                                <TextBlock Text="{Binding CurveAuto.StatusText}" FontSize="{arc:ArcDesignTokenResource TypeXS}"
+                                           Foreground="{arc:ArcDesignTokenResource TextSecondary}" TextWrapping="Wrap" />
+                                <TextBlock Text="{Binding CurveAuto.LocationWarningText}" FontSize="{arc:ArcDesignTokenResource TypeXS}"
+                                           Foreground="{arc:ArcDesignTokenResource TextSecondary}" TextWrapping="Wrap"
+                                           IsVisible="{Binding CurveAuto.HasLocationWarning}" />
+                                <TextBlock Text="{Binding CurveAuto.ValidationText}" FontSize="{arc:ArcDesignTokenResource TypeXS}"
+                                           Foreground="{arc:ArcDesignTokenResource Danger}" TextWrapping="Wrap"
+                                           IsVisible="{Binding CurveAuto.HasValidation}" />
+                            </StackPanel>
+                        </Grid>
+                    </Border>
+
+                    <!-- 曲线文件损坏到需要重建时才会出现：普通保存已被一律拒绝，这里是唯一的恢复入口。
+                         整块按 CanResetCurveFile 折叠，平时不占版面；重建会先把旧文件另存为 corrupt 副本。 -->
+                    <Border IsVisible="{Binding CanResetCurveFile}"
+                            Background="{arc:ArcDesignTokenResource Surface}" BorderBrush="{arc:ArcDesignTokenResource BorderSubtle}"
+                            BorderThickness="1" CornerRadius="{arc:ArcDesignTokenResource RadiusPanel}" Padding="22">
+                        <Grid ColumnDefinitions="*,Auto" ColumnSpacing="16">
+                            <StackPanel Grid.Column="0" Spacing="4">
+                                <TextBlock Text="{loc:Loc '曲线文件已损坏'}" FontSize="{arc:ArcDesignTokenResource TypeLG}" FontWeight="SemiBold" />
+                                <TextBlock Text="{Binding CurvePageStatus}"
+                                           Foreground="{arc:ArcDesignTokenResource TextSecondary}" TextWrapping="Wrap" />
+                            </StackPanel>
+                            <arc:Button Grid.Column="1" Classes="field-action" Content="{loc:Loc '重建曲线文件'}"
+                                        Command="{Binding ResetCurveFileCommand}" VerticalAlignment="Center" />
+                        </Grid>
+                    </Border>
+
                     <Border Background="{arc:ArcDesignTokenResource Surface}" BorderBrush="{arc:ArcDesignTokenResource BorderSubtle}" BorderThickness="1" CornerRadius="{arc:ArcDesignTokenResource RadiusPanel}" Padding="22">
                         <Grid RowDefinitions="Auto,Auto,Auto,Auto" RowSpacing="12">
                             <Grid Grid.Row="0" ColumnDefinitions="*,Auto" ColumnSpacing="12" VerticalAlignment="Center">
-                                <TextBlock Grid.Column="0" Text="{Binding BrightnessCurve.Title}" FontSize="{arc:ArcDesignTokenResource TypeLG}" FontWeight="SemiBold" />
+                                <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="8">
+                                    <TextBlock Text="{Binding BrightnessCurve.Title}" FontSize="{arc:ArcDesignTokenResource TypeLG}" FontWeight="SemiBold" />
+                                    <TextBlock Text="{Binding BrightnessCurve.SourceLabel}" FontSize="{arc:ArcDesignTokenResource TypeXS}"
+                                               Foreground="{arc:ArcDesignTokenResource AccentStrong}" VerticalAlignment="Center" />
+                                    <TextBlock Text="{Binding BrightnessCurve.GeneratedDateLabel}" FontSize="{arc:ArcDesignTokenResource TypeXS}"
+                                               Foreground="{arc:ArcDesignTokenResource TextSecondary}" VerticalAlignment="Center"
+                                               IsVisible="{Binding BrightnessCurve.HasGeneratedDate}" />
+                                </StackPanel>
                                 <arc:Switch Grid.Column="1" Content="{loc:Loc '启用'}" IsChecked="{Binding BrightnessCurve.IsEnabled, Mode=TwoWay}"
                                             IsEnabled="{Binding BrightnessCurve.CanToggleEnabled}" VerticalAlignment="Center" />
                             </Grid>
                             <ScrollViewer Grid.Row="1" HorizontalScrollBarVisibility="Auto" VerticalScrollBarVisibility="Disabled">
                                 <Grid ColumnDefinitions="*,280" ColumnSpacing="16" MinWidth="736">
-                                    <controls:CurveChart Grid.Column="0" ViewModel="{Binding BrightnessCurve}"
+                                    <controls:CurveChart x:Name="BrightnessCurveChart" Grid.Column="0" ViewModel="{Binding BrightnessCurve}"
                                         IsCurveEnabled="{Binding BrightnessCurve.IsEnabled}"
                                         AccentBrush="{arc:ArcDesignTokenResource AccentStrong}"
                                         HorizontalAlignment="Stretch" MinWidth="440" Height="320"
@@ -531,13 +611,20 @@
                     <Border Background="{arc:ArcDesignTokenResource Surface}" BorderBrush="{arc:ArcDesignTokenResource BorderSubtle}" BorderThickness="1" CornerRadius="{arc:ArcDesignTokenResource RadiusPanel}" Padding="22">
                         <Grid RowDefinitions="Auto,Auto,Auto,Auto" RowSpacing="12">
                             <Grid Grid.Row="0" ColumnDefinitions="*,Auto" ColumnSpacing="12" VerticalAlignment="Center">
-                                <TextBlock Grid.Column="0" Text="{Binding ColorTemperatureCurve.Title}" FontSize="{arc:ArcDesignTokenResource TypeLG}" FontWeight="SemiBold" />
+                                <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="8">
+                                    <TextBlock Text="{Binding ColorTemperatureCurve.Title}" FontSize="{arc:ArcDesignTokenResource TypeLG}" FontWeight="SemiBold" />
+                                    <TextBlock Text="{Binding ColorTemperatureCurve.SourceLabel}" FontSize="{arc:ArcDesignTokenResource TypeXS}"
+                                               Foreground="{arc:ArcDesignTokenResource AccentStrong}" VerticalAlignment="Center" />
+                                    <TextBlock Text="{Binding ColorTemperatureCurve.GeneratedDateLabel}" FontSize="{arc:ArcDesignTokenResource TypeXS}"
+                                               Foreground="{arc:ArcDesignTokenResource TextSecondary}" VerticalAlignment="Center"
+                                               IsVisible="{Binding ColorTemperatureCurve.HasGeneratedDate}" />
+                                </StackPanel>
                                 <arc:Switch Grid.Column="1" Content="{loc:Loc '启用'}" IsChecked="{Binding ColorTemperatureCurve.IsEnabled, Mode=TwoWay}"
                                             IsEnabled="{Binding ColorTemperatureCurve.CanToggleEnabled}" VerticalAlignment="Center" />
                             </Grid>
                             <ScrollViewer Grid.Row="1" HorizontalScrollBarVisibility="Auto" VerticalScrollBarVisibility="Disabled">
                                 <Grid ColumnDefinitions="*,280" ColumnSpacing="16" MinWidth="736">
-                                    <controls:CurveChart Grid.Column="0" ViewModel="{Binding ColorTemperatureCurve}"
+                                    <controls:CurveChart x:Name="ColorTemperatureCurveChart" Grid.Column="0" ViewModel="{Binding ColorTemperatureCurve}"
                                         IsCurveEnabled="{Binding ColorTemperatureCurve.IsEnabled}"
                                         AccentBrush="{arc:ArcDesignTokenResource AccentStrong}"
                                         HorizontalAlignment="Stretch" MinWidth="440" Height="320"
@@ -639,6 +726,28 @@
                     </Border>
                 </StackPanel>
             </ScrollViewer>
+
+            <!-- Unsaved-draft bar. It floats over the top of the page instead of taking part in the
+                 layout: while it sat inside the page stack, the first anchor drag pushed every card
+                 down and the whole page jumped. As an overlay only the bar appears; nothing moves.
+                 It is also the only way to keep or discard the edit: 保存 keeps the curves as manual
+                 curves and switches automatic mode off, 取消 restores the automatic anchors. -->
+            <Border Grid.Column="1" ZIndex="20" VerticalAlignment="Top" HorizontalAlignment="Stretch"
+                    Margin="28,10,28,0" IsVisible="{Binding HasCurveDraftVisible}"
+                    Background="{arc:ArcDesignTokenResource SurfaceRaised}"
+                    BorderBrush="{arc:ArcDesignTokenResource AccentStrong}" BorderThickness="1"
+                    CornerRadius="{arc:ArcDesignTokenResource RadiusPanel}" Padding="16,11"
+                    Opacity="0.9" BoxShadow="0 8 24 0 #40000000">
+                <Grid ColumnDefinitions="*,Auto,Auto" ColumnSpacing="12">
+                    <TextBlock Grid.Column="0" VerticalAlignment="Center" TextWrapping="Wrap"
+                               Text="{loc:Loc '已修改自动曲线，尚未保存。保存后曲线变为手动曲线并关闭自动模式；取消则恢复自动曲线。'}"
+                               Foreground="{arc:ArcDesignTokenResource TextSecondary}" />
+                    <arc:Button Grid.Column="1" Classes="field-action" Content="{loc:Loc '保存为手动曲线'}"
+                                Command="{Binding CommitCurveDraftCommand}" />
+                    <arc:Button Grid.Column="2" Classes="field-action" Content="{loc:Loc '取消'}"
+                                Command="{Binding CancelCurveDraftCommand}" />
+                </Grid>
+            </Border>
         </Grid>
 
         <Border Grid.Row="1" Background="{arc:ArcDesignTokenResource Scrim}" IsVisible="{Binding IsRefreshing}"

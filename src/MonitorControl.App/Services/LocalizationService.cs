@@ -98,6 +98,16 @@ public sealed class LocalizationService : INotifyPropertyChanged
         ["无法确定显示器名称。"] = "Could not determine the display name.", ["当前平台不支持 ICC 配置文件应用。"] = "Applying ICC profiles is not supported on this platform.", ["当前平台不支持 RGB ICC 校准。"] = "RGB ICC calibration is not supported on this platform.",
         ["当前显示器或 Windows 校准加载器不支持 VCGT，已跳过 RGB 校准。"] = "VCGT is unsupported by this display or the Windows calibration loader; RGB calibration was skipped.", ["当前 HDR 已开启，已跳过 SDR RGB 校准。"] = "HDR is enabled; SDR RGB calibration was skipped.",
         ["前台应用自动切换已启用；优先使用应用规则，未命中时应用默认预设。"] = "Automatic foreground-app switching is enabled. App rules take priority; the default preset is used when none match.", ["前台应用自动切换已关闭。"] = "Automatic foreground-app switching is disabled.",
+        ["曲线文件已损坏"] = "Curve file is damaged", ["重建曲线文件"] = "Rebuild curve file", ["重置曲线文件"] = "Reset curve file", ["重置"] = "Reset",
+        ["当前显示器的曲线文件已损坏，普通保存不会覆盖它。\n重置会先把现有文件另存为 corrupt 副本，再用界面上当前的曲线重建文件；若副本写不成，重置不会执行。"] = "The curve file for the current display is damaged, so a normal save will not overwrite it.\nResetting first copies the existing file aside as a corrupt copy, then rebuilds it from the curves currently on screen. If the copy cannot be written, nothing is reset.",
+        ["正在重建曲线文件…"] = "Rebuilding the curve file…",
+        ["无法重建曲线文件：原文件已被保留，且没有被修改。"] = "Could not rebuild the curve file: the old file was kept and left untouched.",
+        ["重建曲线文件失败。"] = "Failed to rebuild the curve file.",
+        ["已重建曲线文件：当前两条曲线已保存，旧文件另存为 corrupt 副本。"] = "Curve file rebuilt: both curves are now saved, and the old file was copied aside as corrupt.",
+        ["无法保存：此显示器已有一份无法读取的曲线文件，原文件已被保留且不会被覆盖。"] = "Not saved: this display has an unreadable curve file. It was kept as-is and will not be overwritten.",
+        ["显示器没有响应。"] = "The display did not respond.",
+        ["自动模式已关闭："] = "Automatic mode was turned off: ",
+        ["当前显示器没有可写入的自动曲线。"] = "This display has no curve the automatic mode can write."
     };
 
     private static readonly (string Zh, string En)[] Fragments =
@@ -175,7 +185,22 @@ public sealed class LocalizationService : INotifyPropertyChanged
         ("写入失败：", "Write failed: "),
         ("点击图表空白处添加锚点。", "Click an empty spot on the chart to add an anchor."),
         ("删除该锚点", "Delete this anchor"),
-        ("锚点列表", "Anchor list")
+        ("锚点列表", "Anchor list"),
+        ("取消", "Cancel"),
+        ("保存为手动曲线", "Save as manual curves"),
+        ("自动曲线", "Automatic curves"),
+        ("按所在位置的经纬度、时区和当天的日出日落时间生成两条曲线；日期变化时会自动重算。", "Both curves are generated from your latitude, longitude, time zone and the day's sunrise and sunset. They are regenerated when the date changes."),
+        ("按位置重新生成", "Regenerate from location"),
+        ("纬度", "Latitude"),
+        ("经度", "Longitude"),
+        ("时区", "Time zone"),
+        ("白天亮度 %", "Day brightness %"),
+        ("夜间亮度 %", "Night brightness %"),
+        ("白天色温 K", "Day color temperature K"),
+        ("夜间色温 K", "Night color temperature K"),
+        ("早晨过渡 分钟", "Sunrise blend (minutes)"),
+        ("傍晚过渡 分钟", "Sunset blend (minutes)"),
+        ("已修改自动曲线，尚未保存。保存后曲线变为手动曲线并关闭自动模式；取消则恢复自动曲线。", "The automatic curves were edited but are not saved yet. Saving keeps them as manual curves and switches automatic mode off; cancelling restores the automatic curves.")
     ];
 
     public event PropertyChangedEventHandler? PropertyChanged;

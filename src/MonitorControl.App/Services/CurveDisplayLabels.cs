@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 
 namespace MonitorControl.App.Services;
 
@@ -50,6 +51,50 @@ public static class CurveDisplayLabels
         return LocalizationService.Instance.Language == UiLanguage.Chinese
             ? $"自定义色温 0x{value:X2}"
             : $"Custom color temperature 0x{value:X2}";
+    }
+
+    /// <summary>
+    /// The Kelvin temperature a standard color-preset code selects, or false when nobody can name
+    /// that code. Automatic curve generation uses this to turn a Kelvin temperature the user typed
+    /// into the code the monitor actually reports, and refuses to guess for any code that fails.
+    /// </summary>
+    public static bool TryGetKelvin(uint value, out double kelvin)
+    {
+        kelvin = 0;
+        return ColorTemperatureKelvinLabels.TryGetValue(value, out var label)
+            && TryParseKelvin(label, out kelvin);
+    }
+
+    /// <summary>
+    /// Reads the kelvin value out of a label such as "6500 K" or "6500K". Labels that only name a
+    /// preset ("暖色", "User") or echo a code ("0x0B") yield false, so a made-up temperature can
+    /// never reach the curve builder.
+    /// </summary>
+    public static bool TryParseKelvin(string? label, out double kelvin)
+    {
+        kelvin = 0;
+        if (string.IsNullOrWhiteSpace(label)) return false;
+
+        for (var index = 0; index < label.Length; index++)
+        {
+            if (!char.IsDigit(label[index])) continue;
+
+            var end = index + 1;
+            while (end < label.Length && char.IsDigit(label[end])) end++;
+
+            var cursor = end;
+            while (cursor < label.Length && char.IsWhiteSpace(label[cursor])) cursor++;
+            if (cursor >= label.Length || (label[cursor] != 'K' && label[cursor] != 'k'))
+            {
+                index = end - 1;
+                continue;
+            }
+
+            var digits = label[index..end];
+            return double.TryParse(digits, NumberStyles.None, CultureInfo.InvariantCulture, out kelvin) && kelvin > 0;
+        }
+
+        return false;
     }
 
     /// <summary>

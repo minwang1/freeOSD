@@ -5,6 +5,7 @@ using System.Globalization;
 using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Input;
+using Avalonia.Interactivity;
 using Avalonia.Media;
 using Avalonia.Threading;
 using MonitorControl.App.Services;
@@ -112,6 +113,22 @@ public sealed class CurveChart : Control
     private Avalonia.Point _pressPoint;
 
     private DispatcherTimer? _animationTimer;
+
+    /// <summary>
+    /// Ticks once per second while the chart is attached, purely to advance the "now" marker. The 16 ms
+    /// animation timer cannot be reused: it stops as soon as the spring settles, so a marker that must
+    /// follow the clock would freeze. This timer only invalidates when the displayed minute actually
+    /// changes, so the idle cost is one comparison per second.
+    /// </summary>
+    private DispatcherTimer? _clockTimer;
+
+    /// <summary>Last minute drawn for the "now" marker; a change here is the only reason to repaint.</summary>
+    private int _clockMinute = -1;
+
+    /// <summary>Zone id the "now" marker is resolved in; changes when the view model's zone changes.</summary>
+    private string? _markerZoneId;
+
+    private TimeZoneInfo? _markerZone;
 
     public CurveChart()
     {
@@ -224,6 +241,18 @@ public sealed class CurveChart : Control
     }
 
     private CurveChartViewModel? _viewModel;
+
+    /// <summary>
+    /// Raised when the user presses Ctrl+S over the chart. The owner (not the control) decides what
+    /// "save" means for the current draft, so the control stays free of persistence knowledge.
+    /// </summary>
+    public event EventHandler? SaveRequested;
+
+    /// <summary>
+    /// Raised when the user presses Esc over the chart while a draft is open, which the unsaved bar
+    /// presents as discarding that draft. Without a draft, Esc only clears the selection.
+    /// </summary>
+    public event EventHandler? CancelRequested;
 
     /// <summary>Formats a device value for the vertical axis labels.</summary>
     public Func<double, string>? ValueFormatter
@@ -520,8 +549,37 @@ public sealed class CurveChart : Control
 
         if (e.Key == Key.Escape)
         {
-            vm.SelectedPointIndex = -1;
-            InvalidateVisual();
+            // 清掉拖拽/待按状态对两个分支都成立：Esc 之前指针可能正按着某个锚点，若"无草稿"这一支
+            // 直接返回，_dragIndex 会留下来，下一次按下会从一个已经不在指针下的锚点开始拖。
+            _dragIndex = null;
+            _pendingLeftPress = false;
+            _dragOffsetPixels = 0;
+
+            // Esc discards an open draft (the unsaved bar advertises exactly that) and otherwise just
+            // clears the selection, so the two gestures never fight each other.
+            if (vm.HasDraft)
+            {
+                ResetVisualState();
+                CancelRequested?.Invoke(this, EventArgs.Empty);
+            }
+            else
+            {
+                vm.SelectedPointIndex = -1;
+                ResetVisualState();
+                InvalidateVisual();
+            }
+
+            e.Handled = true;
+            return;
+        }
+
+        if (e.Key == Key.S && e.KeyModifiers.HasFlag(KeyModifiers.Control) && vm.HasDraft)
+        {
+            _dragIndex = null;
+            _pendingLeftPress = false;
+            _dragOffsetPixels = 0;
+            ResetVisualState();
+            SaveRequested?.Invoke(this, EventArgs.Empty);
             e.Handled = true;
         }
     }
@@ -685,11 +743,88 @@ public sealed class CurveChart : Control
     {
         var brush = EffectiveNowBrush;
         if (brush is null) return;
-        var now = DateTimeOffset.Now.TimeOfDay.TotalMinutes;
+        var now = NowMinutes();
         if (now < StartMinutes || now > StartMinutes + SpanMinutes) return;
         var pen = new Pen(Dim(brush, 0.5), 1);
         var x = TimeToX(now, plot);
         context.DrawLine(pen, new Point(x, plot.Top), new Point(x, plot.Bottom));
+    }
+
+    /// <summary>
+    /// The zone the "now" marker is resolved in: the zone the anchors are expressed in, or the host's
+    /// local zone when the curve is a hand-drawn chart with no recipe behind it. Resolved lazily and
+    /// cached, so a per-frame marker draw does not hit the timezone database.
+    /// </summary>
+    private TimeZoneInfo? MarkerZone
+    {
+        get
+        {
+            var zoneId = _viewModel?.TimeZoneId;
+            if (string.Equals(_markerZoneId, zoneId, StringComparison.Ordinal)) return _markerZone;
+
+            _markerZoneId = zoneId;
+            _markerZone = null;
+            if (string.IsNullOrWhiteSpace(zoneId)) return null;
+
+            try
+            {
+                _markerZone = TimeZoneInfo.FindSystemTimeZoneById(zoneId);
+            }
+            catch (Exception exception) when (exception is TimeZoneNotFoundException or InvalidTimeZoneException or ArgumentException)
+            {
+                // A stale or unsupported zone id must not blank the marker; fall back to local time.
+                _markerZone = null;
+            }
+
+            return _markerZone;
+        }
+    }
+
+    /// <summary>
+    /// Minute of day used by the marker. Every call re-reads the clock, so a system-time change or a
+    /// DST jump is reflected on the next repaint instead of being cached across ticks.
+    /// </summary>
+    private double NowMinutes()
+    {
+        var instant = DateTimeOffset.UtcNow;
+        return MarkerZone is { } zone
+            ? new CurveClock(zone, instant).LocalMinutes
+            : TimeZoneInfo.ConvertTime(instant, TimeZoneInfo.Local).TimeOfDay.TotalMinutes;
+    }
+
+    protected override void OnAttachedToVisualTree(VisualTreeAttachmentEventArgs e)
+    {
+        base.OnAttachedToVisualTree(e);
+
+        if (_clockTimer is not null) return;
+
+        _clockTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(1) };
+        _clockTimer.Tick += OnClockTick;
+        _clockTimer.Start();
+    }
+
+    protected override void OnDetachedFromVisualTree(VisualTreeAttachmentEventArgs e)
+    {
+        if (_clockTimer is not null)
+        {
+            _clockTimer.Stop();
+            _clockTimer.Tick -= OnClockTick;
+            _clockTimer = null;
+        }
+
+        base.OnDetachedFromVisualTree(e);
+    }
+
+    /// <summary>
+    /// Repaints only when the marker's minute changed, which keeps an idle chart at one cheap comparison
+    /// per second instead of a full redraw.
+    /// </summary>
+    private void OnClockTick(object? sender, EventArgs e)
+    {
+        var minute = (int)NowMinutes();
+        if (minute == _clockMinute) return;
+        _clockMinute = minute;
+        InvalidateVisual();
     }
 
     private void DrawCurve(DrawingContext context, Rect plot, CurveChartViewModel vm)

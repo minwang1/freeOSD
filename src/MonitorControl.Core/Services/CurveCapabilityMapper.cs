@@ -71,7 +71,6 @@ public static class CurveCapabilityMapper
 
         var options = (feature.EnumeratedValues ?? new Dictionary<uint, string>())
             .Keys
-            .Where(value => value <= uint.MaxValue)
             .Distinct()
             .OrderBy(static value => value)
             .ToArray();
