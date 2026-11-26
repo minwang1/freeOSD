@@ -73,7 +73,6 @@ public partial class MainWindow : Window
         ConfigureArcPickerTextSelectors();
         _viewModel = viewModel ?? throw new ArgumentNullException(nameof(viewModel));
         _viewModel.ConfirmInputSourceAsync = ConfirmInputSourceAsync;
-        WireCurveDraftKeys();
         _viewModel.ConfirmDisplayModeTrialAsync = ConfirmDisplayModeTrialAsync;
         _viewModel.AddAutomationRuleDialogAsync = AddAutomationRuleDialogAsync;
         _viewModel.PickDisplayColorProfileFileAsync = PickDisplayColorProfileFileAsync;
@@ -178,28 +177,6 @@ public partial class MainWindow : Window
             languagePicker.ItemsSource = items;
             languagePicker.TextSelector = static item => (item as LanguageOption)?.Label;
             languagePicker.SelectedItem = items.First(option => option.Language == language);
-        }
-    }
-
-    /// <summary>
-    /// Routes the curve chart's draft gestures (Ctrl+S keeps an edit, Esc drops it) to the view model
-    /// that owns the curves. The chart handles the keys because it holds focus while anchors are
-    /// dragged; the decision itself stays in the view model.
-    /// </summary>
-    private void WireCurveDraftKeys()
-    {
-        if (_viewModel is null) return;
-
-        foreach (var chart in new[]
-                 {
-                     this.FindControl<CurveChart>("BrightnessCurveChart"),
-                     this.FindControl<CurveChart>("ColorTemperatureCurveChart")
-                 })
-        {
-            if (chart is null) continue;
-
-            chart.SaveRequested += (_, _) => _viewModel.CommitCurveDraft();
-            chart.CancelRequested += (_, _) => _viewModel.CancelCurveDraft();
         }
     }
 

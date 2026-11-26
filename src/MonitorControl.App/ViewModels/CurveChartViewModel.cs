@@ -11,10 +11,14 @@ using MonitorControl.Core.Services;
 namespace MonitorControl.App.ViewModels;
 
 /// <summary>
-/// View model for one editable daily curve (brightness or color temperature). It owns the
-/// anchors, the shared anchor selection, the per-row display models of the anchor list, the
-/// reported device range, and the localized capability/schedule text; the chart control only
-/// turns pointer input into anchor edits and renders the result.
+/// View model for one editable daily curve. It owns the anchors, the shared anchor selection, the
+/// per-row display models of the anchor list, the reported device range, and the localized
+/// capability/schedule text; the chart control only turns pointer input into anchor edits and
+/// renders the result.
+///
+/// Everything channel-specific (title, discrete vs. continuous values, option labels, capability
+/// wording) comes from the <see cref="CurveChannelDefinition"/> handed to the constructor, so this
+/// type has no per-channel branch.
 ///
 /// Anchor edits are drafts: while <see cref="IsDirty"/> is true the edited anchors stay in
 /// memory, <see cref="SettingsChanged"/> is not raised, and neither the scheduler nor the disk
@@ -24,6 +28,7 @@ namespace MonitorControl.App.ViewModels;
 /// </summary>
 public sealed class CurveChartViewModel : ObservableObject
 {
+    private readonly CurveChannelDefinition _definition;
     private readonly CurveControlKind _kind;
     private readonly List<CurvePoint> _points = [];
     private readonly ObservableCollection<CurveAnchorRowViewModel> _anchorRows = [];
@@ -39,21 +44,26 @@ public sealed class CurveChartViewModel : ObservableObject
     private bool _isDirty;
     private List<CurvePoint>? _draftBaseline;
 
-    public CurveChartViewModel(CurveControlKind kind)
+    public CurveChartViewModel(CurveChannelDefinition definition)
     {
-        _kind = kind;
-        _range = new CurveDeviceRange(kind, false, 0, 100, 0, Array.Empty<uint>(),
-            "Curve capabilities have not been read for a monitor yet.", HasCapabilityData: false);
+        _definition = definition;
+        _kind = definition.Kind;
+        _range = UnknownRange(_kind, "Curve capabilities have not been read for a monitor yet.");
         _anchorCountText = DescribeAnchorCount();
         _scheduleText = Localize2("等待显示器数据。", "Waiting for display data.");
     }
 
+    /// <summary>Placeholder range: no capability data, so nothing is editable and nothing is supported.</summary>
+    private static CurveDeviceRange UnknownRange(CurveControlKind kind, string reason) =>
+        new(kind, false, 0, 100, 0, Array.Empty<uint>(), reason, HasCapabilityData: false);
+
     public CurveControlKind Kind => _kind;
 
+    /// <summary>The channel descriptor; the single source of channel-specific behavior.</summary>
+    public CurveChannelDefinition Definition => _definition;
+
     /// <summary>Localized card title, for example 亮度 / 色温.</summary>
-    public string Title => _kind == CurveControlKind.Brightness
-        ? Localize("亮度")
-        : Localize("色温");
+    public string Title => Localize(_definition.TitleZh);
 
     /// <summary>Maps a reported discrete option to its display label; set by the owner.</summary>
     public Func<uint, string>? OptionLabel { get; set; }
@@ -290,15 +300,7 @@ public sealed class CurveChartViewModel : ObservableObject
         _isDirty = false;
         _draftBaseline = null;
         RebuildAnchorRows();
-        _range = new CurveDeviceRange(_kind, false, 0, 100, 0, Array.Empty<uint>(), reason, HasCapabilityData: false);
-        OnPropertyChanged(nameof(Range));
-        OnPropertyChanged(nameof(IsSupported));
-        OnPropertyChanged(nameof(IsReady));
-        OnPropertyChanged(nameof(CanEdit));
-        OnPropertyChanged(nameof(HasCapabilityData));
-        OnPropertyChanged(nameof(IsCapabilityUnknown));
-        OnPropertyChanged(nameof(CanToggleEnabled));
-        OnPropertyChanged(nameof(CapabilityText));
+        Range = UnknownRange(_kind, reason);
         OnPropertyChanged(nameof(SelectedPointIndex));
         BaseValue = 0;
         RaiseCurveChanged();
@@ -499,22 +501,22 @@ public sealed class CurveChartViewModel : ObservableObject
     /// <summary>Formats a device value for chart axis labels and anchor rows.</summary>
     public string FormatValue(double value)
     {
-        if (_kind == CurveControlKind.ColorTemperature)
+        if (_definition.IsDiscrete)
             return DescribeOption((uint)Math.Round(Math.Clamp(value, 0, uint.MaxValue), MidpointRounding.AwayFromZero));
         return Math.Round(value, MidpointRounding.AwayFromZero).ToString("0", CultureInfo.CurrentCulture);
     }
 
-    /// <summary>供图表绑定的垂直轴格式化器（亮度显示数值，色温显示设备选项标签）。</summary>
+    /// <summary>供图表绑定的垂直轴格式化器（连续通道显示数值，离散通道显示设备选项标签）。</summary>
     public Func<double, string>? ValueFormatter => FormatValue;
 
     /// <summary>
-    /// Label for one color-temperature code: the owner-supplied device description first, then the
-    /// shared Kelvin table, then a localized "custom color temperature" label that keeps the code.
-    /// A bare hex code is never used as the only readable name.
+    /// Label for one device option of a discrete channel: the owner-supplied device description
+    /// first, then the shared Kelvin table, then a localized "custom color temperature" label that
+    /// keeps the code. A bare hex code is never used as the only readable name.
     /// </summary>
     public string DescribeOption(uint value)
     {
-        if (_kind != CurveControlKind.ColorTemperature) return value.ToString(CultureInfo.InvariantCulture);
+        if (!_definition.IsDiscrete) return value.ToString(CultureInfo.InvariantCulture);
         var label = OptionLabel?.Invoke(value);
         if (!string.IsNullOrWhiteSpace(label) && CurveDisplayLabels.IsReadable(label)) return label;
         return CurveDisplayLabels.DescribeColorTemperature(value);
@@ -621,39 +623,40 @@ public sealed class CurveChartViewModel : ObservableObject
         if (!_isReady)
             return Localize2("尚未读取显示器能力。", "Display capabilities have not been read yet.");
 
+        var subjectZh = _definition.TitleZh;
+        var subjectEn = _definition.TitleEn.ToLowerInvariant();
+        var rangeZh = _definition.IsDiscrete ? "选项" : "范围";
+        var rangeEn = _definition.IsDiscrete ? "options" : "range";
+
         if (!_range.IsSupported)
         {
             // A failed capability read is reported as unknown, not as a missing feature: the
             // persisted anchors stay visible and deletable, and no hardware write happens.
             if (!_range.HasCapabilityData)
             {
-                return _kind == CurveControlKind.Brightness
-                    ? Localize2(
-                        "无法读取显示器的 DDC/CI 能力列表（可能暂时失败），亮度可写范围未知。已保存的锚点仍然显示，但曲线不会写入硬件；请重新扫描显示器后再试。",
-                        "The display's DDC/CI capability list could not be read, so the writable brightness range is unknown. Saved anchors are still shown, but the curve writes nothing; rescan the display and try again.")
-                    : Localize2(
-                        "无法读取显示器的 DDC/CI 能力列表（可能暂时失败），色温可写选项未知。已保存的锚点仍然显示，但曲线不会写入硬件；请重新扫描显示器后再试。",
-                        "The display's DDC/CI capability list could not be read, so the writable color-temperature options are unknown. Saved anchors are still shown, but the curve writes nothing; rescan the display and try again.");
+                return Localize2(
+                    $"无法读取显示器的 DDC/CI 能力列表（可能暂时失败），{subjectZh}可写{rangeZh}未知。已保存的锚点仍然显示，但曲线不会写入硬件；请重新扫描显示器后再试。",
+                    $"The display's DDC/CI capability list could not be read, so the writable {subjectEn} {rangeEn} are unknown. Saved anchors are still shown, but the curve writes nothing; rescan the display and try again.");
             }
 
-            return _kind == CurveControlKind.Brightness
-                ? Localize2("此显示器未报告可写的亮度控制，曲线不可用。", "This display does not report a writable brightness control; the curve is unavailable.")
-                : Localize2("此显示器未报告可写的色温选项，曲线不可用。", "This display does not report writable color-temperature options; the curve is unavailable.");
+            return Localize2(
+                $"此显示器未报告可写的{subjectZh}{rangeZh}，曲线不可用。",
+                $"This display does not report writable {subjectEn} {rangeEn}; the curve is unavailable.");
         }
 
-        if (_kind == CurveControlKind.Brightness)
+        if (!_definition.IsDiscrete)
         {
             return Localize2(
-                $"设备报告的亮度范围：{_range.Minimum:0}–{_range.Maximum:0}。",
-                $"Reported brightness range: {_range.Minimum:0}–{_range.Maximum:0}.");
+                $"设备报告的{subjectZh}{rangeZh}：{_range.Minimum:0}–{_range.Maximum:0}。",
+                $"Reported {subjectEn} {rangeEn}: {_range.Minimum:0}–{_range.Maximum:0}.");
         }
 
         var labels = string.Join(
             LocalizationService.Instance.Language == UiLanguage.Chinese ? "、" : ", ",
             _range.DiscreteValues.Select(DescribeOption));
         return Localize2(
-            $"设备报告的可写色温：{labels}。",
-            $"Writable color temperatures reported by the display: {labels}.");
+            $"设备报告的可写{subjectZh}：{labels}。",
+            $"Writable {subjectEn} reported by the display: {labels}.");
     }
 
     private static int IndexOfTime(IReadOnlyList<CurvePoint> points, double timeMinutes)

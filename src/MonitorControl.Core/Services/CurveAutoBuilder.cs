@@ -9,13 +9,13 @@ namespace MonitorControl.Core.Services;
 /// curve anchors, so the generated curve is persisted, evaluated, quantized and scheduled exactly
 /// like a hand-drawn one.
 ///
-/// Both curve kinds run through the same anchor schedule: the only difference is how a day value and
-/// a night value are produced (<see cref="CurveControlKind.Brightness"/> maps percentages onto the
-/// monitor's range, <see cref="CurveControlKind.ColorTemperature"/> resolves Kelvin to a supported
-/// code). Neither kind repeats timezone conversion or solar math — the anchor times always come from
-/// the one <see cref="SolarDay"/> that <see cref="SolarCalculator"/> produced, and that day's sunrise,
-/// sunset and solar noon are themselves crossings of the same per-minute <see cref="SolarState"/>
-/// samples the curves see.
+/// Every channel runs through the same anchor schedule: the only difference is how a day value and a
+/// night value are produced, and that difference lives in the channel's
+/// <see cref="CurveChannelDefinition"/> (brightness maps percentages onto the monitor's range, color
+/// temperature resolves Kelvin to a supported code). Neither kind repeats timezone conversion or solar
+/// math — the anchor times always come from the one <see cref="SolarDay"/> that
+/// <see cref="SolarCalculator"/> produced, and that day's sunrise, sunset and solar noon are
+/// themselves crossings of the same per-minute <see cref="SolarState"/> samples the curves see.
 ///
 /// Anchor times are minutes on the local wall clock of the day, i.e. the same domain
 /// <see cref="CurveEvaluator"/> samples. Events outside [0, 1440) are *folded* onto that domain
@@ -34,88 +34,53 @@ public static class CurveAutoBuilder
     /// <summary>Longest allowed dawn/dusk blend, in minutes.</summary>
     public const int MaxBlendMinutes = 240;
 
-    /// <summary>Builds the anchors for one curve kind.</summary>
+    /// <summary>Builds the anchors for one channel.</summary>
     /// <param name="recipe">Brightness percentages, color temperatures and blend widths.</param>
-    /// <param name="kind">Which channel the anchors are for.</param>
+    /// <param name="channel">Which channel the anchors are for; supplies the recipe fields and the device conversion.</param>
     /// <param name="range">The monitor's reported range; decides the device units and whether the channel exists.</param>
     /// <param name="solar">Sunrise/sunset for the location and date.</param>
     /// <param name="kelvinResolver">
-    /// Maps a color temperature in Kelvin to the code the monitor reports. Required for color
-    /// temperature: without it there is no safe way to name a code, so nothing is generated.
+    /// Maps a color temperature in Kelvin to the code the monitor reports. Only channels that declare
+    /// <see cref="CurveChannelDefinition.RequiresDeviceResolver"/> need it; without it there is no safe
+    /// way to name a code, so nothing is generated.
     /// </param>
     public static CurveAutoBuildResult Build(
         CurveAutoSettings recipe,
-        CurveControlKind kind,
+        CurveChannelDefinition channel,
         CurveDeviceRange range,
         SolarDay solar,
         Func<double, uint>? kelvinResolver = null)
     {
         ArgumentNullException.ThrowIfNull(recipe);
+        ArgumentNullException.ThrowIfNull(channel);
         ArgumentNullException.ThrowIfNull(range);
         ArgumentNullException.ThrowIfNull(solar);
 
         if (!range.IsSupported)
-        {
-            return new CurveAutoBuildResult(
-                Array.Empty<CurvePoint>(),
-                kind == CurveControlKind.ColorTemperature
-                    ? CurveAutoBuildWarning.ColorTemperatureUnavailable
-                    : CurveAutoBuildWarning.Unsupported);
-        }
+            return new CurveAutoBuildResult(Array.Empty<CurvePoint>(), channel.UnavailableWarning);
 
-        if (kind == CurveControlKind.ColorTemperature && kelvinResolver is null)
-        {
-            return new CurveAutoBuildResult(
-                Array.Empty<CurvePoint>(),
-                CurveAutoBuildWarning.ColorTemperatureUnavailable);
-        }
+        if (channel.RequiresDeviceResolver && kelvinResolver is null)
+            return new CurveAutoBuildResult(Array.Empty<CurvePoint>(), channel.UnavailableWarning);
 
         double dayValue;
         double nightValue;
         try
         {
-            dayValue = kind == CurveControlKind.ColorTemperature
-                ? ResolveKelvin(recipe.DayColorTemperatureKelvin, kelvinResolver)
-                : BrightnessValue(recipe.DayBrightnessPercent, range);
-            nightValue = kind == CurveControlKind.ColorTemperature
-                ? ResolveKelvin(recipe.NightColorTemperatureKelvin, kelvinResolver)
-                : BrightnessValue(recipe.NightBrightnessPercent, range);
+            dayValue = channel.ToDeviceValue(channel.DayValue(recipe), range, kelvinResolver);
+            nightValue = channel.ToDeviceValue(channel.NightValue(recipe), range, kelvinResolver);
         }
         catch (Exception exception) when (exception is ArgumentException or FormatException or OverflowException)
         {
-            // The two channels fail for unrelated reasons, and the UI shows this warning verbatim as a
+            // The channels fail for unrelated reasons, and the UI shows this warning verbatim as a
             // diagnosis: reporting "color temperature unavailable" for a brightness recipe would send the
-            // user to inspect color-temperature support instead of the value that actually failed. Only
-            // the color-temperature path can fail because Kelvin cannot be named; anything that goes
-            // wrong on the brightness path means this channel cannot produce anchors here, which is what
-            // Unsupported already means for the unsupported-range case above.
-            return new CurveAutoBuildResult(
-                Array.Empty<CurvePoint>(),
-                kind == CurveControlKind.ColorTemperature
-                    ? CurveAutoBuildWarning.ColorTemperatureUnavailable
-                    : CurveAutoBuildWarning.Unsupported);
+            // user to inspect color-temperature support instead of the value that actually failed. Only a
+            // channel that names codes can fail because a value cannot be named; anything else that goes
+            // wrong means this channel cannot produce anchors here, which is what Unsupported means.
+            return new CurveAutoBuildResult(Array.Empty<CurvePoint>(), channel.UnavailableWarning);
         }
 
         var points = BuildAnchors(recipe, range, solar, dayValue, nightValue);
         return new CurveAutoBuildResult(points, CurveAutoBuildWarning.None);
-    }
-
-    private static double BrightnessValue(double percent, CurveDeviceRange range)
-    {
-        var constrained = Math.Clamp(double.IsFinite(percent) ? percent : 0, 0, 100);
-        var minimum = Math.Max(0, range.Minimum);
-        var maximum = Math.Max(minimum, range.Maximum);
-        // The value is stored in device units; quantization and rounding happen on write, exactly
-        // like a dragged anchor.
-        return minimum + (constrained / 100.0) * (maximum - minimum);
-    }
-
-    private static uint ResolveKelvin(double kelvin, Func<double, uint>? resolver)
-    {
-        if (resolver is null) throw new InvalidOperationException("A Kelvin resolver is required for color temperature.");
-        if (!double.IsFinite(kelvin) || kelvin <= 0)
-            throw new ArgumentOutOfRangeException(nameof(kelvin), kelvin, "Color temperature must be a positive Kelvin value.");
-        return resolver(kelvin);
     }
 
     private static List<CurvePoint> BuildAnchors(

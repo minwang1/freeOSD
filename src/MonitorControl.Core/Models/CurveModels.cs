@@ -171,6 +171,15 @@ public sealed record CurveDeviceRange(
 public sealed record CurveAutoSlot(bool Selected, CurveSettings Curve);
 
 /// <summary>
+/// One channel's stored curves: the manual anchors the user drew, plus the automatic slot when the
+/// automatic mode has ever generated one for this channel.
+/// </summary>
+/// <param name="Kind">Which channel this slot belongs to.</param>
+/// <param name="Manual">The manual curve; always <see cref="CurveSource.Manual"/>.</param>
+/// <param name="Auto">The generated curve, or null when none was ever generated.</param>
+public sealed record CurveChannelSlot(CurveControlKind Kind, CurveSettings Manual, CurveAutoSlot? Auto = null);
+
+/// <summary>
 /// Per-monitor persisted curve document. Curves are never shared between monitors.
 /// <see cref="Auto"/> is null for documents written before the automatic curve existed and for
 /// documents whose automatic recipe the user has never saved. Once a recipe has been edited it is
@@ -183,28 +192,34 @@ public sealed record CurveAutoSlot(bool Selected, CurveSettings Curve);
 /// or turn it on again without regenerating. Storing the switch itself is the only way a restart
 /// can restore "automatic mode is on" instead of silently reverting to manual.
 ///
-/// <see cref="Brightness"/> and <see cref="ColorTemperature"/> are the <strong>manual</strong> curves
-/// and are always <see cref="CurveSource.Manual"/>. The generated curves live in
-/// <see cref="AutoBrightness"/> / <see cref="AutoColorTemperature"/> and never overwrite the manual
+/// <see cref="Channels"/> holds one <see cref="CurveChannelSlot"/> per channel, in
+/// <c>CurveChannels.All</c> order, and always holds the <strong>manual</strong> curves: a channel's
+/// generated curve lives in its <see cref="CurveChannelSlot.Auto"/> and never overwrites the manual
 /// anchors, so dragging an automatic curve and saving it cannot destroy the manual curve the user
 /// had before — it replaces it only when the user asks to save.
 /// </summary>
 public sealed record MonitorCurveSettings(
     string MonitorIdentity,
-    CurveSettings Brightness,
-    CurveSettings ColorTemperature,
+    IReadOnlyList<CurveChannelSlot> Channels,
     CurveAutoSettings? Auto = null,
-    bool AutoEnabled = false,
-    CurveAutoSlot? AutoBrightness = null,
-    CurveAutoSlot? AutoColorTemperature = null)
+    bool AutoEnabled = false)
 {
+    /// <summary>The stored slot for one channel; never null, because every channel always has a slot.</summary>
+    public CurveChannelSlot Channel(CurveControlKind kind)
+    {
+        foreach (var slot in Channels)
+        {
+            if (slot.Kind == kind) return slot;
+        }
+
+        throw new ArgumentOutOfRangeException(nameof(kind), kind, "该显示器没有这个曲线通道的槽位。");
+    }
+
     /// <summary>The saved manual curve for one channel.</summary>
-    public CurveSettings ManualCurve(CurveControlKind kind) =>
-        kind == CurveControlKind.Brightness ? Brightness : ColorTemperature;
+    public CurveSettings ManualCurve(CurveControlKind kind) => Channel(kind).Manual;
 
     /// <summary>The saved automatic curve for one channel, or null when none was ever generated.</summary>
-    public CurveAutoSlot? AutoSlot(CurveControlKind kind) =>
-        kind == CurveControlKind.Brightness ? AutoBrightness : AutoColorTemperature;
+    public CurveAutoSlot? AutoSlot(CurveControlKind kind) => Channel(kind).Auto;
 
     /// <summary>True when this channel runs on its automatic curve: mode on and the channel selected.</summary>
     public bool IsAutoSelected(CurveControlKind kind) => AutoEnabled && AutoSlot(kind) is { Selected: true };
@@ -213,17 +228,29 @@ public sealed record MonitorCurveSettings(
     public CurveSettings EffectiveCurve(CurveControlKind kind) =>
         IsAutoSelected(kind) && AutoSlot(kind) is { } slot ? slot.Curve : ManualCurve(kind);
 
-    /// <summary>Returns a copy whose manual curve for one channel is <paramref name="curve"/>.</summary>
-    public MonitorCurveSettings WithManual(CurveControlKind kind, CurveSettings curve) =>
-        kind == CurveControlKind.Brightness
-            ? this with { Brightness = curve }
-            : this with { ColorTemperature = curve };
+    /// <summary>Returns a copy whose slot for one channel is <paramref name="slot"/>.</summary>
+    public MonitorCurveSettings WithChannel(CurveControlKind kind, CurveChannelSlot slot)
+    {
+        var channels = new List<CurveChannelSlot>(Channels.Count);
+        var replaced = false;
+        foreach (var existing in Channels)
+        {
+            if (existing.Kind == kind)
+            {
+                channels.Add(slot);
+                replaced = true;
+            }
+            else
+            {
+                channels.Add(existing);
+            }
+        }
 
-    /// <summary>Returns a copy whose automatic slot for one channel is <paramref name="slot"/>.</summary>
-    public MonitorCurveSettings WithAuto(CurveControlKind kind, CurveAutoSlot? slot) =>
-        kind == CurveControlKind.Brightness
-            ? this with { AutoBrightness = slot }
-            : this with { AutoColorTemperature = slot };
+        // 通道表来自 CurveChannels.All，缺槽说明调用方给了一个没登记的通道；静默补一个会让
+        // 文档里多出一个谁都不会去读的槽位。
+        if (!replaced) throw new ArgumentOutOfRangeException(nameof(kind), kind, "该显示器没有这个曲线通道的槽位。");
+        return this with { Channels = channels };
+    }
 }
 
 /// <summary>How a persisted curve document was resolved.</summary>
@@ -428,19 +455,37 @@ public sealed record CurveWriteResult
     public static CurveWriteResult Failed(string message) => new(false, message);
 }
 
+/// <summary>One channel's live range and last confirmed device value, as the scheduler needs them.</summary>
+/// <param name="Kind">Which channel this entry is for.</param>
+/// <param name="Range">The monitor's reported range for the channel.</param>
+/// <param name="ConfirmedValue">The value the device confirmed, or null before the first write.</param>
+public sealed record CurveChannelSnapshot(CurveControlKind Kind, CurveDeviceRange Range, uint? ConfirmedValue);
+
 /// <summary>
 /// Snapshot of curve state and device ranges for the background scheduler.
+///
+/// <see cref="Channels"/> holds one entry per channel in <c>CurveChannels.All</c> order, so the
+/// scheduler never asks "which channel is this?" — it walks the list.
 ///
 /// <see cref="TimeZoneId"/> is the zone the curves are expressed in: the automatic recipe's zone when
 /// the monitor runs an automatic curve, otherwise null, in which case the curves are the user's own
 /// hand-drawn wall clock and the host zone is the only meaningful domain. The scheduler converts the
-/// instant once per tick and both curves read that same value.
+/// instant once per tick and every channel reads that same value.
 /// </summary>
 public sealed record CurveScheduleSnapshot(
     MonitorId MonitorId,
     MonitorCurveSettings Settings,
-    CurveDeviceRange BrightnessRange,
-    CurveDeviceRange ColorTemperatureRange,
-    uint? BrightnessConfirmedValue,
-    uint? ColorTemperatureConfirmedValue,
-    string? TimeZoneId = null);
+    IReadOnlyList<CurveChannelSnapshot> Channels,
+    string? TimeZoneId = null)
+{
+    /// <summary>The channel entry for one kind; never null, because the snapshot is built from every channel.</summary>
+    public CurveChannelSnapshot Channel(CurveControlKind kind)
+    {
+        foreach (var channel in Channels)
+        {
+            if (channel.Kind == kind) return channel;
+        }
+
+        throw new ArgumentOutOfRangeException(nameof(kind), kind, "快照里没有这个曲线通道。");
+    }
+}

@@ -308,14 +308,14 @@ public static class CurveEvaluator
     }
 
     /// <summary>
-    /// Constrains a sampled value to what the monitor reported. Brightness is clamped and
-    /// rounded into its reported range; color temperature is snapped to the nearest reported
-    /// discrete option. Values are never invented when the option list is empty.
+    /// Constrains a sampled value to what the monitor reported. A continuous channel is clamped and
+    /// rounded into its reported range; a discrete one is snapped to the nearest reported option.
+    /// Values are never invented when the option list is empty.
     /// </summary>
     public static uint ToWritable(CurveControlKind kind, double value, CurveDeviceRange range)
     {
         ArgumentNullException.ThrowIfNull(range);
-        return kind == CurveControlKind.ColorTemperature
+        return CurveChannels.Get(kind).IsDiscrete
             ? NearestOption(range.DiscreteValues, value)
             : ClampContinuous(value, range);
     }

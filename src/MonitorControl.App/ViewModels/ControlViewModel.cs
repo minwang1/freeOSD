@@ -505,8 +505,11 @@ public sealed partial class ControlViewModel : ObservableObject
         _curveSaveDebounce?.Cancel();
         _curveSaveDebounce?.Dispose();
         _curveSaveDebounce = null;
-        _brightnessCurve.SettingsChanged -= OnCurveSettingsChanged;
-        _colorTemperatureCurve.SettingsChanged -= OnCurveSettingsChanged;
+        // 每个通道的手动曲线都要摘掉订阅：通道数量来自描述表，不能在这里逐个点名。
+        foreach (var channel in _curveChannels)
+        {
+            channel.Chart.SettingsChanged -= OnCurveSettingsChanged;
+        }
         _curveScheduler?.Dispose();
         if (_foregroundApplicationMonitor is not null)
         {

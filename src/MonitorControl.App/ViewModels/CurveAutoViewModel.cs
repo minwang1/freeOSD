@@ -1,16 +1,19 @@
 using System;
+using System.Collections.Generic;
 using System.Globalization;
+using System.Linq;
 using System.Windows.Input;
 using MonitorControl.App.Services;
 using MonitorControl.Core.Models;
+using MonitorControl.Core.Services;
 
 namespace MonitorControl.App.ViewModels;
 
 /// <summary>
-/// Location, recipe and generation controls for the automatic brightness and color-temperature
-/// curves. This view model only edits text and validates it: the owner (<see cref="ControlViewModel"/>)
-/// reads <see cref="TryBuildRecipe"/> and decides what to write to which monitor, so the view model
-/// itself never touches a display or a file and can be validated without hardware.
+/// Location, recipe and generation controls for the automatic curves. This view model only edits
+/// text and validates it: the owner (<see cref="ControlViewModel"/>) reads <see cref="TryBuildRecipe"/>
+/// and decides what to write to which monitor, so the view model itself never touches a display or
+/// a file and can be validated without hardware.
 /// </summary>
 /// <remarks>
 /// The automatic curve is a recipe, not a saved shape: the anchors are rebuilt from the location and
@@ -18,6 +21,10 @@ namespace MonitorControl.App.ViewModels;
 /// editable and the recipe is applied as soon as it parses (the owner debounces this), which is why
 /// invalid intermediate typing never reaches a display or the status line until the user asks for it
 /// explicitly with <see cref="RegenerateCommand"/>.
+///
+/// Per-channel values (day/night text, checkbox state, recipe limits and units) live on the channel
+/// view models in <see cref="Channels"/>, so this type knows the location, the zone and the two blend
+/// windows and nothing else; adding a curve channel adds no field here.
 /// </remarks>
 public sealed partial class CurveAutoViewModel : ObservableObject
 {
@@ -30,21 +37,13 @@ public sealed partial class CurveAutoViewModel : ObservableObject
     // 5-minute ramp — the user would be shown a shape the curve does not have.
     public const double MinBlendMinutes = 5;
     public const double MaxBlendMinutes = 240;
-    public const double MinKelvin = 1000;
-    public const double MaxKelvin = 20000;
-    public const double MinPercent = 0;
-    public const double MaxPercent = 100;
+
+    private readonly IReadOnlyList<CurveChannelViewModel> _channels;
 
     private bool _isEnabled;
-    private bool _brightnessSelected = true;
-    private bool _colorTemperatureSelected = true;
     private string _latitudeText = "39.9042";
     private string _longitudeText = "116.4074";
     private string _timeZoneText = "Asia/Shanghai";
-    private string _dayBrightnessText = "80";
-    private string _nightBrightnessText = "15";
-    private string _dayKelvinText = "6500";
-    private string _nightKelvinText = "4000";
     private string _morningBlendText = "60";
     private string _eveningBlendText = "90";
     private string _summaryText = "";
@@ -70,8 +69,20 @@ public sealed partial class CurveAutoViewModel : ObservableObject
     /// </summary>
     public event EventHandler? AutoSelectionChanged;
 
-    public CurveAutoViewModel() => RegenerateCommand = new RelayCommand(
-        () => RegenerateRequested?.Invoke(this, EventArgs.Empty));
+    public CurveAutoViewModel(IReadOnlyList<CurveChannelViewModel> channels)
+    {
+        _channels = channels;
+        RegenerateCommand = new RelayCommand(
+            () => RegenerateRequested?.Invoke(this, EventArgs.Empty));
+        foreach (var channel in _channels)
+        {
+            channel.AutoSelectionChanged += OnChannelAutoSelectionChanged;
+            channel.RecipeTextChanged += OnChannelRecipeTextChanged;
+        }
+    }
+
+    /// <summary>The per-channel view models, in display order. The view renders this list twice.</summary>
+    public IReadOnlyList<CurveChannelViewModel> Channels => _channels;
 
     /// <summary>Global automatic-mode switch. Turning it on regenerates, turning it off keeps the anchors.</summary>
     public bool IsEnabled
@@ -84,56 +95,18 @@ public sealed partial class CurveAutoViewModel : ObservableObject
         }
     }
 
-    /// <summary>
-    /// Whether the brightness channel runs on its automatic curve. Independent of
-    /// <see cref="ColorTemperatureSelected"/> and of <see cref="IsEnabled"/>: with the mode on and
-    /// both boxes clear the monitor simply stays on its manual curves, which is a valid state.
-    /// </summary>
-    public bool BrightnessSelected
-    {
-        get => _brightnessSelected;
-        set
-        {
-            if (!SetField(ref _brightnessSelected, value)) return;
-            AutoSelectionChanged?.Invoke(this, EventArgs.Empty);
-        }
-    }
-
-    /// <summary>Whether the color-temperature channel runs on its automatic curve.</summary>
-    public bool ColorTemperatureSelected
-    {
-        get => _colorTemperatureSelected;
-        set
-        {
-            if (!SetField(ref _colorTemperatureSelected, value)) return;
-            AutoSelectionChanged?.Invoke(this, EventArgs.Empty);
-        }
-    }
-
     /// <summary>Reads one channel's checkbox without allocating, for the owner's live-curve lookup.</summary>
-    public bool IsSelected(CurveControlKind kind) =>
-        kind == CurveControlKind.Brightness ? _brightnessSelected : _colorTemperatureSelected;
+    public bool IsSelected(CurveControlKind kind) => Find(kind)?.IsSelected ?? false;
 
-    /// <summary>
-    /// Sets one channel's checkbox from code, raising the property changes but not
-    /// <see cref="AutoSelectionChanged"/>: the owner is already reacting to whatever caused this.
-    /// </summary>
-    public void SetSelected(CurveControlKind kind, bool value)
-    {
-        if (kind == CurveControlKind.Brightness) _brightnessSelected = value;
-        else _colorTemperatureSelected = value;
+    /// <summary>True while at least one channel runs on its automatic curve.</summary>
+    public bool AnySelected => _channels.Any(channel => channel.IsSelected);
 
-        OnPropertyChanged(nameof(BrightnessSelected));
-        OnPropertyChanged(nameof(ColorTemperatureSelected));
-    }
+    /// <summary>How many channels run on their automatic curve.</summary>
+    public int SelectedCount => _channels.Count(channel => channel.IsSelected);
 
     public string LatitudeText { get => _latitudeText; set => SetRecipeField(ref _latitudeText, value); }
     public string LongitudeText { get => _longitudeText; set => SetRecipeField(ref _longitudeText, value); }
     public string TimeZoneText { get => _timeZoneText; set => SetRecipeField(ref _timeZoneText, value); }
-    public string DayBrightnessText { get => _dayBrightnessText; set => SetRecipeField(ref _dayBrightnessText, value); }
-    public string NightBrightnessText { get => _nightBrightnessText; set => SetRecipeField(ref _nightBrightnessText, value); }
-    public string DayKelvinText { get => _dayKelvinText; set => SetRecipeField(ref _dayKelvinText, value); }
-    public string NightKelvinText { get => _nightKelvinText; set => SetRecipeField(ref _nightKelvinText, value); }
     public string MorningBlendText { get => _morningBlendText; set => SetRecipeField(ref _morningBlendText, value); }
     public string EveningBlendText { get => _eveningBlendText; set => SetRecipeField(ref _eveningBlendText, value); }
 
@@ -206,18 +179,9 @@ public sealed partial class CurveAutoViewModel : ObservableObject
     public void SetEnabled(bool value) => SetField(ref _isEnabled, value);
 
     /// <summary>
-    /// Restores the per-channel choice without notifying the owner, for the same reason as
-    /// <see cref="SetEnabled"/>: the owner is the one applying the loaded document.
+    /// Replaces the shared fields from a persisted recipe and pushes each channel's own day/night
+    /// values into its view model, so a load never flashes the defaults.
     /// </summary>
-    public void LoadSelection(bool brightnessSelected, bool colorTemperatureSelected)
-    {
-        _brightnessSelected = brightnessSelected;
-        _colorTemperatureSelected = colorTemperatureSelected;
-        OnPropertyChanged(nameof(BrightnessSelected));
-        OnPropertyChanged(nameof(ColorTemperatureSelected));
-    }
-
-    /// <summary>Replaces every field from a persisted recipe, so a load never flashes the defaults.</summary>
     public void LoadRecipe(CurveAutoSettings recipe)
     {
         // Direct field assignment, not the setters: loading a document must not look like a user edit
@@ -225,12 +189,13 @@ public sealed partial class CurveAutoViewModel : ObservableObject
         _latitudeText = FormatDouble(recipe.Latitude);
         _longitudeText = FormatDouble(recipe.Longitude);
         _timeZoneText = recipe.TimeZoneId ?? string.Empty;
-        _dayBrightnessText = FormatDouble(recipe.DayBrightnessPercent);
-        _nightBrightnessText = FormatDouble(recipe.NightBrightnessPercent);
-        _dayKelvinText = FormatDouble(recipe.DayColorTemperatureKelvin);
-        _nightKelvinText = FormatDouble(recipe.NightColorTemperatureKelvin);
         _morningBlendText = FormatDouble(recipe.MorningBlendMinutes);
         _eveningBlendText = FormatDouble(recipe.EveningBlendMinutes);
+        foreach (var channel in _channels)
+        {
+            channel.LoadRecipe(recipe);
+        }
+
         OnPropertyChanged(string.Empty);
         ValidationText = "";
         LocationWarningText = "";
@@ -261,35 +226,11 @@ public sealed partial class CurveAutoViewModel : ObservableObject
             return false;
         }
 
-        if (!TryResolveTimeZone(_timeZoneText, out var timeZone))
+        if (!CurveTimeZone.TryResolve(_timeZoneText, out var timeZone))
         {
             error = Localize2(
                 $"无法识别时区“{_timeZoneText}”，请使用 IANA 名称，例如 Asia/Shanghai。",
                 $"Unrecognized time zone \"{_timeZoneText}\"; use an IANA name such as Asia/Shanghai.");
-            return false;
-        }
-
-        if (!TryReadDouble(_dayBrightnessText, MinPercent, MaxPercent, out var dayBrightness))
-        {
-            error = Localize2("白天亮度必须是 0 与 100 之间的百分比。", "Day brightness must be a percentage between 0 and 100.");
-            return false;
-        }
-
-        if (!TryReadDouble(_nightBrightnessText, MinPercent, MaxPercent, out var nightBrightness))
-        {
-            error = Localize2("夜间亮度必须是 0 与 100 之间的百分比。", "Night brightness must be a percentage between 0 and 100.");
-            return false;
-        }
-
-        if (!TryReadDouble(_dayKelvinText, MinKelvin, MaxKelvin, out var dayKelvin))
-        {
-            error = Localize2("白天色温必须是 1000 与 20000 之间的开尔文数。", "Day color temperature must be between 1000 and 20000 kelvin.");
-            return false;
-        }
-
-        if (!TryReadDouble(_nightKelvinText, MinKelvin, MaxKelvin, out var nightKelvin))
-        {
-            error = Localize2("夜间色温必须是 1000 与 20000 之间的开尔文数。", "Night color temperature must be between 1000 and 20000 kelvin.");
             return false;
         }
 
@@ -317,17 +258,42 @@ public sealed partial class CurveAutoViewModel : ObservableObject
             Latitude = latitude,
             Longitude = longitude,
             TimeZoneId = timeZone.Id,
-            DayBrightnessPercent = dayBrightness,
-            NightBrightnessPercent = nightBrightness,
-            DayColorTemperatureKelvin = dayKelvin,
-            NightColorTemperatureKelvin = nightKelvin,
             MorningBlendMinutes = morningBlend,
             EveningBlendMinutes = eveningBlend
         };
 
+        // Each channel validates its own text against its own limits and unit, and writes its own
+        // two fields back into the recipe; no channel is special-cased here.
+        foreach (var channel in _channels)
+        {
+            if (!TryReadDouble(channel.DayText, channel.RecipeMinimum, channel.RecipeMaximum, out var day))
+            {
+                error = channel.DescribeDayRangeError();
+                return false;
+            }
+
+            if (!TryReadDouble(channel.NightText, channel.RecipeMinimum, channel.RecipeMaximum, out var night))
+            {
+                error = channel.DescribeNightRangeError();
+                return false;
+            }
+
+            recipe = channel.Definition.WithDayValue(recipe, day);
+            recipe = channel.Definition.WithNightValue(recipe, night);
+        }
+
         error = string.Empty;
         return true;
     }
+
+    private CurveChannelViewModel? Find(CurveControlKind kind) =>
+        _channels.FirstOrDefault(channel => channel.Kind == kind);
+
+    private void OnChannelAutoSelectionChanged(object? sender, EventArgs e) =>
+        AutoSelectionChanged?.Invoke(this, EventArgs.Empty);
+
+    private void OnChannelRecipeTextChanged(object? sender, EventArgs e) =>
+        RecipeChanged?.Invoke(this, EventArgs.Empty);
 
     private static bool TryReadDouble(string text, double minimum, double maximum, out double value)
     {
@@ -342,23 +308,6 @@ public sealed partial class CurveAutoViewModel : ObservableObject
         }
 
         return true;
-    }
-
-    private static bool TryResolveTimeZone(string? text, out TimeZoneInfo timeZone)
-    {
-        timeZone = TimeZoneInfo.Utc;
-        var id = text?.Trim();
-        if (string.IsNullOrWhiteSpace(id)) return false;
-
-        try
-        {
-            timeZone = TimeZoneInfo.FindSystemTimeZoneById(id);
-            return true;
-        }
-        catch (Exception exception) when (exception is TimeZoneNotFoundException or InvalidTimeZoneException)
-        {
-            return false;
-        }
     }
 
     private static string FormatDouble(double value) =>

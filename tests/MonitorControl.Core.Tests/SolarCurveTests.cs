@@ -29,7 +29,7 @@ internal static class SolarCurveTests
         => SolarCalculator.Compute(date, latitude, longitude, Zone(zoneId));
 
     private static IReadOnlyList<CurvePoint> BuildBrightness(CurveAutoSettings recipe, SolarDay solar, CurveDeviceRange? range = null)
-        => CurveAutoBuilder.Build(recipe, CurveControlKind.Brightness, range ?? BrightnessRange(), solar).Points;
+        => CurveAutoBuilder.Build(recipe, CurveChannels.Brightness, range ?? BrightnessRange(), solar).Points;
 
     /// <summary>A trivial 1:1 kelvin-to-device-code resolver; the builder only needs it to be deterministic.</summary>
     private static uint KelvinCode(double kelvin) => (uint)Math.Round(kelvin / 100.0) * 100u;
@@ -49,7 +49,7 @@ internal static class SolarCurveTests
     private static IReadOnlyList<CurvePoint> BuildTemperature(CurveAutoSettings recipe, SolarDay solar)
         => CurveAutoBuilder.Build(
             recipe,
-            CurveControlKind.ColorTemperature,
+            CurveChannels.ColorTemperature,
             TemperatureRange(),
             solar,
             KelvinCode).Points;

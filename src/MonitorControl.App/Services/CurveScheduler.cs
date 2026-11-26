@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Concurrent;
+using System.Collections.Generic;
 using System.Threading;
 using System.Threading.Tasks;
 using MonitorControl.App.Diagnostics;
@@ -9,14 +10,15 @@ using MonitorControl.Core.Services;
 namespace MonitorControl.App.Services;
 
 /// <summary>
-/// 应用级每日曲线调度器。按本地时钟循环评估亮度与色温曲线，仅在目标值与上次已写入值不一致时
+/// 应用级每日曲线调度器。按本地时钟循环评估每条曲线通道，仅在目标值与上次已写入值不一致时
 /// 才通过已有的设备串行门限与后端写入硬件，并把每次调度结果以诊断事件上报给界面。
 /// </summary>
 /// <remarks>
-/// 调度器不拥有显示器选中状态或曲线设置，它们通过 <paramref name="snapshotSource"/> 在每次 tick 时
-/// 提供；写入通过 <paramref name="writeAsync"/> 交由控制页已有的串行设备路径执行，不再构造第二套
-/// 互斥。调度器随应用生命周期启停（在 <see cref="ControlViewModel"/> 构造时创建、<see cref="Dispose"/>
-/// 时释放），因此窗口隐藏到系统托盘后调度仍继续，应用进程退出时调度停止。
+/// 通道由 <see cref="CurveChannels.All"/> 决定：这里不出现任何"如果是亮度就……否则色温"的分支，
+/// 新增通道时只改 Core 的描述器表。调度器不拥有显示器选中状态或曲线设置，它们通过
+/// <paramref name="snapshotSource"/> 在每次 tick 时提供；写入通过 <paramref name="writeAsync"/> 交由控制页
+/// 已有的串行设备路径执行，不再构造第二套互斥。调度器随应用生命周期启停（在 <see cref="ControlViewModel"/>
+/// 构造时创建、<see cref="Dispose"/> 时释放），因此窗口隐藏到系统托盘后调度仍继续，应用进程退出时调度停止。
 /// </remarks>
 public sealed class CurveScheduler : IDisposable
 {
@@ -42,11 +44,11 @@ public sealed class CurveScheduler : IDisposable
         public string? LastReportedDetail;
     }
 
-    /// <summary>一次非曲线 VCP 写入通知：显示器身份、VCP 代码、读回后的实际值（未知则 null）、是否读回验证成功。</summary>
-    private sealed record ExternalVcpWriteNotice(MonitorId MonitorId, byte Code, uint? Value, bool Verified);
+    /// <summary>一次非曲线 VCP 写入通知：显示器身份、曲线通道、读回后的实际值（未知则 null）、是否读回验证成功。</summary>
+    private sealed record ExternalVcpWriteNotice(MonitorId MonitorId, CurveControlKind Kind, uint? Value, bool Verified);
 
-    private readonly CurveOutputState _brightnessState = new();
-    private readonly CurveOutputState _colorTemperatureState = new();
+    /// <summary>每条通道一份输出状态，构造时按 <see cref="CurveChannels.All"/> 建好，此后不再增删。</summary>
+    private readonly Dictionary<CurveControlKind, CurveOutputState> _states = BuildStates();
 
     private bool _ticking;
     /// <summary>当前调度器所服务的显示器身份；变化时重置输出缓存，避免跨显示器沿用。</summary>
@@ -103,15 +105,15 @@ public sealed class CurveScheduler : IDisposable
 
     /// <summary>
     /// 由 UI 线程调用，记录一次非曲线 VCP 写入（手动滑块、预设/自动化应用）。仅入队，不直接改 scheduler 内部字段，
-    /// 避免 UI 线程与后台 tick 线程并发争用；由 <see cref="TickAsync"/> 在后台线程统一 drain 并按 MonitorId + VCP code 应用。
-    /// 只处理曲线管辖的 0x10 亮度与 0x14 色温；曲线自身的写入不走此路径，不会把自己标记为 external。
+    /// 避免 UI 线程与后台 tick 线程并发争用；由 <see cref="TickAsync"/> 在后台线程统一 drain 并按 MonitorId + 通道应用。
+    /// 只处理曲线管辖的通道（亮度 0x10、色温 0x14）；曲线自身的写入不走此路径，不会把自己标记为 external。
     /// </summary>
     public void NotifyExternalVcpWrite(MonitorId monitorId, byte code, uint? value, bool verified)
     {
         if (Volatile.Read(ref _disposed) != 0) return;
-        if (code is not CurveCapabilityMapper.BrightnessVcpCode and not CurveCapabilityMapper.ColorTemperatureVcpCode)
-            return;
-        _externalWrites.Enqueue(new ExternalVcpWriteNotice(monitorId, code, value, verified));
+        // 反查不到通道说明这次写入与曲线无关（音量等），直接忽略。
+        if (CurveChannels.FromVcpCode(code) is not { } channel) return;
+        _externalWrites.Enqueue(new ExternalVcpWriteNotice(monitorId, channel.Kind, value, verified));
     }
 
     private async void OnTick(object? state)
@@ -154,72 +156,60 @@ public sealed class CurveScheduler : IDisposable
         if (snapshot is null)
         {
             var pausedMinutes = DateTimeOffset.Now.TimeOfDay.TotalMinutes;
-            ResetMonitorState(null, null, null);
+            ResetMonitorState(null, null);
             // 走 ReportState 做去重：没有选中显示器是一个持续状态，只有刚进入时才推一次诊断，
             // 否则每 30 秒把界面上的曲线文案重复刷新一遍。
             // 注意 ResetMonitorState 在 _currentMonitorId 已是 null 时会提前 return，
             // 所以 LastReportedKind 会保留下来 —— 这正是下面的去重能生效的前提。
-            ReportState(_brightnessState, CurveScheduleDiagnosticKind.Paused, CurveControlKind.Brightness,
-                pausedMinutes, null, null);
-            ReportState(_colorTemperatureState, CurveScheduleDiagnosticKind.Paused, CurveControlKind.ColorTemperature,
-                pausedMinutes, null, null);
+            foreach (var channel in CurveChannels.All)
+            {
+                ReportState(_states[channel.Kind], CurveScheduleDiagnosticKind.Paused, channel.Kind,
+                    pausedMinutes, null, null);
+            }
+
             return;
         }
-
-        // 一次 tick 只取一个 UTC 瞬时，但时钟按曲线各自解析：手绘曲线的锚点是本机墙上时间，
-        // 必须按本机时区读；只有自动曲线（太阳能配方）才落在配方时区。
-        // 两条曲线共享 instant，因此仍读到同一时刻，不会各算一套"现在"。
-        // 每 30 秒重新取一次 UtcNow，也就顺带覆盖系统时间被改动、长睡唤醒与夏令时切换。
-        var instant = DateTimeOffset.UtcNow;
-        var brightnessClock = ResolveClock(snapshot, snapshot.Settings.Brightness, instant);
-        var colorTemperatureClock = ResolveClock(snapshot, snapshot.Settings.ColorTemperature, instant);
 
         // 显示器切换时重置输出缓存，并允许用本次 snapshot 的当前确认读值建立初始基准；
         // 此后禁止用 snapshot 的 stale 值重新填充 LastValue。
         if (!Equals(_currentMonitorId, snapshot.MonitorId))
         {
-            ResetMonitorState(snapshot.MonitorId,
-                snapshot.BrightnessConfirmedValue,
-                snapshot.ColorTemperatureConfirmedValue);
+            ResetMonitorState(snapshot.MonitorId, snapshot.Channels);
         }
 
-        // 应用 UI 线程入队的非曲线 VCP 写入通知（仅当前显示器，按 VCP code 隔离），
-        // 使手动/预设对 0x10/0x14 的改动能在下一次调度去重前被感知。
+        // 应用 UI 线程入队的非曲线 VCP 写入通知（仅当前显示器，按通道隔离），
+        // 使手动/预设对这些通道的改动能在下一次调度去重前被感知。
         DrainExternalWrites();
 
-        // 注意：此后禁止再用 snapshot.BrightnessConfirmedValue / ColorTemperatureConfirmedValue
-        // 重新填充 LastValue。基准仅在 ResetMonitorState（显示器重置时）或
-        // DrainExternalWrites（verified external value）中建立；drain 到 unverified/unknown 时
+        // 注意：此后禁止再用快照里的确认读值重新填充 LastValue。基准仅在 ResetMonitorState（显示器重置时）
+        // 或 DrainExternalWrites（verified external value）中建立；drain 到 unverified/unknown 时
         // 保持 IsKnown=false，直到成功写入或得到 verified 新值才恢复已知。
 
-        var brightness = CurveEvaluator.Resolve(
-            snapshot.Settings, CurveControlKind.Brightness, snapshot.BrightnessRange, brightnessClock.LocalTime);
-        var colorTemperature = CurveEvaluator.Resolve(
-            snapshot.Settings, CurveControlKind.ColorTemperature, snapshot.ColorTemperatureRange, colorTemperatureClock.LocalTime);
+        // 一次 tick 只取一个 UTC 瞬时，但时钟按通道各自解析：手绘曲线的锚点是本机墙上时间，
+        // 必须按本机时区读；只有自动曲线（太阳能配方）才落在配方时区。
+        // 所有通道共享 instant，因此仍读到同一时刻，不会各算一套"现在"。
+        // 每 30 秒重新取一次 UtcNow，也就顺带覆盖系统时间被改动、长睡唤醒与夏令时切换。
+        var instant = DateTimeOffset.UtcNow;
 
-        // enabled=false / unsupported / 无设备时不写入硬件：只上报状态诊断。
-        if (snapshot.Settings.Brightness.IsEnabled)
+        foreach (var channel in CurveChannels.All)
         {
+            var kind = channel.Kind;
+            var state = _states[kind];
+            var clock = ResolveClock(snapshot, snapshot.Settings.EffectiveCurve(kind), instant);
+            var target = CurveEvaluator.Resolve(
+                snapshot.Settings, kind, snapshot.Channel(kind).Range, clock.LocalTime);
+
+            // enabled=false / unsupported / 无设备时不写入硬件：只上报状态诊断。
+            // 开关取自手动槽：用户把某条曲线关掉时，自动曲线也不该继续往硬件写。
+            if (!snapshot.Settings.ManualCurve(kind).IsEnabled)
+            {
+                ReportState(state, CurveScheduleDiagnosticKind.Disabled, kind, target.TimeMinutes, null, null);
+                continue;
+            }
+
+            // 上一次写入可能在 await 期间与 Dispose 撞上：释放后不再发起新写入。
             if (Volatile.Read(ref _disposed) != 0) return;
-            await WriteIfChangedAsync(CurveControlKind.Brightness, brightness, _brightnessState);
-        }
-        else
-        {
-            ReportState(_brightnessState, CurveScheduleDiagnosticKind.Disabled, CurveControlKind.Brightness,
-                brightness.TimeMinutes, null, null);
-        }
-
-        // 上一次写入可能在 await 期间与 Dispose 撞上：释放后不再发起新写入，也不再上报诊断。
-        if (Volatile.Read(ref _disposed) != 0) return;
-
-        if (snapshot.Settings.ColorTemperature.IsEnabled)
-        {
-            await WriteIfChangedAsync(CurveControlKind.ColorTemperature, colorTemperature, _colorTemperatureState);
-        }
-        else
-        {
-            ReportState(_colorTemperatureState, CurveScheduleDiagnosticKind.Disabled, CurveControlKind.ColorTemperature,
-                colorTemperature.TimeMinutes, null, null);
+            await WriteIfChangedAsync(kind, target, state).ConfigureAwait(false);
         }
     }
 
@@ -256,7 +246,7 @@ public sealed class CurveScheduler : IDisposable
     }
 
     /// <summary>
-    /// 后台 tick 线程统一 drain 外部写入通知，按 MonitorId 隔离并应用到对应曲线状态：
+    /// 后台 tick 线程统一 drain 外部写入通知，按 MonitorId 隔离并应用到对应通道的状态：
     /// 验证成功则以读回值更新 LastWritten（以值为准，避免无意义重复写入）；
     /// 验证失败则置 null，失效缓存，下次 tick 重新写入目标值。
     /// </summary>
@@ -267,9 +257,7 @@ public sealed class CurveScheduler : IDisposable
             // 只处理当前调度器服务的显示器，避免跨显示器污染缓存。
             if (!Equals(_currentMonitorId, notice.MonitorId)) continue;
 
-            var state = notice.Code == CurveCapabilityMapper.BrightnessVcpCode
-                ? _brightnessState
-                : _colorTemperatureState;
+            if (!_states.TryGetValue(notice.Kind, out var state)) continue;
 
             if (notice.Verified && notice.Value is { } v)
             {
@@ -375,20 +363,37 @@ public sealed class CurveScheduler : IDisposable
 
     /// <summary>
     /// 当显示器切换或无显示器时重置输出缓存，防止不同显示器之间沿用已写入值与诊断状态。
-    /// 显示器重置时允许用初始 snapshot 读值建立基准（brightnessConfirmed / colorTemperatureConfirmed）；
-    /// 无显示器时两者均为 null，进入 unknown 状态。
+    /// 显示器重置时允许用初始 snapshot 的确认读值建立基准（<paramref name="channels"/>）；
+    /// 无显示器时为 null，全部通道进入 unknown 状态。
     /// </summary>
-    private void ResetMonitorState(MonitorId? monitorId, uint? brightnessConfirmed, uint? colorTemperatureConfirmed)
+    private void ResetMonitorState(MonitorId? monitorId, IReadOnlyList<CurveChannelSnapshot>? channels)
     {
         if (Equals(_currentMonitorId, monitorId)) return;
         _currentMonitorId = monitorId;
-        _brightnessState.IsKnown = brightnessConfirmed.HasValue;
-        _brightnessState.LastValue = brightnessConfirmed;
-        _brightnessState.LastReportedKind = null;
-        _brightnessState.LastReportedDetail = null;
-        _colorTemperatureState.IsKnown = colorTemperatureConfirmed.HasValue;
-        _colorTemperatureState.LastValue = colorTemperatureConfirmed;
-        _colorTemperatureState.LastReportedKind = null;
-        _colorTemperatureState.LastReportedDetail = null;
+
+        foreach (var state in _states.Values)
+        {
+            state.IsKnown = false;
+            state.LastValue = null;
+            state.LastReportedKind = null;
+            state.LastReportedDetail = null;
+        }
+
+        if (channels is null) return;
+
+        foreach (var channel in channels)
+        {
+            if (!_states.TryGetValue(channel.Kind, out var state)) continue;
+            state.IsKnown = channel.ConfirmedValue.HasValue;
+            state.LastValue = channel.ConfirmedValue;
+        }
+    }
+
+    /// <summary>按描述器表建好每条通道的输出状态；新增通道时这里不用改。</summary>
+    private static Dictionary<CurveControlKind, CurveOutputState> BuildStates()
+    {
+        var states = new Dictionary<CurveControlKind, CurveOutputState>(CurveChannels.All.Count);
+        foreach (var channel in CurveChannels.All) states[channel.Kind] = new CurveOutputState();
+        return states;
     }
 }

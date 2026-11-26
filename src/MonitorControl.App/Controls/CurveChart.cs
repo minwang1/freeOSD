@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.ComponentModel;
 using System.Globalization;
+using System.Windows.Input;
 using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Input;
@@ -243,16 +244,32 @@ public sealed class CurveChart : Control
     private CurveChartViewModel? _viewModel;
 
     /// <summary>
-    /// Raised when the user presses Ctrl+S over the chart. The owner (not the control) decides what
+    /// Runs when the user presses Ctrl+S over the chart. The owner (not the control) decides what
     /// "save" means for the current draft, so the control stays free of persistence knowledge.
     /// </summary>
-    public event EventHandler? SaveRequested;
+    public static readonly StyledProperty<ICommand?> SaveCommandProperty =
+        AvaloniaProperty.Register<CurveChart, ICommand?>(nameof(SaveCommand));
+
+    /// <summary>Command bound to Ctrl+S; the chart raises it only while a draft is open.</summary>
+    public ICommand? SaveCommand
+    {
+        get => GetValue(SaveCommandProperty);
+        set => SetValue(SaveCommandProperty, value);
+    }
 
     /// <summary>
-    /// Raised when the user presses Esc over the chart while a draft is open, which the unsaved bar
+    /// Runs when the user presses Esc over the chart while a draft is open, which the unsaved bar
     /// presents as discarding that draft. Without a draft, Esc only clears the selection.
     /// </summary>
-    public event EventHandler? CancelRequested;
+    public static readonly StyledProperty<ICommand?> CancelCommandProperty =
+        AvaloniaProperty.Register<CurveChart, ICommand?>(nameof(CancelCommand));
+
+    /// <summary>Command bound to Esc; the chart raises it only while a draft is open.</summary>
+    public ICommand? CancelCommand
+    {
+        get => GetValue(CancelCommandProperty);
+        set => SetValue(CancelCommandProperty, value);
+    }
 
     /// <summary>Formats a device value for the vertical axis labels.</summary>
     public Func<double, string>? ValueFormatter
@@ -560,7 +577,7 @@ public sealed class CurveChart : Control
             if (vm.HasDraft)
             {
                 ResetVisualState();
-                CancelRequested?.Invoke(this, EventArgs.Empty);
+                if (CancelCommand is { } cancel && cancel.CanExecute(this)) cancel.Execute(this);
             }
             else
             {
@@ -579,7 +596,7 @@ public sealed class CurveChart : Control
             _pendingLeftPress = false;
             _dragOffsetPixels = 0;
             ResetVisualState();
-            SaveRequested?.Invoke(this, EventArgs.Empty);
+            if (SaveCommand is { } save && save.CanExecute(this)) save.Execute(this);
             e.Handled = true;
         }
     }
@@ -763,19 +780,8 @@ public sealed class CurveChart : Control
             if (string.Equals(_markerZoneId, zoneId, StringComparison.Ordinal)) return _markerZone;
 
             _markerZoneId = zoneId;
-            _markerZone = null;
-            if (string.IsNullOrWhiteSpace(zoneId)) return null;
-
-            try
-            {
-                _markerZone = TimeZoneInfo.FindSystemTimeZoneById(zoneId);
-            }
-            catch (Exception exception) when (exception is TimeZoneNotFoundException or InvalidTimeZoneException or ArgumentException)
-            {
-                // A stale or unsupported zone id must not blank the marker; fall back to local time.
-                _markerZone = null;
-            }
-
+            // A stale or unsupported zone id must not blank the marker; fall back to local time.
+            _markerZone = CurveTimeZone.TryResolve(zoneId, out var zone) ? zone : null;
             return _markerZone;
         }
     }

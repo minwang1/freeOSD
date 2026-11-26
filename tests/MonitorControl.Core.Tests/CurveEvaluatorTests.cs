@@ -48,7 +48,7 @@ internal static class CurveEvaluatorTests
     /// </summary>
     public static void SampledCurveStaysBetweenItsAnchors()
     {
-        var points = CurveAutoBuilder.Build(Recipe(), CurveControlKind.Brightness, BrightnessRange(), Solar()).Points;
+        var points = CurveAutoBuilder.Build(Recipe(), CurveChannels.Brightness, BrightnessRange(), Solar()).Points;
         Check.True(points.Count > 2, "The generated curve must have more than two anchors.");
 
         for (var minute = 0.0; minute < CurveEvaluator.MinutesPerDay; minute += 1.0)
@@ -136,7 +136,7 @@ internal static class CurveEvaluatorTests
         var unsupported = new CurveDeviceRange(
             CurveControlKind.Brightness, false, 0, 0, 0, Array.Empty<uint>(), "no control");
 
-        var result = CurveAutoBuilder.Build(Recipe(), CurveControlKind.Brightness, unsupported, Solar());
+        var result = CurveAutoBuilder.Build(Recipe(), CurveChannels.Brightness, unsupported, Solar());
 
         Check.Equal(CurveAutoBuildWarning.Unsupported, result.Warning);
         Check.Equal(0, result.Points.Count);
@@ -149,13 +149,13 @@ internal static class CurveEvaluatorTests
     public static void ColorTemperatureWithoutKelvinCodesIsUnavailable()
     {
         var result = CurveAutoBuilder.Build(
-            Recipe(), CurveControlKind.ColorTemperature, TemperatureRange(), Solar(), kelvinResolver: null);
+            Recipe(), CurveChannels.ColorTemperature, TemperatureRange(), Solar(), kelvinResolver: null);
 
         Check.Equal(CurveAutoBuildWarning.ColorTemperatureUnavailable, result.Warning);
         Check.Equal(0, result.Points.Count);
 
         // The brightness channel of the same recipe is unaffected by the temperature failure.
-        var brightness = CurveAutoBuilder.Build(Recipe(), CurveControlKind.Brightness, BrightnessRange(), Solar());
+        var brightness = CurveAutoBuilder.Build(Recipe(), CurveChannels.Brightness, BrightnessRange(), Solar());
         Check.Equal(CurveAutoBuildWarning.None, brightness.Warning);
         Check.True(brightness.Points.Count > 0, "Brightness must still be generated.");
     }
@@ -163,7 +163,7 @@ internal static class CurveEvaluatorTests
     /// <summary>A successful build reports no warning, so the owner's status line only mentions real skips.</summary>
     public static void SuccessfulBuildCarriesNoWarning()
     {
-        var result = CurveAutoBuilder.Build(Recipe(), CurveControlKind.Brightness, BrightnessRange(), Solar());
+        var result = CurveAutoBuilder.Build(Recipe(), CurveChannels.Brightness, BrightnessRange(), Solar());
         Check.Equal(CurveAutoBuildWarning.None, result.Warning);
         Check.True(result.Points.Count > 0, "A normal day must produce anchors.");
     }
@@ -176,7 +176,7 @@ internal static class CurveEvaluatorTests
 
         var result = CurveAutoBuilder.Build(
             Recipe(),
-            CurveControlKind.ColorTemperature,
+            CurveChannels.ColorTemperature,
             range,
             Solar(),
             kelvin =>

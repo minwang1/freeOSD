@@ -10,6 +10,7 @@ using System.Threading.Tasks;
 using MonitorControl.App.Diagnostics;
 using MonitorControl.Core.Abstractions;
 using MonitorControl.Core.Models;
+using MonitorControl.Core.Services;
 
 namespace MonitorControl.App.Services;
 
@@ -56,7 +57,13 @@ namespace MonitorControl.App.Services;
 /// </remarks>
 public sealed class CurveSettingsStore : ICurveSettingsStore
 {
-    public const int CurrentSchemaVersion = 4;
+    /// <summary>
+    /// Schema 5: the two original channels stay in their own required members, and every further
+    /// channel is carried in the generic <c>Channels</c> map. The bump is what makes that map safe —
+    /// an older build does not know the member, would drop those anchors on its next save, and now
+    /// refuses the document as a newer schema instead.
+    /// </summary>
+    public const int CurrentSchemaVersion = 5;
 
     /// <summary>Schema written before the automatic curve existed; still readable.</summary>
     public const int LegacySchemaVersion = 1;
@@ -157,12 +164,13 @@ public sealed class CurveSettingsStore : ICurveSettingsStore
         var document = new CurveDocument(
             CurrentSchemaVersion,
             identity,
-            settings.Brightness,
-            settings.ColorTemperature,
+            settings.ManualCurve(CurveControlKind.Brightness),
+            settings.ManualCurve(CurveControlKind.ColorTemperature),
             settings.Auto,
             settings.AutoEnabled,
-            settings.AutoBrightness,
-            settings.AutoColorTemperature);
+            settings.AutoSlot(CurveControlKind.Brightness),
+            settings.AutoSlot(CurveControlKind.ColorTemperature),
+            ExtraChannels(settings));
 
         await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
         string? temporaryPath = null;
@@ -330,14 +338,56 @@ public sealed class CurveSettingsStore : ICurveSettingsStore
             (autoColorTemperature, colorTemperature) = SplitLegacySlot(document.ColorTemperature, autoEnabled);
         }
 
+        // 两个必填通道是文件格式里最老的部分，先按通道名放进同一张表，后面的通道走同一条路。
+        var stored = new Dictionary<CurveControlKind, CurveChannelDocument>
+        {
+            [CurveControlKind.Brightness] = new(brightness, autoBrightness),
+            [CurveControlKind.ColorTemperature] = new(colorTemperature, autoColorTemperature),
+        };
+
+        if (document.Channels is { } extraChannels)
+        {
+            foreach (var (name, channel) in extraChannels)
+            {
+                // 名字不认识，说明文档里有本版本没有的通道。更高的 schema 已经在上面被拦掉了，走到
+                // 这里只有一种可能：文档被别的工具改过。覆盖它等于丢掉那些锚点，所以按残缺文档处理。
+                if (!Enum.TryParse<CurveControlKind>(name, out var kind) ||
+                    LegacyPrimaryChannels.Contains(kind))
+                {
+                    DiagnosticLog.Write("WARN", "curve.settings.load.failed",
+                        $"monitor={monitorIdentity}; reason=unknown-channel; channel={name}");
+                    return CurveLoadResult.Failed($"unknown-channel:{name}", CurveLoadFailure.Damaged);
+                }
+
+                // 与必填通道同一条规则：槽在、曲线却是 null 时按残缺文档处理，否则界面会拿一条空曲线
+                // 去显示，并把这份残缺内容原样写回。
+                if (channel.Manual.Points is null || channel.Auto is { Curve: null })
+                {
+                    DiagnosticLog.Write("WARN", "curve.settings.load.failed",
+                        $"monitor={monitorIdentity}; reason=incomplete-channel; channel={name}");
+                    return CurveLoadResult.Failed($"incomplete-channel:{name}", CurveLoadFailure.Damaged);
+                }
+
+                stored[kind] = channel;
+            }
+        }
+
+        // 槽位顺序跟随 CurveChannels.All：界面与调度器都按这个顺序遍历，文件里的顺序不影响显示。
+        // 描述器已登记、文档里却没有的通道（本版本新增，旧文件自然没有）补一个空槽，否则曲线页
+        // 遍历描述器表时会因为缺一个槽位而整页打不开。
+        var slots = new List<CurveChannelSlot>(CurveChannels.All.Count);
+        foreach (var channel in CurveChannels.All)
+        {
+            slots.Add(stored.TryGetValue(channel.Kind, out var data)
+                ? new CurveChannelSlot(channel.Kind, data.Manual, data.Auto)
+                : new CurveChannelSlot(channel.Kind, CurveSettings.Create(false, 0)));
+        }
+
         return CurveLoadResult.Loaded(new MonitorCurveSettings(
             document.MonitorIdentity,
-            brightness,
-            colorTemperature,
+            slots,
             auto,
-            autoEnabled,
-            autoBrightness,
-            autoColorTemperature));
+            autoEnabled));
     }
 
     /// <summary>
@@ -487,7 +537,9 @@ public sealed class CurveSettingsStore : ICurveSettingsStore
     /// <summary>
     /// On-disk shape. Schema 4 keeps <see cref="Brightness"/>/<see cref="ColorTemperature"/> as the
     /// manual curves and adds one automatic slot per channel; the two extra members are optional so a
-    /// schema 4 file written before a channel was ever generated still parses.
+    /// schema 4 file written before a channel was ever generated still parses. Schema 5 adds
+    /// <see cref="Channels"/>, which carries every channel beyond those two under its
+    /// <see cref="CurveControlKind"/> name, so a new channel needs no new member here.
     /// </summary>
     private sealed record CurveDocument(
         int SchemaVersion,
@@ -497,5 +549,40 @@ public sealed class CurveSettingsStore : ICurveSettingsStore
         CurveAutoSettings? Auto = null,
         bool AutoEnabled = false,
         CurveAutoSlot? AutoBrightness = null,
-        CurveAutoSlot? AutoColorTemperature = null);
+        CurveAutoSlot? AutoColorTemperature = null,
+        IReadOnlyDictionary<string, CurveChannelDocument>? Channels = null);
+
+    /// <summary>One channel's stored curves inside <see cref="CurveDocument.Channels"/>.</summary>
+    private sealed record CurveChannelDocument(CurveSettings Manual, CurveAutoSlot? Auto = null);
+
+    /// <summary>
+    /// Collects the channels that have no dedicated member in <see cref="CurveDocument"/>, keyed by
+    /// channel name. Returns null when there are none, so the common two-channel document keeps its
+    /// exact previous shape.
+    /// </summary>
+    private static IReadOnlyDictionary<string, CurveChannelDocument>? ExtraChannels(MonitorCurveSettings settings)
+    {
+        Dictionary<string, CurveChannelDocument>? extra = null;
+        foreach (var channel in CurveChannels.All)
+        {
+            if (LegacyPrimaryChannels.Contains(channel.Kind)) continue;
+
+            extra ??= new Dictionary<string, CurveChannelDocument>(StringComparer.Ordinal);
+            extra[channel.Kind.ToString()] = new(
+                settings.ManualCurve(channel.Kind),
+                settings.AutoSlot(channel.Kind));
+        }
+
+        return extra;
+    }
+
+    /// <summary>
+    /// The two channels that have owned a dedicated JSON field since schema 1. Every other channel
+    /// lives in <see cref="CurveDocument.Channels"/>, so adding a channel never edits this store.
+    /// </summary>
+    private static readonly HashSet<CurveControlKind> LegacyPrimaryChannels =
+    [
+        CurveControlKind.Brightness,
+        CurveControlKind.ColorTemperature,
+    ];
 }
