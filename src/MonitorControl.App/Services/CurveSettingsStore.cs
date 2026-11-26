@@ -45,16 +45,27 @@ namespace MonitorControl.App.Services;
 /// default recipe, a manual source and no generation date. A document with a <em>newer</em> schema
 /// version than this build understands is a failure, not a corruption: it belongs to a newer
 /// version of the app and must survive untouched.
+///
+/// Schema 4 keeps the manual and the automatic curve for each channel in separate slots
+/// (<see cref="CurveDocument.AutoBrightness"/> / <see cref="CurveDocument.AutoColorTemperature"/>),
+/// so regenerating or dragging an automatic curve can no longer overwrite the manual anchors. A
+/// schema 3 (or older) document has only one curve per channel, so it is split on load: anchors that
+/// came from the automatic mode seed the automatic slot and the manual slot keeps a copy, because
+/// that older format never stored a separate manual curve and dropping the shape would be a silent
+/// data loss. The copy is a one-time cost of the upgrade, not an ongoing one.
 /// </remarks>
 public sealed class CurveSettingsStore : ICurveSettingsStore
 {
-    public const int CurrentSchemaVersion = 3;
+    public const int CurrentSchemaVersion = 4;
 
     /// <summary>Schema written before the automatic curve existed; still readable.</summary>
     public const int LegacySchemaVersion = 1;
 
     /// <summary>Schema that introduced the automatic recipe and the auto-mode switch.</summary>
     public const int AutoSchemaVersion = 2;
+
+    /// <summary>Schema that split the manual and automatic curves into separate per-channel slots.</summary>
+    public const int AutoSlotSchemaVersion = 4;
 
     private static readonly JsonSerializerOptions JsonOptions = new()
     {
@@ -149,7 +160,9 @@ public sealed class CurveSettingsStore : ICurveSettingsStore
             settings.Brightness,
             settings.ColorTemperature,
             settings.Auto,
-            settings.AutoEnabled);
+            settings.AutoEnabled,
+            settings.AutoBrightness,
+            settings.AutoColorTemperature);
 
         await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
         string? temporaryPath = null;
@@ -288,12 +301,62 @@ public sealed class CurveSettingsStore : ICurveSettingsStore
         var hasAuto = document.SchemaVersion >= AutoSchemaVersion;
         var auto = hasAuto ? document.Auto : null;
         var autoEnabled = hasAuto && document.AutoEnabled;
+
+        // 自动曲线槽的可空性同样不参与 STJ 校验：槽在、曲线却是 null 时必须当作残缺文档，
+        // 否则界面会拿一条空曲线去显示，并把这份残缺内容原样写回。
+        if (document.AutoBrightness is { Curve: null } || document.AutoColorTemperature is { Curve: null })
+        {
+            DiagnosticLog.Write("WARN", "curve.settings.load.failed",
+                $"monitor={monitorIdentity}; reason=incomplete-auto-slot");
+            return CurveLoadResult.Failed("incomplete-auto-slot", CurveLoadFailure.Damaged);
+        }
+
+        CurveAutoSlot? autoBrightness;
+        CurveAutoSlot? autoColorTemperature;
+        CurveSettings brightness = document.Brightness;
+        CurveSettings colorTemperature = document.ColorTemperature;
+        if (document.SchemaVersion >= AutoSlotSchemaVersion)
+        {
+            autoBrightness = document.AutoBrightness;
+            autoColorTemperature = document.AutoColorTemperature;
+        }
+        else
+        {
+            // 迁移：旧文档每条通道只有一条曲线，没有独立的手动曲线。来源是 AutoSolar 且自动开关
+            // 打开时，这条只能进自动槽，同时复制一份进手动槽——否则丢掉这份形状就是静默的数据丢失
+            // （复制只发生这一次）；自动开关关闭或来源本来就是 Manual 时，它就是手动曲线，自动槽留空
+            // （null = 从未生成），等用户下次开启自动模式时再真正生成。
+            (autoBrightness, brightness) = SplitLegacySlot(document.Brightness, autoEnabled);
+            (autoColorTemperature, colorTemperature) = SplitLegacySlot(document.ColorTemperature, autoEnabled);
+        }
+
         return CurveLoadResult.Loaded(new MonitorCurveSettings(
             document.MonitorIdentity,
-            document.Brightness,
-            document.ColorTemperature,
+            brightness,
+            colorTemperature,
             auto,
-            autoEnabled));
+            autoEnabled,
+            autoBrightness,
+            autoColorTemperature));
+    }
+
+    /// <summary>
+    /// Splits one channel of a pre-schema-4 document into its automatic slot and its manual curve.
+    /// A channel that was not running on the automatic curve keeps its anchors as the manual curve and
+    /// gets no automatic slot at all.
+    /// </summary>
+    private static (CurveAutoSlot? Auto, CurveSettings Manual) SplitLegacySlot(CurveSettings stored, bool autoEnabled)
+    {
+        if (stored.Source != CurveSource.AutoSolar || !autoEnabled)
+        {
+            return (null, stored.Source == CurveSource.AutoSolar
+                ? new CurveSettings(stored.IsEnabled, stored.BaseValue, stored.Points, CurveSource.Manual)
+                : stored);
+        }
+
+        // 手动槽保留启用状态与基准值，锚点形状与自动槽相同：这是旧格式能给出的最好近似。
+        var manual = new CurveSettings(stored.IsEnabled, stored.BaseValue, stored.Points, CurveSource.Manual);
+        return (new CurveAutoSlot(Selected: true, stored), manual);
     }
 
     /// <summary>
@@ -421,11 +484,18 @@ public sealed class CurveSettingsStore : ICurveSettingsStore
         }
     }
 
+    /// <summary>
+    /// On-disk shape. Schema 4 keeps <see cref="Brightness"/>/<see cref="ColorTemperature"/> as the
+    /// manual curves and adds one automatic slot per channel; the two extra members are optional so a
+    /// schema 4 file written before a channel was ever generated still parses.
+    /// </summary>
     private sealed record CurveDocument(
         int SchemaVersion,
         string MonitorIdentity,
         CurveSettings Brightness,
         CurveSettings ColorTemperature,
         CurveAutoSettings? Auto = null,
-        bool AutoEnabled = false);
+        bool AutoEnabled = false,
+        CurveAutoSlot? AutoBrightness = null,
+        CurveAutoSlot? AutoColorTemperature = null);
 }

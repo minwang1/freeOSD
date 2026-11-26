@@ -293,7 +293,9 @@ public static class CurveEvaluator
         ArgumentNullException.ThrowIfNull(settings);
         ArgumentNullException.ThrowIfNull(range);
 
-        var curve = kind == CurveControlKind.Brightness ? settings.Brightness : settings.ColorTemperature;
+        // The effective curve, not the manual one: with the automatic mode on and the channel ticked,
+        // the generated curve is what the device must follow.
+        var curve = settings.EffectiveCurve(kind);
         var timeMinutes = localTime.TimeOfDay.TotalMinutes;
         var sampled = Sample(curve.Points, timeMinutes, curve.BaseValue);
 

@@ -36,6 +36,8 @@ public sealed partial class CurveAutoViewModel : ObservableObject
     public const double MaxPercent = 100;
 
     private bool _isEnabled;
+    private bool _brightnessSelected = true;
+    private bool _colorTemperatureSelected = true;
     private string _latitudeText = "39.9042";
     private string _longitudeText = "116.4074";
     private string _timeZoneText = "Asia/Shanghai";
@@ -62,6 +64,12 @@ public sealed partial class CurveAutoViewModel : ObservableObject
     /// <summary>Raised when <see cref="RegenerateCommand"/> runs.</summary>
     public event EventHandler? RegenerateRequested;
 
+    /// <summary>
+    /// Raised when the user ticks or unticks one channel's checkbox. The owner re-points that channel
+    /// at the stored curve, so the checkbox and the chart can never disagree about which curve is live.
+    /// </summary>
+    public event EventHandler? AutoSelectionChanged;
+
     public CurveAutoViewModel() => RegenerateCommand = new RelayCommand(
         () => RegenerateRequested?.Invoke(this, EventArgs.Empty));
 
@@ -74,6 +82,49 @@ public sealed partial class CurveAutoViewModel : ObservableObject
             if (!SetField(ref _isEnabled, value)) return;
             AutoModeChanged?.Invoke(this, EventArgs.Empty);
         }
+    }
+
+    /// <summary>
+    /// Whether the brightness channel runs on its automatic curve. Independent of
+    /// <see cref="ColorTemperatureSelected"/> and of <see cref="IsEnabled"/>: with the mode on and
+    /// both boxes clear the monitor simply stays on its manual curves, which is a valid state.
+    /// </summary>
+    public bool BrightnessSelected
+    {
+        get => _brightnessSelected;
+        set
+        {
+            if (!SetField(ref _brightnessSelected, value)) return;
+            AutoSelectionChanged?.Invoke(this, EventArgs.Empty);
+        }
+    }
+
+    /// <summary>Whether the color-temperature channel runs on its automatic curve.</summary>
+    public bool ColorTemperatureSelected
+    {
+        get => _colorTemperatureSelected;
+        set
+        {
+            if (!SetField(ref _colorTemperatureSelected, value)) return;
+            AutoSelectionChanged?.Invoke(this, EventArgs.Empty);
+        }
+    }
+
+    /// <summary>Reads one channel's checkbox without allocating, for the owner's live-curve lookup.</summary>
+    public bool IsSelected(CurveControlKind kind) =>
+        kind == CurveControlKind.Brightness ? _brightnessSelected : _colorTemperatureSelected;
+
+    /// <summary>
+    /// Sets one channel's checkbox from code, raising the property changes but not
+    /// <see cref="AutoSelectionChanged"/>: the owner is already reacting to whatever caused this.
+    /// </summary>
+    public void SetSelected(CurveControlKind kind, bool value)
+    {
+        if (kind == CurveControlKind.Brightness) _brightnessSelected = value;
+        else _colorTemperatureSelected = value;
+
+        OnPropertyChanged(nameof(BrightnessSelected));
+        OnPropertyChanged(nameof(ColorTemperatureSelected));
     }
 
     public string LatitudeText { get => _latitudeText; set => SetRecipeField(ref _latitudeText, value); }
@@ -153,6 +204,18 @@ public sealed partial class CurveAutoViewModel : ObservableObject
     /// back because a draft blocked the transition).
     /// </summary>
     public void SetEnabled(bool value) => SetField(ref _isEnabled, value);
+
+    /// <summary>
+    /// Restores the per-channel choice without notifying the owner, for the same reason as
+    /// <see cref="SetEnabled"/>: the owner is the one applying the loaded document.
+    /// </summary>
+    public void LoadSelection(bool brightnessSelected, bool colorTemperatureSelected)
+    {
+        _brightnessSelected = brightnessSelected;
+        _colorTemperatureSelected = colorTemperatureSelected;
+        OnPropertyChanged(nameof(BrightnessSelected));
+        OnPropertyChanged(nameof(ColorTemperatureSelected));
+    }
 
     /// <summary>Replaces every field from a persisted recipe, so a load never flashes the defaults.</summary>
     public void LoadRecipe(CurveAutoSettings recipe)

@@ -160,6 +160,17 @@ public sealed record CurveDeviceRange(
 }
 
 /// <summary>
+/// One channel's automatic curve, kept beside the manual curve instead of replacing it.
+/// <see cref="Selected"/> is the per-channel choice made with the automatic panel's checkboxes: the
+/// channel runs on <see cref="Curve"/> only while the automatic mode is on <em>and</em> this is true.
+/// The flag lives with the curve rather than in the panel so a restart restores the same choice, and
+/// it is stored even when the mode is off so the user's selection survives a restart.
+/// </summary>
+/// <param name="Selected">Whether this channel currently uses the automatic curve.</param>
+/// <param name="Curve">The generated curve; its <see cref="CurveSettings.Source"/> is always <see cref="CurveSource.AutoSolar"/>.</param>
+public sealed record CurveAutoSlot(bool Selected, CurveSettings Curve);
+
+/// <summary>
 /// Per-monitor persisted curve document. Curves are never shared between monitors.
 /// <see cref="Auto"/> is null for documents written before the automatic curve existed and for
 /// documents whose automatic recipe the user has never saved. Once a recipe has been edited it is
@@ -171,13 +182,49 @@ public sealed record CurveDeviceRange(
 /// <see cref="CurveSource.AutoSolar"/>, but the user can turn the mode off and keep the anchors,
 /// or turn it on again without regenerating. Storing the switch itself is the only way a restart
 /// can restore "automatic mode is on" instead of silently reverting to manual.
+///
+/// <see cref="Brightness"/> and <see cref="ColorTemperature"/> are the <strong>manual</strong> curves
+/// and are always <see cref="CurveSource.Manual"/>. The generated curves live in
+/// <see cref="AutoBrightness"/> / <see cref="AutoColorTemperature"/> and never overwrite the manual
+/// anchors, so dragging an automatic curve and saving it cannot destroy the manual curve the user
+/// had before — it replaces it only when the user asks to save.
 /// </summary>
 public sealed record MonitorCurveSettings(
     string MonitorIdentity,
     CurveSettings Brightness,
     CurveSettings ColorTemperature,
     CurveAutoSettings? Auto = null,
-    bool AutoEnabled = false);
+    bool AutoEnabled = false,
+    CurveAutoSlot? AutoBrightness = null,
+    CurveAutoSlot? AutoColorTemperature = null)
+{
+    /// <summary>The saved manual curve for one channel.</summary>
+    public CurveSettings ManualCurve(CurveControlKind kind) =>
+        kind == CurveControlKind.Brightness ? Brightness : ColorTemperature;
+
+    /// <summary>The saved automatic curve for one channel, or null when none was ever generated.</summary>
+    public CurveAutoSlot? AutoSlot(CurveControlKind kind) =>
+        kind == CurveControlKind.Brightness ? AutoBrightness : AutoColorTemperature;
+
+    /// <summary>True when this channel runs on its automatic curve: mode on and the channel selected.</summary>
+    public bool IsAutoSelected(CurveControlKind kind) => AutoEnabled && AutoSlot(kind) is { Selected: true };
+
+    /// <summary>The curve this channel should be showing right now.</summary>
+    public CurveSettings EffectiveCurve(CurveControlKind kind) =>
+        IsAutoSelected(kind) && AutoSlot(kind) is { } slot ? slot.Curve : ManualCurve(kind);
+
+    /// <summary>Returns a copy whose manual curve for one channel is <paramref name="curve"/>.</summary>
+    public MonitorCurveSettings WithManual(CurveControlKind kind, CurveSettings curve) =>
+        kind == CurveControlKind.Brightness
+            ? this with { Brightness = curve }
+            : this with { ColorTemperature = curve };
+
+    /// <summary>Returns a copy whose automatic slot for one channel is <paramref name="slot"/>.</summary>
+    public MonitorCurveSettings WithAuto(CurveControlKind kind, CurveAutoSlot? slot) =>
+        kind == CurveControlKind.Brightness
+            ? this with { AutoBrightness = slot }
+            : this with { AutoColorTemperature = slot };
+}
 
 /// <summary>How a persisted curve document was resolved.</summary>
 public enum CurveLoadStatus
