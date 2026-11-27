@@ -1,4 +1,6 @@
 using System;
+using System.Collections.Generic;
+using System.Globalization;
 using System.Windows.Input;
 using MonitorControl.Core.Models;
 using MonitorControl.Core.Services;
@@ -21,6 +23,7 @@ public sealed partial class CurveChannelViewModel : ObservableObject
     private bool _isSelected;
     private string _dayText;
     private string _nightText;
+    private IReadOnlyList<CurveRecipeOption> _recipeOptions = Array.Empty<CurveRecipeOption>();
 
     public CurveChannelViewModel(CurveChannelDefinition definition)
     {
@@ -113,6 +116,40 @@ public sealed partial class CurveChannelViewModel : ObservableObject
     /// <summary>Highest value the recipe accepts, from the channel descriptor.</summary>
     public double RecipeMaximum => Definition.RecipeMaximum;
 
+    /// <summary>自动曲线配方下拉的档位；连续通道没有档位，离散通道按显示器上报的升序给出。</summary>
+    public IReadOnlyList<CurveRecipeOption> RecipeOptions
+    {
+        get => _recipeOptions;
+        private set
+        {
+            SetField(ref _recipeOptions, value, nameof(RecipeOptions));
+            OnPropertyChanged(nameof(HasRecipeOptions));
+        }
+    }
+
+    /// <summary>是否存在可选择的配方档位；false 时页面回退成普通文本框。</summary>
+    public bool HasRecipeOptions => _recipeOptions.Count > 0;
+
+    /// <summary>白天配方对应的下拉项；文本不是数值时返回 null。</summary>
+    public CurveRecipeOption? DayOption
+    {
+        get => MatchRecipeOption(_dayText);
+        set
+        {
+            if (value is not null) DayText = value.Value;
+        }
+    }
+
+    /// <summary>夜间配方对应的下拉项；文本不是数值时返回 null。</summary>
+    public CurveRecipeOption? NightOption
+    {
+        get => MatchRecipeOption(_nightText);
+        set
+        {
+            if (value is not null) NightText = value.Value;
+        }
+    }
+
     /// <summary>Saves the open draft of this channel (Ctrl+S in its chart).</summary>
     public RelayCommand CommitDraftCommand { get; }
 
@@ -173,8 +210,81 @@ public sealed partial class CurveChannelViewModel : ObservableObject
 
     private void OnChartPropertyChanged(object? sender, System.ComponentModel.PropertyChangedEventArgs e)
     {
-        if (e.PropertyName is not (nameof(CurveChartViewModel.HasDraft) or null or "")) return;
-        CommitDraftCommand.RaiseCanExecuteChanged();
-        CancelDraftCommand.RaiseCanExecuteChanged();
+        switch (e.PropertyName)
+        {
+            case nameof(CurveChartViewModel.Range):
+                RebuildRecipeOptions();
+                break;
+            case nameof(CurveChartViewModel.HasDraft):
+            case null:
+            case "":
+                CommitDraftCommand.RaiseCanExecuteChanged();
+                CancelDraftCommand.RaiseCanExecuteChanged();
+                break;
+        }
     }
+
+    /// <summary>
+    /// 重新生成自动曲线配方下拉的档位。只有离散通道（色温）有档位，而且只有能被命名为开尔文
+    /// 温度的档位才会出现，避免为一个无名码凭空造出温度；连续通道保持空列表，页面回退成文本框。
+    /// </summary>
+    private void RebuildRecipeOptions()
+    {
+        var options = new List<CurveRecipeOption>();
+        if (Definition.IsDiscrete)
+        {
+            // CurveCapabilityMapper 已按升序给出档位，这里不再排序。
+            foreach (var raw in Chart.Range.DiscreteValues)
+            {
+                if (!Services.CurveDisplayLabels.TryGetKelvin(raw, out var kelvin) &&
+                    !Services.CurveDisplayLabels.TryParseKelvin(Chart.OptionLabel?.Invoke(raw), out kelvin))
+                {
+                    continue;
+                }
+
+                var text = FormatRecipeValue(kelvin);
+                options.Add(new CurveRecipeOption(text, $"{text} K"));
+            }
+        }
+
+        RecipeOptions = options;
+        if (options.Count == 0) return;
+
+        // 档位已知时把用户文本吸附到最近档位；走正常属性 setter，从而触发校验与 RecipeTextChanged。
+        var dayMatch = MatchRecipeOption(_dayText);
+        if (dayMatch is not null && dayMatch.Value != _dayText) DayText = dayMatch.Value;
+
+        var nightMatch = MatchRecipeOption(_nightText);
+        if (nightMatch is not null && nightMatch.Value != _nightText) NightText = nightMatch.Value;
+    }
+
+    /// <summary>
+    /// 把配方文本吸附到最近的档位，语义与 <c>CurveEvaluator.NearestOption</c> 一致：并列时取先出现的档位。
+    /// 文本不是数值或没有任何可解析的档位时返回 null。
+    /// </summary>
+    private CurveRecipeOption? MatchRecipeOption(string text)
+    {
+        if (!double.TryParse(text, NumberStyles.Float, CultureInfo.InvariantCulture, out var value)) return null;
+
+        CurveRecipeOption? best = null;
+        var bestDistance = double.MaxValue;
+        foreach (var option in _recipeOptions)
+        {
+            if (!double.TryParse(option.Value, NumberStyles.Float, CultureInfo.InvariantCulture, out var optionValue)) continue;
+
+            var distance = Math.Abs(optionValue - value);
+            if (distance >= bestDistance) continue;
+
+            best = option;
+            bestDistance = distance;
+        }
+
+        return best;
+    }
+}
+
+/// <summary>自动曲线配方下拉里的一项：配方空间数值字符串 + 下拉显示文本。</summary>
+public sealed record CurveRecipeOption(string Value, string Label)
+{
+    public override string ToString() => Label;
 }

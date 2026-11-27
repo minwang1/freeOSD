@@ -193,6 +193,8 @@ public sealed class LocalizationService : INotifyPropertyChanged
         ("白天", "Day "),
         ("夜间", "Night "),
         ("按位置重新生成", "Regenerate from location"),
+        ("重新生成", "Regenerate"),
+        ("自动曲线参数", "Automatic curve parameters"),
         ("纬度", "Latitude"),
         ("经度", "Longitude"),
         ("时区", "Time zone"),

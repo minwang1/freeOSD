@@ -33,6 +33,23 @@
         <Style Selector="arc|Input.field-picker">
             <Setter Property="Height" Value="{arc:ArcDesignTokenResource ControlSizeMD}" />
         </Style>
+        <!-- 自动曲线面板：输入框/下拉固定宽度并左对齐，保证 7 行参数在视觉上成列。 -->
+        <Style Selector="arc|Input.recipe-field">
+            <Setter Property="Width" Value="180" />
+            <Setter Property="HorizontalAlignment" Value="Left" />
+            <Setter Property="TextAlignment" Value="Left" />
+        </Style>
+        <!-- 下拉框在 Arc 主题里带最小宽度（MinWidth 优先于 Width），会把 180 DIP 的列撑宽；
+             这里同时钉住最小/最大宽度，并把模板内输入部件的最小宽度清零，保证与输入框同宽。 -->
+        <Style Selector="arc|Combobox.recipe-field">
+            <Setter Property="Width" Value="180" />
+            <Setter Property="MinWidth" Value="180" />
+            <Setter Property="MaxWidth" Value="180" />
+            <Setter Property="HorizontalAlignment" Value="Left" />
+        </Style>
+        <Style Selector="arc|Combobox.recipe-field /template/ TextBox">
+            <Setter Property="MinWidth" Value="0" />
+        </Style>
         <Style Selector="arc|Button.nav-item.nav-selected">
             <Setter Property="Background" Value="{arc:ArcDesignTokenResource AccentSubtle}" />
             <Setter Property="Foreground" Value="{arc:ArcDesignTokenResource AccentStrong}" />
@@ -468,8 +485,8 @@
                          CurveAutoBuilder, so every channel card further down keeps its shape,
                          capability gating and storage exactly as it had for manual curves. -->
                     <Border Background="{arc:ArcDesignTokenResource Surface}" BorderBrush="{arc:ArcDesignTokenResource BorderSubtle}" BorderThickness="1" CornerRadius="{arc:ArcDesignTokenResource RadiusPanel}" Padding="22">
-                        <Grid RowDefinitions="Auto,Auto,Auto,Auto,Auto,Auto" RowSpacing="12">
-                            <Grid Grid.Row="0" ColumnDefinitions="*,Auto,Auto" ColumnSpacing="12" VerticalAlignment="Center">
+                        <Grid RowDefinitions="Auto,Auto" RowSpacing="12">
+                            <Grid Grid.Row="0" ColumnDefinitions="*,Auto" ColumnSpacing="12" VerticalAlignment="Center">
                                 <StackPanel Grid.Column="0" Spacing="4">
                                     <TextBlock Text="{loc:Loc '自动曲线'}" FontSize="{arc:ArcDesignTokenResource TypeLG}" FontWeight="SemiBold" />
                                     <TextBlock Text="{loc:Loc '按所在位置的经纬度、时区和当天的日出日落时间生成曲线；勾选某个通道即让它使用自动曲线，日期变化时会自动重算。'}"
@@ -477,68 +494,95 @@
                                 </StackPanel>
                                 <arc:Switch Grid.Column="1" Content="{loc:Loc '启用'}" IsChecked="{Binding CurveAuto.IsEnabled, Mode=TwoWay}"
                                             IsEnabled="{Binding !HasCurveDraft}" VerticalAlignment="Center" />
-                                <arc:Button Grid.Column="2" Classes="field-action" Content="{loc:Loc '重新生成'}"
-                                            Command="{Binding CurveAuto.RegenerateCommand}" IsEnabled="{Binding CurveAuto.IsEnabled}" />
                             </Grid>
 
-                            <!-- 每个曲线通道一个勾选框，顺序来自 CurveChannels.All。
+                            <!-- 参数默认折叠：标题/说明/开关常驻卡片顶部，其余 7 行收进 Accordion。 -->
+                            <arc:Accordion Grid.Row="1" ExpandedIndex="-1" HorizontalAlignment="Stretch">
+                                <arc:AccordionItem Header="{loc:Loc '自动曲线参数'}">
+                                <Grid RowDefinitions="Auto,Auto,Auto,Auto,Auto,Auto" RowSpacing="12">
+                                    <!-- 每个曲线通道一个勾选框，顺序来自 CurveChannels.All。
                  IsEnabled 放在 ItemsControl 上：禁用状态会继承给每个勾选框，模板里就不需要
                  用 RelativeSource 回到页面模型（编译期拿不到祖先 DataContext 的类型）。 -->
-                            <ItemsControl Grid.Row="1" ItemsSource="{Binding CurveAuto.Channels}"
-                                          IsEnabled="{Binding CurveAuto.IsEnabled}">
-                                <ItemsControl.ItemsPanel>
-                                    <ItemsPanelTemplate>
-                                        <StackPanel Orientation="Horizontal" Spacing="16" />
-                                    </ItemsPanelTemplate>
-                                </ItemsControl.ItemsPanel>
-                                <ItemsControl.ItemTemplate>
-                                    <DataTemplate x:DataType="vm:CurveChannelViewModel">
-                                        <arc:Checkbox Content="{Binding Title}" IsChecked="{Binding IsSelected, Mode=TwoWay}" />
-                                    </DataTemplate>
-                                </ItemsControl.ItemTemplate>
-                            </ItemsControl>
+                                    <Grid Grid.Row="0" ColumnDefinitions="*,Auto" ColumnSpacing="12">
+                                        <ItemsControl Grid.Column="0" ItemsSource="{Binding CurveAuto.Channels}"
+                                                      IsEnabled="{Binding CurveAuto.IsEnabled}">
+                                            <ItemsControl.ItemsPanel>
+                                                <ItemsPanelTemplate>
+                                                    <StackPanel Orientation="Horizontal" Spacing="16" />
+                                                </ItemsPanelTemplate>
+                                            </ItemsControl.ItemsPanel>
+                                            <ItemsControl.ItemTemplate>
+                                                <DataTemplate x:DataType="vm:CurveChannelViewModel">
+                                                    <arc:Checkbox Content="{Binding Title}" IsChecked="{Binding IsSelected, Mode=TwoWay}" />
+                                                </DataTemplate>
+                                            </ItemsControl.ItemTemplate>
+                                        </ItemsControl>
+                                        <arc:Button Grid.Column="1" Classes="field-action" Content="{loc:Loc '重新生成'}"
+                                                    Command="{Binding CurveAuto.RegenerateCommand}" IsEnabled="{Binding CurveAuto.IsEnabled}"
+                                                    HorizontalAlignment="Right" />
+                                    </Grid>
 
-                            <Grid Grid.Row="2" ColumnDefinitions="Auto,*,Auto,*,Auto,*" ColumnSpacing="8" IsEnabled="{Binding CurveAuto.IsEnabled}">
-                                <TextBlock Grid.Column="0" Text="{loc:Loc '纬度'}" VerticalAlignment="Center" />
-                                <arc:Input Grid.Column="1" Classes="field-picker" Text="{Binding CurveAuto.LatitudeText, Mode=TwoWay}" />
-                                <TextBlock Grid.Column="2" Text="{loc:Loc '经度'}" VerticalAlignment="Center" />
-                                <arc:Input Grid.Column="3" Classes="field-picker" Text="{Binding CurveAuto.LongitudeText, Mode=TwoWay}" />
-                                <TextBlock Grid.Column="4" Text="{loc:Loc '时区'}" VerticalAlignment="Center" />
-                                <arc:Input Grid.Column="5" Classes="field-picker" Text="{Binding CurveAuto.TimeZoneText, Mode=TwoWay}" />
-                            </Grid>
+                                    <Grid Grid.Row="1" ColumnDefinitions="140,180" ColumnSpacing="20">
+                                        <TextBlock Grid.Column="0" Text="{loc:Loc '时区'}" VerticalAlignment="Center" />
+                                        <arc:Input Grid.Column="1" Classes="field-picker recipe-field" Text="{Binding CurveAuto.TimeZoneText, Mode=TwoWay}" />
+                                    </Grid>
 
-                            <!-- 每个通道一行"白天/夜间"输入框，字段与范围都来自通道描述。 -->
-                            <ItemsControl Grid.Row="3" ItemsSource="{Binding CurveAuto.Channels}" IsEnabled="{Binding CurveAuto.IsEnabled}">
-                                <ItemsControl.ItemTemplate>
-                                    <DataTemplate x:DataType="vm:CurveChannelViewModel">
-                                        <Grid ColumnDefinitions="Auto,*,Auto,*" ColumnSpacing="8" Margin="0,0,0,8">
-                                            <TextBlock Grid.Column="0" Text="{Binding DayFieldLabel}" VerticalAlignment="Center" />
-                                            <arc:Input Grid.Column="1" Classes="field-picker" Text="{Binding DayText, Mode=TwoWay}" />
-                                            <TextBlock Grid.Column="2" Text="{Binding NightFieldLabel}" VerticalAlignment="Center" />
-                                            <arc:Input Grid.Column="3" Classes="field-picker" Text="{Binding NightText, Mode=TwoWay}" />
-                                        </Grid>
-                                    </DataTemplate>
-                                </ItemsControl.ItemTemplate>
-                            </ItemsControl>
+                                    <Grid Grid.Row="2" ColumnDefinitions="140,180,140,180" ColumnSpacing="20">
+                                        <TextBlock Grid.Column="0" Text="{loc:Loc '纬度'}" VerticalAlignment="Center" />
+                                        <arc:Input Grid.Column="1" Classes="field-picker recipe-field" Text="{Binding CurveAuto.LatitudeText, Mode=TwoWay}" />
+                                        <TextBlock Grid.Column="2" Text="{loc:Loc '经度'}" VerticalAlignment="Center" />
+                                        <arc:Input Grid.Column="3" Classes="field-picker recipe-field" Text="{Binding CurveAuto.LongitudeText, Mode=TwoWay}" />
+                                    </Grid>
 
-                            <Grid Grid.Row="4" ColumnDefinitions="Auto,*,Auto,*,Auto,*" ColumnSpacing="8" IsEnabled="{Binding CurveAuto.IsEnabled}">
-                                <TextBlock Grid.Column="0" Text="{loc:Loc '早晨过渡 分钟'}" VerticalAlignment="Center" />
-                                <arc:Input Grid.Column="1" Classes="field-picker" Text="{Binding CurveAuto.MorningBlendText, Mode=TwoWay}" />
-                                <TextBlock Grid.Column="2" Text="{loc:Loc '傍晚过渡 分钟'}" VerticalAlignment="Center" />
-                                <arc:Input Grid.Column="3" Classes="field-picker" Text="{Binding CurveAuto.EveningBlendText, Mode=TwoWay}" />
-                            </Grid>
+                                    <!-- 每个通道一行"白天/夜间"：显示器上报了 0x14 档位时换成下拉，否则保持输入框。 -->
+                                    <ItemsControl Grid.Row="3" ItemsSource="{Binding CurveAuto.Channels}" IsEnabled="{Binding CurveAuto.IsEnabled}">
+                                        <ItemsControl.ItemTemplate>
+                                            <DataTemplate x:DataType="vm:CurveChannelViewModel">
+                                                <Grid ColumnDefinitions="140,180,140,180" ColumnSpacing="20" Margin="0,0,0,8">
+                                                    <TextBlock Grid.Column="0" Text="{Binding DayFieldLabel}" VerticalAlignment="Center" />
+                                                    <arc:Input Grid.Column="1" Classes="field-picker recipe-field" Text="{Binding DayText, Mode=TwoWay}" IsVisible="{Binding !HasRecipeOptions}" />
+                                                    <arc:Combobox Grid.Column="1" Classes="field-picker recipe-field"
+                                                                  ItemsSource="{Binding RecipeOptions}" SelectedItem="{Binding DayOption, Mode=TwoWay}"
+                                                                  IsVisible="{Binding HasRecipeOptions}">
+                                                        <arc:Combobox.ItemTemplate>
+                                                            <DataTemplate x:DataType="vm:CurveRecipeOption"><TextBlock Text="{Binding Label}" /></DataTemplate>
+                                                        </arc:Combobox.ItemTemplate>
+                                                    </arc:Combobox>
+                                                    <TextBlock Grid.Column="2" Text="{Binding NightFieldLabel}" VerticalAlignment="Center" />
+                                                    <arc:Input Grid.Column="3" Classes="field-picker recipe-field" Text="{Binding NightText, Mode=TwoWay}" IsVisible="{Binding !HasRecipeOptions}" />
+                                                    <arc:Combobox Grid.Column="3" Classes="field-picker recipe-field"
+                                                                  ItemsSource="{Binding RecipeOptions}" SelectedItem="{Binding NightOption, Mode=TwoWay}"
+                                                                  IsVisible="{Binding HasRecipeOptions}">
+                                                        <arc:Combobox.ItemTemplate>
+                                                            <DataTemplate x:DataType="vm:CurveRecipeOption"><TextBlock Text="{Binding Label}" /></DataTemplate>
+                                                        </arc:Combobox.ItemTemplate>
+                                                    </arc:Combobox>
+                                                </Grid>
+                                            </DataTemplate>
+                                        </ItemsControl.ItemTemplate>
+                                    </ItemsControl>
 
-                            <StackPanel Grid.Row="5" Spacing="4">
-                                <TextBlock Text="{Binding CurveAuto.SummaryText}" FontSize="{arc:ArcDesignTokenResource TypeXS}" TextWrapping="Wrap" />
-                                <TextBlock Text="{Binding CurveAuto.StatusText}" FontSize="{arc:ArcDesignTokenResource TypeXS}"
-                                           Foreground="{arc:ArcDesignTokenResource TextSecondary}" TextWrapping="Wrap" />
-                                <TextBlock Text="{Binding CurveAuto.LocationWarningText}" FontSize="{arc:ArcDesignTokenResource TypeXS}"
-                                           Foreground="{arc:ArcDesignTokenResource TextSecondary}" TextWrapping="Wrap"
-                                           IsVisible="{Binding CurveAuto.HasLocationWarning}" />
-                                <TextBlock Text="{Binding CurveAuto.ValidationText}" FontSize="{arc:ArcDesignTokenResource TypeXS}"
-                                           Foreground="{arc:ArcDesignTokenResource Danger}" TextWrapping="Wrap"
-                                           IsVisible="{Binding CurveAuto.HasValidation}" />
-                            </StackPanel>
+                                    <Grid Grid.Row="4" ColumnDefinitions="140,180,140,180" ColumnSpacing="20">
+                                        <TextBlock Grid.Column="0" Text="{loc:Loc '早晨过渡 分钟'}" VerticalAlignment="Center" />
+                                        <arc:Input Grid.Column="1" Classes="field-picker recipe-field" Text="{Binding CurveAuto.MorningBlendText, Mode=TwoWay}" />
+                                        <TextBlock Grid.Column="2" Text="{loc:Loc '傍晚过渡 分钟'}" VerticalAlignment="Center" />
+                                        <arc:Input Grid.Column="3" Classes="field-picker recipe-field" Text="{Binding CurveAuto.EveningBlendText, Mode=TwoWay}" />
+                                    </Grid>
+
+                                    <StackPanel Grid.Row="5" Spacing="4">
+                                        <TextBlock Text="{Binding CurveAuto.SummaryText}" FontSize="{arc:ArcDesignTokenResource TypeXS}" TextWrapping="Wrap" />
+                                        <TextBlock Text="{Binding CurveAuto.StatusText}" FontSize="{arc:ArcDesignTokenResource TypeXS}"
+                                                   Foreground="{arc:ArcDesignTokenResource TextSecondary}" TextWrapping="Wrap" />
+                                        <TextBlock Text="{Binding CurveAuto.LocationWarningText}" FontSize="{arc:ArcDesignTokenResource TypeXS}"
+                                                   Foreground="{arc:ArcDesignTokenResource TextSecondary}" TextWrapping="Wrap"
+                                                   IsVisible="{Binding CurveAuto.HasLocationWarning}" />
+                                        <TextBlock Text="{Binding CurveAuto.ValidationText}" FontSize="{arc:ArcDesignTokenResource TypeXS}"
+                                                   Foreground="{arc:ArcDesignTokenResource Danger}" TextWrapping="Wrap"
+                                                   IsVisible="{Binding CurveAuto.HasValidation}" />
+                                    </StackPanel>
+                                </Grid>
+                                </arc:AccordionItem>
+                            </arc:Accordion>
                         </Grid>
                     </Border>
 
