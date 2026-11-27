@@ -205,7 +205,7 @@ public sealed partial class ControlViewModel
 
     /// <summary>
     /// Turning the automatic mode on shows the automatic curve for each selected channel; turning it
-    /// off shows the manual curve for both. Neither direction touches the anchors: the two curves per
+    /// off shows the manual curve for both. Neither direction touches the anchors: the curves per
     /// channel are stored side by side, so switching back restores exactly what was there before.
     ///
     /// A draft open at that moment is the one thing that must not be resolved silently in either
@@ -916,7 +916,7 @@ public sealed partial class ControlViewModel
 
     private string DescribeAppliedCurves(List<CurveControlKind> applied)
     {
-        // 顺序固定为页面顺序，所以同一次生成的两条曲线描述每次都一样。
+        // 顺序固定为页面顺序，所以同一次生成的各条曲线描述每次都一样。
         var names = CurveChannels.All
             .Where(definition => applied.Contains(definition.Kind))
             .Select(definition => CurveChannelName(definition.Kind))

@@ -694,7 +694,7 @@
                  down and the whole page jumped. As an overlay only the bar appears; nothing moves.
                  It is also the only way to keep or discard the edit: 保存 writes the edited curve into
                  that channel's own manual curve and unticks it, 取消 restores the automatic anchors.
-                 CurveDraftHint names the channels that actually have a draft, because the two curves
+                 CurveDraftHint names the channels that actually have a draft, because the curves
                  are saved separately. -->
             <Border Grid.Column="1" ZIndex="20" VerticalAlignment="Top" HorizontalAlignment="Stretch"
                     Margin="28,10,28,0" IsVisible="{Binding HasCurveDraftVisible}"

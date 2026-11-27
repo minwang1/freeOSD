@@ -289,8 +289,8 @@ public sealed partial class ControlViewModel : ObservableObject
         }
 
         // 逐条曲线解析时区：图表的"当前时刻"标记和跨天判断都读各自的值，才不会用本机时区去套别的
-        // 时区生成的锚点。两条曲线可以处在不同时区——单独手改其中一条会把它的 Source 翻成 Manual，
-        // 而另一条仍然是自动曲线，所以这里不能对两条曲线用同一个值。
+        // 时区生成的锚点。各条曲线可以处在不同时区——单独手改其中一条会把它的 Source 翻成 Manual，
+        // 而其余仍然是自动曲线，所以这里不能对各条曲线用同一个值。
         ApplyCurveTimeZone(_autoRecipe?.TimeZoneId);
 
         // 每条通道的确认值只在它自己有 VCP 码时才回读：没有码的通道（例如某些显示器不暴露的
@@ -478,7 +478,7 @@ public sealed partial class ControlViewModel : ObservableObject
     private async Task InitializeCurvesAsync(MonitorDescriptor monitor, MonitorCapabilities capabilities, long loadVersion)
     {
         _isLoadingCurves = true;
-        // 只有"两条曲线 + 自动配方"都接好后才会变成 true：半途失败时保持 false，catch 里据此
+        // 只有"各通道曲线 + 自动配方"都接好后才会变成 true：半途失败时保持 false，catch 里据此
         // 判定这份载入是残缺的，而不是把它当成可用的状态继续用。
         var loaded = false;
         try
@@ -613,7 +613,7 @@ public sealed partial class ControlViewModel : ObservableObject
 
             if (!loaded)
             {
-                // 残缺的载入必须整体丢弃，不能留在界面上：两条曲线共用一个 IsReady 门槛，只载入了一条
+                // 残缺的载入必须整体丢弃，不能留在界面上：各通道曲线共用一个 IsReady 门槛，只载入了一条
                 // 时快照恒为 null，调度器会安静地停在 Paused，界面上却只少了一条曲线，看不出发生了什么。
                 // 同时清掉 CurveMonitorId，让后续 ScheduleCurveSave/SaveCurvesNowAsync 提前返回，
                 // 否则下一次保存会把这份残缺文档写回磁盘，覆盖掉上一次留下的完好曲线。
@@ -790,7 +790,7 @@ public sealed partial class ControlViewModel : ObservableObject
         }
     }
 
-    /// <summary>把当前两条曲线（手动槽与自动槽）、自动配方、开关与通道选择打包成要落盘的设置。</summary>
+    /// <summary>把当前各通道曲线（手动槽与自动槽）、自动配方、开关与通道选择打包成要落盘的设置。</summary>
     private MonitorCurveSettings CaptureCurveSettings(string monitorIdentity) =>
         BuildCurveDocument(monitorIdentity);
 

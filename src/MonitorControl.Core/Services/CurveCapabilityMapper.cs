@@ -20,6 +20,7 @@ namespace MonitorControl.Core.Services;
 public static class CurveCapabilityMapper
 {
     public const byte BrightnessVcpCode = 0x10;
+    public const byte ContrastVcpCode = 0x12;
     public const byte ColorTemperatureVcpCode = 0x14;
 
     private const string CapabilityUnreadableReason =
@@ -51,6 +52,35 @@ public static class CurveCapabilityMapper
 
         // DDC/CI brightness has no reported minimum: the protocol defines 0 as the floor.
         return new CurveDeviceRange(CurveControlKind.Brightness, true, 0, maximum, currentValue ?? 0,
+            Array.Empty<uint>(), null, true);
+    }
+
+    public static CurveDeviceRange Contrast(MonitorCapabilities capabilities, uint? currentValue, uint? reportedMaximum)
+    {
+        ArgumentNullException.ThrowIfNull(capabilities);
+        var hasCapabilityData = HasReadableFeatureList(capabilities);
+        var feature = FindWritableFeature(capabilities, ContrastVcpCode);
+        if (feature is null)
+        {
+            return new CurveDeviceRange(CurveControlKind.Contrast, false, 0, 0, currentValue ?? 0,
+                Array.Empty<uint>(),
+                hasCapabilityData
+                    ? "The display does not advertise a writable contrast feature (VCP 0x12)."
+                    : CapabilityUnreadableReason,
+                hasCapabilityData);
+        }
+
+        var maximum = reportedMaximum ?? feature.MaximumValue ?? 0;
+        if (maximum == 0)
+        {
+            return new CurveDeviceRange(CurveControlKind.Contrast, false, 0, 0, currentValue ?? 0,
+                Array.Empty<uint>(),
+                "The display did not report a contrast maximum.",
+                hasCapabilityData);
+        }
+
+        // DDC/CI contrast has no reported minimum: the protocol defines 0 as the floor.
+        return new CurveDeviceRange(CurveControlKind.Contrast, true, 0, maximum, currentValue ?? 0,
             Array.Empty<uint>(), null, true);
     }
 

@@ -194,6 +194,96 @@ internal static class CurveEvaluatorTests
             Check.True(point.Value is 6500.0 or 4000.0, $"Anchor value {point.Value} is not a resolved preset.");
     }
 
+    // ---------------------------------------------------------------- contrast channel
+
+    /// <summary>
+    /// 对比度必须是与亮度同型的连续百分比通道（VCP 0x12、不需要设备码表），并且界面顺序排在亮度与色温之间：
+    /// 界面按 <see cref="CurveChannels.All"/> 的顺序生成，"对比度在亮度下方"完全由这个顺序决定。
+    /// </summary>
+    public static void ContrastIsRegisteredAsAContinuousPercentChannel()
+    {
+        var contrast = CurveChannels.Contrast;
+
+        Check.Equal(CurveControlKind.Contrast, contrast.Kind);
+        Check.Equal(false, contrast.IsDiscrete);
+        Check.Equal(false, contrast.RequiresDeviceResolver);
+        Check.Equal(0.0, contrast.RecipeMinimum);
+        Check.Equal(100.0, contrast.RecipeMaximum);
+        Check.Equal("%", contrast.RecipeUnit);
+        Check.Equal(CurveCapabilityMapper.ContrastVcpCode, contrast.VcpCode);
+
+        Check.Equal(3, CurveChannels.All.Count);
+        Check.Equal(CurveControlKind.Brightness, CurveChannels.All[0].Kind);
+        Check.Equal(CurveControlKind.Contrast, CurveChannels.All[1].Kind);
+        Check.Equal(CurveControlKind.ColorTemperature, CurveChannels.All[2].Kind);
+
+        Check.Equal(CurveControlKind.Contrast, CurveChannels.FromVcpCode(0x12)!.Kind);
+    }
+
+    /// <summary>
+    /// 配方百分比按通道上报区间线性映射：70% 的白天对比度在 0–80 的显示器上是 56 而不是 70，
+    /// 越界采样值仍然夹到区间端点，绝不写进设备。
+    /// </summary>
+    public static void ContrastRecipePercentsMapOntoTheReportedRange()
+    {
+        var range = new CurveDeviceRange(
+            CurveControlKind.Contrast, true, 0.0, 80.0, 80.0, Array.Empty<uint>());
+
+        var result = CurveAutoBuilder.Build(Recipe(), CurveChannels.Contrast, range, Solar());
+
+        Check.Equal(CurveAutoBuildWarning.None, result.Warning);
+        Check.True(result.Points.Count > 2, "A normal day must produce contrast anchors.");
+        foreach (var point in result.Points)
+            Check.InRange(point.Value, 40.0 - Tolerance, 56.0 + Tolerance);
+
+        Check.Equal(0u, CurveEvaluator.ToWritable(CurveControlKind.Contrast, -12.0, range));
+        Check.Equal(80u, CurveEvaluator.ToWritable(CurveControlKind.Contrast, 400.0, range));
+    }
+
+    /// <summary>
+    /// 能力映射走 VCP 0x12：只有显示器声明了可写对比度才生成曲线；"读不到能力表"和"声明了但没有最大值"
+    /// 都必须报成不可用并说明原因，否则界面会把"不知道"显示成"不支持"。
+    /// </summary>
+    public static void ContrastCapabilitiesAreMappedFromVcp0x12()
+    {
+        var supported = new MonitorCapabilities(new[]
+        {
+            new VcpFeature(0x10, "Brightness", VcpFeatureKind.Continuous, 100),
+            new VcpFeature(0x12, "Contrast", VcpFeatureKind.Continuous, 100)
+        });
+
+        var mapped = CurveChannels.Contrast.MapRange(supported, 50, null);
+        Check.Equal(CurveControlKind.Contrast, mapped.Kind);
+        Check.True(mapped.IsSupported, "An advertised writable contrast feature must be supported.");
+        Check.Equal(0.0, mapped.Minimum);
+        Check.Equal(100.0, mapped.Maximum);
+        Check.Equal(50u, mapped.CurrentValue);
+        Check.True(mapped.HasCapabilityData, "A parsed feature list is capability data.");
+
+        var missing = CurveChannels.Contrast.MapRange(
+            new MonitorCapabilities(new[] { new VcpFeature(0x10, "Brightness", VcpFeatureKind.Continuous, 100) }),
+            50,
+            null);
+        Check.Equal(false, missing.IsSupported);
+        Check.True(
+            missing.UnsupportedReason!.Contains("0x12"),
+            "The reason must name the VCP code the display does not advertise.");
+
+        var unreadable = CurveChannels.Contrast.MapRange(
+            new MonitorCapabilities(Array.Empty<VcpFeature>()), 50, null);
+        Check.Equal(false, unreadable.IsSupported);
+        Check.Equal(false, unreadable.HasCapabilityData);
+
+        var noMaximum = CurveChannels.Contrast.MapRange(
+            new MonitorCapabilities(new[] { new VcpFeature(0x12, "Contrast", VcpFeatureKind.Continuous, null) }),
+            50,
+            null);
+        Check.Equal(false, noMaximum.IsSupported);
+        Check.True(
+            noMaximum.UnsupportedReason!.Contains("maximum"),
+            "A missing maximum must be reported as a missing maximum.");
+    }
+
     // ---------------------------------------------------------------- load failure classification
 
     /// <summary>

@@ -7,6 +7,7 @@ namespace MonitorControl.Core.Models;
 public enum CurveControlKind
 {
     Brightness,
+    Contrast,
     ColorTemperature
 }
 
@@ -70,6 +71,12 @@ public sealed record CurveAutoSettings
 
     /// <summary>Night-time brightness as a percentage of the monitor's writable range.</summary>
     public double NightBrightnessPercent { get; init; } = 15;
+
+    /// <summary>Daytime contrast as a percentage of the monitor's writable range.</summary>
+    public double DayContrastPercent { get; init; } = 70;
+
+    /// <summary>Night-time contrast as a percentage of the monitor's writable range.</summary>
+    public double NightContrastPercent { get; init; } = 50;
 
     /// <summary>Daytime color temperature in Kelvin; resolved to the nearest discrete option.</summary>
     public double DayColorTemperatureKelvin { get; init; } = 6500;

@@ -36,7 +36,7 @@ public sealed record CurveChannelDefinition(
     CurveAutoBuildWarning UnavailableWarning);
 
 /// <summary>
-/// 全部曲线通道。顺序即界面顺序（亮度在上、色温在下），界面按 <see cref="All"/> 生成控件，
+/// 全部曲线通道。顺序即界面顺序（亮度、对比度、色温），界面按 <see cref="All"/> 生成控件，
 /// 因此这个顺序也是持久化文档里通道的书写顺序。
 /// </summary>
 public static class CurveChannels
@@ -62,8 +62,27 @@ public static class CurveChannels
         NightValue: recipe => recipe.NightBrightnessPercent,
         WithDayValue: (recipe, value) => recipe with { DayBrightnessPercent = value },
         WithNightValue: (recipe, value) => recipe with { NightBrightnessPercent = value },
-        ToDeviceValue: (value, range, _) => BrightnessValue(value, range),
+        ToDeviceValue: (value, range, _) => PercentValue(value, range),
         MapRange: CurveCapabilityMapper.Brightness,
+        UnavailableWarning: CurveAutoBuildWarning.Unsupported);
+
+    /// <summary>对比度：与亮度同型的连续百分比通道，只是 VCP 代码与配方字段不同。</summary>
+    public static CurveChannelDefinition Contrast { get; } = new(
+        CurveControlKind.Contrast,
+        TitleZh: "对比度",
+        TitleEn: "Contrast",
+        CurveCapabilityMapper.ContrastVcpCode,
+        IsDiscrete: false,
+        RequiresDeviceResolver: false,
+        RecipeMinimum: 0,
+        RecipeMaximum: 100,
+        RecipeUnit: "%",
+        DayValue: recipe => recipe.DayContrastPercent,
+        NightValue: recipe => recipe.NightContrastPercent,
+        WithDayValue: (recipe, value) => recipe with { DayContrastPercent = value },
+        WithNightValue: (recipe, value) => recipe with { NightContrastPercent = value },
+        ToDeviceValue: (value, range, _) => PercentValue(value, range),
+        MapRange: CurveCapabilityMapper.Contrast,
         UnavailableWarning: CurveAutoBuildWarning.Unsupported);
 
     /// <summary>色温：离散档位，Kelvin 配方必须解析到显示器上报的枚举值。</summary>
@@ -87,7 +106,7 @@ public static class CurveChannels
         UnavailableWarning: CurveAutoBuildWarning.ColorTemperatureUnavailable);
 
     /// <summary>界面顺序的全部通道。</summary>
-    public static IReadOnlyList<CurveChannelDefinition> All { get; } = new[] { Brightness, ColorTemperature };
+    public static IReadOnlyList<CurveChannelDefinition> All { get; } = new[] { Brightness, Contrast, ColorTemperature };
 
     private static readonly Dictionary<CurveControlKind, CurveChannelDefinition> ByKind = BuildIndex();
 
@@ -118,8 +137,11 @@ public static class CurveChannels
         return index;
     }
 
-    /// <summary>把配方百分比映射到设备单位；量化与取整留给写入阶段，和拖出来的锚点完全一致。</summary>
-    private static double BrightnessValue(double percent, CurveDeviceRange range)
+    /// <summary>
+    /// 把配方百分比映射到设备单位；量化与取整留给写入阶段，和拖出来的锚点完全一致。
+    /// 亮度与对比度都是"0–100% 映射到上报区间"的连续量，共用这一个实现。
+    /// </summary>
+    private static double PercentValue(double percent, CurveDeviceRange range)
     {
         var constrained = Math.Clamp(double.IsFinite(percent) ? percent : 0, 0, 100);
         var minimum = Math.Max(0, range.Minimum);

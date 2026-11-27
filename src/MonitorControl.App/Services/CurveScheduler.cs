@@ -106,7 +106,7 @@ public sealed class CurveScheduler : IDisposable
     /// <summary>
     /// 由 UI 线程调用，记录一次非曲线 VCP 写入（手动滑块、预设/自动化应用）。仅入队，不直接改 scheduler 内部字段，
     /// 避免 UI 线程与后台 tick 线程并发争用；由 <see cref="TickAsync"/> 在后台线程统一 drain 并按 MonitorId + 通道应用。
-    /// 只处理曲线管辖的通道（亮度 0x10、色温 0x14）；曲线自身的写入不走此路径，不会把自己标记为 external。
+    /// 只处理曲线管辖的通道（亮度 0x10、对比度 0x12、色温 0x14）；曲线自身的写入不走此路径，不会把自己标记为 external。
     /// </summary>
     public void NotifyExternalVcpWrite(MonitorId monitorId, byte code, uint? value, bool verified)
     {

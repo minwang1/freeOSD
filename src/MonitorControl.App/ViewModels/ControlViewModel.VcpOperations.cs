@@ -54,8 +54,7 @@ public sealed partial class ControlViewModel : ObservableObject
                     else
                     {
                         control.SetReadValue(readback.Current);
-                        if (control.Code is CurveCapabilityMapper.BrightnessVcpCode or CurveCapabilityMapper.ColorTemperatureVcpCode)
-                            _curveScheduler?.NotifyExternalVcpWrite(monitor.Id, control.Code, readback.Current, verified: true);
+                        _curveScheduler?.NotifyExternalVcpWrite(monitor.Id, control.Code, readback.Current, verified: true);
                         if (readback.Current == value)
                         {
                             StatusText = writeError is null
@@ -79,8 +78,7 @@ public sealed partial class ControlViewModel : ObservableObject
                 if (SelectedMonitor?.Id == monitor.Id && control.IsSelectionCurrent(value))
                 {
                     control.MarkValueUnknown();
-                    if (control.Code is CurveCapabilityMapper.BrightnessVcpCode or CurveCapabilityMapper.ColorTemperatureVcpCode)
-                        _curveScheduler?.NotifyExternalVcpWrite(monitor.Id, control.Code, null, verified: false);
+                    _curveScheduler?.NotifyExternalVcpWrite(monitor.Id, control.Code, null, verified: false);
                     var detail = writeError is null
                         ? readError.Message
                         : $"写入错误：{writeError.Message}；读回错误：{readError.Message}";
@@ -95,8 +93,7 @@ public sealed partial class ControlViewModel : ObservableObject
             if (SelectedMonitor?.Id == monitor.Id && control.IsSelectionCurrent(value))
             {
                 control.RestoreConfirmedValue();
-                if (control.Code is CurveCapabilityMapper.BrightnessVcpCode or CurveCapabilityMapper.ColorTemperatureVcpCode)
-                    _curveScheduler?.NotifyExternalVcpWrite(monitor.Id, control.Code, null, verified: false);
+                _curveScheduler?.NotifyExternalVcpWrite(monitor.Id, control.Code, null, verified: false);
                 control.ErrorText = exception.Message;
                 StatusText = $"写入 {control.Name} 失败：{exception.Message}";
             }
