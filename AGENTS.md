@@ -2,7 +2,7 @@
 
 ## Project direction
 
-The active implementation is **C# + Avalonia UI** for Windows and Linux. The user has directed that `python/` not be used and plans to delete it. **Do not read any files in `python/`, or run, modify, inspect, reference, or depend on its contents.** `UI-DESIGN.md` is the UI behavior and page hierarchy reference. `plan.md` is the migration roadmap.
+The active implementation is **C# + Avalonia UI** for Windows and Linux. ** `UI-DESIGN.md` is the UI behavior and page hierarchy reference. `plan.md` is the migration roadmap.
 
 ## Architecture boundaries
 
