@@ -14,6 +14,7 @@ using Avalonia.Platform;
 using Avalonia.Platform.Storage;
 using MonitorControl.Core.Services;
 using MonitorControl.Core.Models;
+using MonitorControl.App.Controls;
 using MonitorControl.App.ViewModels;
 using MonitorControl.App.Services;
 using ArcButton = TKCode.Arc.Button;
@@ -80,6 +81,7 @@ public partial class MainWindow : Window
         _viewModel.ResolveUnsavedProfileEditsAsync = PromptUnsavedProfileEditsAsync;
         _viewModel.ConfirmDiscardProfileEditsAsync = ConfirmDiscardProfileEditsAsync;
         _viewModel.ConfirmProfileDeletionAsync = ConfirmProfileDeletionAsync;
+        _viewModel.ConfirmCurveFileResetAsync = ConfirmCurveFileResetAsync;
         DataContext = _viewModel;
         ConfigureAppearancePickers(appearanceMode, accentColor, language);
         if (this.FindControl<TextBlock>("VersionText") is { } versionText)
@@ -356,6 +358,55 @@ public partial class MainWindow : Window
         return await dialog.ShowDialog<bool>(this);
     }
 
+    /// <summary>
+    /// Modal confirmation shown before the curve file of the selected monitor is rebuilt.
+    /// Cancelling leaves the unusable document exactly where it is: it is the last copy of the
+    /// anchors the user configured, so nothing may overwrite it until the user asks for it.
+    /// </summary>
+    private async Task<bool> ConfirmCurveFileResetAsync()
+    {
+        var message = new TextBlock
+        {
+            Text = T("当前显示器的曲线文件已损坏，普通保存不会覆盖它。\n重置会先把现有文件另存为 corrupt 副本，再用界面上当前的曲线重建文件；若副本写不成，重置不会执行。"),
+            TextWrapping = Avalonia.Media.TextWrapping.Wrap,
+            Margin = new Avalonia.Thickness(20, 18, 20, 12)
+        };
+        var cancelButton = new ArcButton { Content = T("取消"), MinWidth = 88, Variant = TKCode.Arc.ButtonVariant.Secondary, Size = TKCode.Arc.ControlSize.Small };
+        var resetButton = new ArcButton { Content = T("重置"), MinWidth = 110, Variant = TKCode.Arc.ButtonVariant.Danger, Size = TKCode.Arc.ControlSize.Small };
+        var buttons = new StackPanel
+        {
+            Orientation = Avalonia.Layout.Orientation.Horizontal,
+            HorizontalAlignment = Avalonia.Layout.HorizontalAlignment.Right,
+            Spacing = 10,
+            Margin = new Avalonia.Thickness(20, 8, 20, 16),
+            Children = { cancelButton, resetButton }
+        };
+        var dialog = new Window
+        {
+            Title = T("重置曲线文件"),
+            Width = 520,
+            Height = 210,
+            MinWidth = 520,
+            MinHeight = 210,
+            MaxWidth = 520,
+            MaxHeight = 210,
+            WindowStartupLocation = WindowStartupLocation.CenterOwner,
+            CanResize = false,
+            Content = new StackPanel { Spacing = 8, Children = { message, buttons } }
+        };
+        cancelButton.Click += (_, _) => dialog.Close(false);
+        resetButton.Click += (_, _) => dialog.Close(true);
+        // Esc 与标题栏关闭都视为取消：两者都不会改动那份读不懂的文件。
+        dialog.KeyDown += (_, keyEvent) =>
+        {
+            if (keyEvent.Key != Key.Escape) return;
+            keyEvent.Handled = true;
+            dialog.Close(false);
+        };
+        dialog.Opened += (_, _) => cancelButton.Focus();
+        return await dialog.ShowDialog<bool>(this);
+    }
+
     private void CloseToTray(object? sender, WindowClosingEventArgs eventArgs)
     {
         if (AllowClose || !TrayAvailable) return;
@@ -405,6 +456,7 @@ public partial class MainWindow : Window
             _viewModel.ResolveUnsavedProfileEditsAsync = null;
             _viewModel.ConfirmDiscardProfileEditsAsync = null;
             _viewModel.ConfirmProfileDeletionAsync = null;
+            _viewModel.ConfirmCurveFileResetAsync = null;
             _viewModel.Dispose();
         }
     }
@@ -486,6 +538,11 @@ public partial class MainWindow : Window
     private async void OnControlTabClick(object? sender, Avalonia.Interactivity.RoutedEventArgs eventArgs)
     {
         if (_viewModel is not null && await _viewModel.PrepareForLeavingProfileEditorAsync()) _viewModel.IsControlTab = true;
+    }
+
+    private async void OnCurvesTabClick(object? sender, Avalonia.Interactivity.RoutedEventArgs eventArgs)
+    {
+        if (_viewModel is not null && await _viewModel.PrepareForLeavingProfileEditorAsync()) _viewModel.IsCurveTab = true;
     }
 
     private async void OnColorManagementTabClick(object? sender, Avalonia.Interactivity.RoutedEventArgs eventArgs)

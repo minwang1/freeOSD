@@ -26,6 +26,7 @@ public sealed partial class ControlViewModel : ObservableObject
     private readonly IPlatformDisplaySettingsBackend? _displaySettingsBackend;
     private readonly RefreshRateTrialCoordinator? _refreshRateTrialCoordinator;
     private readonly ProfileStore _profileStore;
+    private readonly ICurveSettingsStore _curveStore;
     private readonly ILoginStartupService? _loginStartupService;
     private readonly IDisplayColorProfileService? _displayColorProfileService;
     private readonly IForegroundApplicationMonitor? _foregroundApplicationMonitor;
@@ -94,12 +95,14 @@ public sealed partial class ControlViewModel : ObservableObject
     private bool _updatingModeSelection;
     private string? _activeRefreshRateTrialId;
     private string? _restoreFailureTrialId;
+    private CurveScheduler? _curveScheduler;
 
     public ControlViewModel(
         IMonitorBackend backend,
         IPlatformDisplaySettingsBackend? displaySettingsBackend = null,
         RefreshRateTrialCoordinator? refreshRateTrialCoordinator = null,
         ProfileStore? profileStore = null,
+        ICurveSettingsStore? curveStore = null,
         ILoginStartupService? loginStartupService = null,
         IForegroundApplicationMonitor? foregroundApplicationMonitor = null,
         AutomationRuleStore? automationRuleStore = null,
@@ -110,6 +113,7 @@ public sealed partial class ControlViewModel : ObservableObject
         _displaySettingsBackend = displaySettingsBackend;
         _refreshRateTrialCoordinator = refreshRateTrialCoordinator;
         _profileStore = profileStore ?? new ProfileStore();
+        _curveStore = curveStore ?? new CurveSettingsStore();
         _loginStartupService = loginStartupService;
         _displayColorProfileService = displayColorProfileService;
         _foregroundApplicationMonitor = foregroundApplicationMonitor;
@@ -148,6 +152,12 @@ public sealed partial class ControlViewModel : ObservableObject
         }
         _ = LoadProfilesAsync();
         _ = LoadAutomationRulesAsync();
+
+        // 曲线调度器随应用生命周期启停，不由页面标签页拥有，因而窗口隐藏到托盘后
+        // 调度仍继续，进程退出时随 ViewModel 一并释放。
+        _curveScheduler = new CurveScheduler(GetCurveScheduleSnapshot, WriteCurveOutputAsync,
+            OnCurveScheduleDiagnostic);
+        _curveScheduler.Start();
     }
 
     public ObservableCollection<MonitorDescriptor> Monitors { get; } = [];
@@ -282,6 +292,12 @@ public sealed partial class ControlViewModel : ObservableObject
     public Func<string, Task<bool>>? ConfirmProfileDeletionAsync { get; set; }
     public Func<string, Task<bool>>? ConfirmGeneratedRgbProfileDeletionAsync { get; set; }
     public Func<Task<string?>>? PickDisplayColorProfileFileAsync { get; set; }
+    /// <summary>
+    /// Set by the owning window to confirm rebuilding a curve file that cannot be read. The old
+    /// document is copied aside first, so the dialog says what will be kept rather than what will be
+    /// deleted.
+    /// </summary>
+    public Func<Task<bool>>? ConfirmCurveFileResetAsync { get; set; }
     public bool IsAutomationSupported => _foregroundApplicationMonitor is not null;
     public IInstalledApplicationCatalog? InstalledApplicationCatalog => _installedApplicationCatalog;
     public ValueTask<string?> GetPreviousForegroundExecutablePathAsync() =>
@@ -322,25 +338,28 @@ public sealed partial class ControlViewModel : ObservableObject
         set
         {
             if (!SetField(ref _isProfilesTab, value)) return;
-            if (value) { _isSettingsTab = false; _isColorManagementTab = false; }
+            if (value) { _isSettingsTab = false; _isColorManagementTab = false; _isCurveTab = false; }
             OnPropertyChanged(nameof(IsControlTab));
             OnPropertyChanged(nameof(IsSettingsTab));
             OnPropertyChanged(nameof(IsColorManagementTab));
+            OnPropertyChanged(nameof(IsCurveTab));
         }
     }
     public bool IsControlTab
     {
-        get => !IsProfilesTab && !IsSettingsTab && !IsColorManagementTab;
+        get => !IsProfilesTab && !IsSettingsTab && !IsColorManagementTab && !IsCurveTab;
         set
         {
             if (!value) return;
             _isProfilesTab = false;
             _isSettingsTab = false;
             _isColorManagementTab = false;
+            _isCurveTab = false;
             OnPropertyChanged(nameof(IsControlTab));
             OnPropertyChanged(nameof(IsProfilesTab));
             OnPropertyChanged(nameof(IsSettingsTab));
             OnPropertyChanged(nameof(IsColorManagementTab));
+            OnPropertyChanged(nameof(IsCurveTab));
         }
     }
     public bool IsColorManagementTab
@@ -349,10 +368,11 @@ public sealed partial class ControlViewModel : ObservableObject
         set
         {
             if (!SetField(ref _isColorManagementTab, value)) return;
-            if (value) { _isProfilesTab = false; _isSettingsTab = false; }
+            if (value) { _isProfilesTab = false; _isSettingsTab = false; _isCurveTab = false; }
             OnPropertyChanged(nameof(IsControlTab));
             OnPropertyChanged(nameof(IsProfilesTab));
             OnPropertyChanged(nameof(IsSettingsTab));
+            OnPropertyChanged(nameof(IsCurveTab));
         }
     }
     public bool IsSettingsTab
@@ -361,10 +381,11 @@ public sealed partial class ControlViewModel : ObservableObject
         set
         {
             if (!SetField(ref _isSettingsTab, value)) return;
-            if (value) { _isProfilesTab = false; _isColorManagementTab = false; }
+            if (value) { _isProfilesTab = false; _isColorManagementTab = false; _isCurveTab = false; }
             OnPropertyChanged(nameof(IsControlTab));
             OnPropertyChanged(nameof(IsProfilesTab));
             OnPropertyChanged(nameof(IsColorManagementTab));
+            OnPropertyChanged(nameof(IsCurveTab));
         }
     }
     public bool IsLoginStartupSupported => _loginStartupService?.IsSupported == true;
@@ -479,6 +500,17 @@ public sealed partial class ControlViewModel : ObservableObject
 
     public void Dispose()
     {
+        DisposeCurveAuto();
+        // 防抖里排着的那一次保存会访问已释放的 VM 与曲线状态，必须在释放前取消掉。
+        _curveSaveDebounce?.Cancel();
+        _curveSaveDebounce?.Dispose();
+        _curveSaveDebounce = null;
+        // 每个通道的手动曲线都要摘掉订阅：通道数量来自描述表，不能在这里逐个点名。
+        foreach (var channel in _curveChannels)
+        {
+            channel.Chart.SettingsChanged -= OnCurveSettingsChanged;
+        }
+        _curveScheduler?.Dispose();
         if (_foregroundApplicationMonitor is not null)
         {
             _foregroundApplicationMonitor.ForegroundApplicationChanged -= OnForegroundApplicationChanged;
@@ -537,6 +569,8 @@ public sealed partial class ControlViewModel : ObservableObject
         {
             var previousDisplayName = GetSelectedDisplayName(_selectedMonitor);
             if (!SetField(ref _selectedMonitor, value)) return;
+            // 立即清空发布的调度快照，阻止后台 tick 在异步 flush/load 完成前读取旧显示器快照。
+            PublishSnapshot(null);
             RaiseSelectionProperties();
             OnPropertyChanged(nameof(CanChangeMonitorSelection));
             RaiseProfileCommands();
@@ -550,12 +584,11 @@ public sealed partial class ControlViewModel : ObservableObject
             }
             if (!_settingSelectionInternally && value is not null)
             {
-                _ = LoadSelectedMonitorAsync(value);
+                _ = LoadSelectedMonitorWithFlushAsync(value);
             }
             else if (value is null)
             {
-                ClearControls();
-                ClearRefreshRateModes();
+                _ = UnselectMonitorAndClearCurvesAsync();
             }
         }
     }
@@ -663,6 +696,14 @@ public sealed partial class ControlViewModel : ObservableObject
             // rebuilding this collection briefly resets ComboBox.SelectedItem to null.
             var selected = Monitors.FirstOrDefault(monitor => monitor.Id == previousId)
                 ?? Monitors.FirstOrDefault();
+
+            // 监视器身份变更时，先落盘旧曲线并清空快照，再切换到新显示器。
+            // 在 _settingSelectionInternally 模式下 setter 不启动异步 wrapper，此处必须自己处理。
+            if (!Equals(selected?.Id, previousId))
+            {
+                await FlushCurvesThenClearCurvesAsync("显示器已更换，重新加载曲线。");
+            }
+
             _settingSelectionInternally = true;
             try
             {
@@ -735,6 +776,30 @@ public sealed partial class ControlViewModel : ObservableObject
         }
     }
 
+    /// <summary>切换到新监视器前先落盘旧监视器尚未持久化的曲线锚点/开关，再加载新监视器。</summary>
+    private async Task LoadSelectedMonitorWithFlushAsync(MonitorDescriptor monitor)
+    {
+        await FlushCurvesAsync();
+        // flush 期间用户可能已切换显示器，过期目标直接放弃，不启动错误监视器的加载。
+        if (SelectedMonitor?.Id != monitor.Id) return;
+        // 旧曲线设置已落盘，disarm 旧 VM 并取消旧 monitor identity，避免旧面板在新显示器选定后继续显示/编辑。
+        ClearCurves("正在切换显示器，请稍候…");
+        await LoadSelectedMonitorAsync(monitor);
+    }
+
+    /// <summary>取消选择监视器时，先落盘旧监视器曲线设置，再清空控件并发布 null 快照，避免旧显示器快照误写到新屏。</summary>
+    private async Task UnselectMonitorAndClearCurvesAsync()
+    {
+        // capture load generation，用于检测 flush 期间是否有其他选择/扫描操作，防止过期异步清理。
+        var generation = _loadVersion;
+        await FlushCurvesAsync();
+        // flush 期间用户可能已重新选择显示器，或发生了其他操作（Rescan 等），过期清理直接放弃。
+        if (SelectedMonitor is not null || _loadVersion != generation) return;
+        ClearControls();
+        ClearRefreshRateModes();
+        ClearCurves("未选择显示器，曲线调度已暂停。");
+    }
+
     private async Task LoadMonitorDataAsync(MonitorDescriptor monitor, long loadVersion)
     {
         await _deviceGate.WaitAsync();
@@ -780,7 +845,9 @@ public sealed partial class ControlViewModel : ObservableObject
             {
                 if (!features.TryGetValue(code, out var feature)) continue;
                 var (name, _, fallbackOptions) = Describe(code);
-                var friendlyLabels = fallbackOptions.ToDictionary(option => option.Value, option => option.Label);
+                // 色温选项的显示名与其他曲线表面共用同一套 Kelvin 标签，避免控制页显示裸 0xNN。
+                var friendlyLabels = new Dictionary<uint, string>(CurveDisplayLabels.ColorTemperatureKelvinLabels);
+                foreach (var option in fallbackOptions) friendlyLabels[option.Value] = option.Label;
                 var options = feature.EnumeratedValues is { Count: > 0 }
                     ? feature.EnumeratedValues.Select(pair => new VcpValueOption(pair.Key,
                         friendlyLabels.TryGetValue(pair.Key, out var friendlyLabel)
@@ -825,6 +892,10 @@ public sealed partial class ControlViewModel : ObservableObject
         foreach (var control in discrete) DiscreteControls.Add(control);
         NotifyControlSummaryChanged();
         StatusText = $"已读取 {monitor.Name} 的显示器能力。";
+
+        // 在控制列表填充后初始化曲线，使用本次 MonitorCapabilities 与当前 VCP 控件读值。
+        // capabilities 为空且无旧控件时，InitializeCurvesAsync 会将曲线范围标记为 unsupported。
+        await InitializeCurvesAsync(monitor, capabilities, loadVersion);
     }
 
     private async Task LoadRefreshRateModesAsync(MonitorDescriptor monitor, long loadVersion)
