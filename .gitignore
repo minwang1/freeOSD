@@ -16,3 +16,6 @@ python/build/
 *.user
 *.suo
 .idea/
+
+## Git worktrees (local checkouts, not project content)
+.worktrees/
