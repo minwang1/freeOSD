@@ -15,6 +15,7 @@ using Avalonia.Platform.Storage;
 using MonitorControl.Core.Services;
 using MonitorControl.Core.Models;
 using MonitorControl.App.Controls;
+using MonitorControl.App.Localization;
 using MonitorControl.App.ViewModels;
 using MonitorControl.App.Services;
 using ArcButton = TKCode.Arc.Button;
@@ -24,18 +25,18 @@ namespace MonitorControl.App;
 
 public partial class MainWindow : Window
 {
-    private static string T(string source) => LocalizationService.Translate(source);
-
     private readonly ControlViewModel? _viewModel;
     private readonly WindowSettingsStore _windowSettingsStore = new();
-    private static readonly AppearanceOption[] AppearanceOptions =
+    // Built per call (not cached) because the labels must follow the current language; a static
+    // initializer would freeze them in whatever language was active when the type was first used.
+    private static AppearanceOption[] CreateAppearanceOptions() =>
     [
         new(AppearanceMode.System, LocalizationService.Translate("Appearance.System")),
         new(AppearanceMode.Light, LocalizationService.Translate("Appearance.Light")),
         new(AppearanceMode.Dark, LocalizationService.Translate("Appearance.Dark"))
     ];
 
-    private static readonly AccentColorOption[] AccentOptions =
+    private static AccentColorOption[] CreateAccentOptions() =>
     [
         new(AccentColor.SoftBlue, LocalizationService.Translate("Accent.Blue"), new SolidColorBrush(Color.FromRgb(105, 151, 190))),
         new(AccentColor.SoftGreen, LocalizationService.Translate("Accent.Green"), new SolidColorBrush(Color.FromRgb(105, 157, 130))),
@@ -43,11 +44,9 @@ public partial class MainWindow : Window
         new(AccentColor.Charcoal, LocalizationService.Translate("Accent.Charcoal"), new SolidColorBrush(Color.FromRgb(80, 88, 96)))
     ];
 
-    private static readonly LanguageOption[] LanguageOptions =
-    [
-        new(UiLanguage.Chinese, "中文"),
-        new(UiLanguage.English, "English")
-    ];
+    private static readonly LanguageOption[] LanguageOptions = LanguageCatalog.All
+        .Select(pack => new LanguageOption(pack.Id, pack.DisplayName))
+        .ToArray();
 
     private sealed record AppearanceOption(AppearanceMode Mode, string Label);
     private sealed record LanguageOption(UiLanguage Language, string Label);
@@ -105,9 +104,12 @@ public partial class MainWindow : Window
     {
         if (this.FindControl<TKCode.Arc.Combobox>("AppearancePicker") is { } appearancePicker)
         {
-            appearancePicker.ItemsSource = AppearanceOptions;
+            // 两个选择器都只创建一次选项集合：AccentColorOption 内含 IBrush，重复创建会导致
+            // SelectedItem 不在 ItemsSource 中（引用不相等），选中项无法高亮。
+            var appearanceOptions = CreateAppearanceOptions();
+            appearancePicker.ItemsSource = appearanceOptions;
             appearancePicker.TextSelector = static item => (item as AppearanceOption)?.Label;
-            appearancePicker.SelectedItem = AppearanceOptions.First(option => option.Mode == appearanceMode);
+            appearancePicker.SelectedItem = appearanceOptions.First(option => option.Mode == appearanceMode);
             appearancePicker.SelectionChanged += (_, _) =>
             {
                 if (appearancePicker.SelectedItem is AppearanceOption option)
@@ -117,9 +119,10 @@ public partial class MainWindow : Window
 
         if (this.FindControl<TKCode.Arc.Combobox>("AccentPicker") is { } accentPicker)
         {
-            accentPicker.ItemsSource = AccentOptions;
+            var accentOptions = CreateAccentOptions();
+            accentPicker.ItemsSource = accentOptions;
             accentPicker.TextSelector = static item => (item as AccentColorOption)?.Label;
-            accentPicker.SelectedItem = AccentOptions.First(option => option.Color == accentColor);
+            accentPicker.SelectedItem = accentOptions.First(option => option.Color == accentColor);
             accentPicker.SelectionChanged += (_, _) =>
             {
                 if (accentPicker.SelectedItem is AccentColorOption option)
@@ -131,7 +134,7 @@ public partial class MainWindow : Window
         {
             languagePicker.ItemsSource = LanguageOptions;
             languagePicker.TextSelector = static item => (item as LanguageOption)?.Label;
-            languagePicker.SelectedItem = LanguageOptions.First(option => option.Language == language);
+            languagePicker.SelectedItem = LanguageOptions.FirstOrDefault(option => option.Language == language) ?? LanguageOptions[0];
             languagePicker.SelectionChanged += (_, _) =>
             {
                 if (languagePicker.SelectedItem is LanguageOption option) App.SetLanguage(option.Language);
@@ -149,6 +152,16 @@ public partial class MainWindow : Window
                 control.NotifyLocalizationChanged();
                 foreach (var option in control.Options) option.NotifyLocalizationChanged();
             }
+
+            // The curve page binds channel, chart and automatic-curve view models as list item data
+            // contexts, so the root notification above never reaches them.
+            foreach (var curve in _viewModel.Curves)
+            {
+                curve.NotifyLocalizationChanged();
+                curve.Chart.NotifyLocalizationChanged();
+            }
+
+            _viewModel.CurveAuto.NotifyLocalizationChanged();
         }
         if (this.FindControl<TKCode.Arc.Combobox>("InputSourcePicker") is { SelectedItem: VcpValueOption selectedInput } inputPicker)
         {
@@ -163,20 +176,20 @@ public partial class MainWindow : Window
         }
         if (this.FindControl<TKCode.Arc.Combobox>("AppearancePicker") is { SelectedItem: AppearanceOption selectedAppearance } appearancePicker)
         {
-            var items = Enum.GetValues<AppearanceMode>().Select(mode => new AppearanceOption(mode, LocalizationService.Translate($"Appearance.{mode}"))).ToArray();
+            var items = CreateAppearanceOptions();
             ReplaceItems(appearancePicker, items, option => option.Label, items.First(option => option.Mode == selectedAppearance.Mode));
         }
         if (this.FindControl<TKCode.Arc.Combobox>("AccentPicker") is { SelectedItem: AccentColorOption selectedAccent } accentPicker)
         {
-            var items = AccentOptions.Select(option => option with { Label = LocalizationService.Translate($"Accent.{option.Color switch { AccentColor.SoftBlue => "Blue", AccentColor.SoftGreen => "Green", AccentColor.SoftOrange => "Orange", _ => "Charcoal" }}") }).ToArray();
+            var items = CreateAccentOptions();
             ReplaceItems(accentPicker, items, option => option.Label, items.First(option => option.Color == selectedAccent.Color));
         }
         if (this.FindControl<TKCode.Arc.Combobox>("LanguagePicker") is { } languagePicker)
         {
-            var items = new[] { new LanguageOption(UiLanguage.Chinese, "中文"), new LanguageOption(UiLanguage.English, "English") };
+            var items = LanguageOptions;
             languagePicker.ItemsSource = items;
             languagePicker.TextSelector = static item => (item as LanguageOption)?.Label;
-            languagePicker.SelectedItem = items.First(option => option.Language == language);
+            languagePicker.SelectedItem = items.FirstOrDefault(option => option.Language == language) ?? items[0];
         }
     }
 
@@ -213,11 +226,11 @@ public partial class MainWindow : Window
     {
         var files = await StorageProvider.OpenFilePickerAsync(new FilePickerOpenOptions
         {
-            Title = T("选择显示器 ICC/ICM 配置文件"),
+            Title = LocalizationService.Translate("选择显示器 ICC/ICM 配置文件"),
             AllowMultiple = false,
             FileTypeFilter =
             [
-                new FilePickerFileType(T("ICC/ICM 配置文件")) { Patterns = ["*.icc", "*.icm"] }
+                new FilePickerFileType(LocalizationService.Translate("ICC/ICM 配置文件")) { Patterns = ["*.icc", "*.icm"] }
             ]
         });
         var selectedFile = files.FirstOrDefault();
@@ -232,18 +245,18 @@ public partial class MainWindow : Window
     {
         var message = new TextBlock
         {
-            Text = T("为当前 RGB 调整设置 profile 文件名。应用后会安装并设为当前显示器的默认 ICC profile。"),
+            Text = LocalizationService.Translate("为当前 RGB 调整设置 profile 文件名。应用后会安装并设为当前显示器的默认 ICC profile。"),
             TextWrapping = Avalonia.Media.TextWrapping.Wrap,
             Margin = new Avalonia.Thickness(20, 18, 20, 8)
         };
         var fileNameBox = new TKCode.Arc.Input
         {
-            Label = T("Profile 文件名"),
+            Label = LocalizationService.Translate("Profile 文件名"),
             Text = defaultFileName,
             Margin = new Avalonia.Thickness(20, 0, 20, 8)
         };
-        var cancelButton = new ArcButton { Content = T("取消"), MinWidth = 88, Variant = TKCode.Arc.ButtonVariant.Secondary, Size = TKCode.Arc.ControlSize.Small };
-        var saveButton = new ArcButton { Content = T("确认并应用"), MinWidth = 110, Variant = TKCode.Arc.ButtonVariant.Primary, Size = TKCode.Arc.ControlSize.Small };
+        var cancelButton = new ArcButton { Content = LocalizationService.Translate("取消"), MinWidth = 88, Variant = TKCode.Arc.ButtonVariant.Secondary, Size = TKCode.Arc.ControlSize.Small };
+        var saveButton = new ArcButton { Content = LocalizationService.Translate("确认并应用"), MinWidth = 110, Variant = TKCode.Arc.ButtonVariant.Primary, Size = TKCode.Arc.ControlSize.Small };
         var buttons = new StackPanel
         {
             Orientation = Avalonia.Layout.Orientation.Horizontal,
@@ -254,7 +267,7 @@ public partial class MainWindow : Window
         };
         var dialog = new Window
         {
-            Title = T("保存 RGB profile"),
+            Title = LocalizationService.Translate("保存 RGB profile"),
             Width = 520,
             Height = 230,
             MinWidth = 520,
@@ -276,12 +289,12 @@ public partial class MainWindow : Window
     {
         var message = new TextBlock
         {
-            Text = T($"确定删除 RGB profile“{profileName}”吗？"),
+            Text = LocalizationService.LocalizeFormat("确定删除 RGB profile“{0}”吗？", profileName),
             TextWrapping = Avalonia.Media.TextWrapping.Wrap,
             Margin = new Avalonia.Thickness(20, 18, 20, 12)
         };
-        var cancelButton = new ArcButton { Content = T("取消"), MinWidth = 88, Variant = TKCode.Arc.ButtonVariant.Secondary, Size = TKCode.Arc.ControlSize.Small };
-        var deleteButton = new ArcButton { Content = T("删除 profile"), MinWidth = 110, Variant = TKCode.Arc.ButtonVariant.Danger, Size = TKCode.Arc.ControlSize.Small };
+        var cancelButton = new ArcButton { Content = LocalizationService.Translate("取消"), MinWidth = 88, Variant = TKCode.Arc.ButtonVariant.Secondary, Size = TKCode.Arc.ControlSize.Small };
+        var deleteButton = new ArcButton { Content = LocalizationService.Translate("删除 profile"), MinWidth = 110, Variant = TKCode.Arc.ButtonVariant.Danger, Size = TKCode.Arc.ControlSize.Small };
         var buttons = new StackPanel
         {
             Orientation = Avalonia.Layout.Orientation.Horizontal,
@@ -292,7 +305,7 @@ public partial class MainWindow : Window
         };
         var dialog = new Window
         {
-            Title = T("确认删除"),
+            Title = LocalizationService.Translate("确认删除"),
             Width = 520,
             Height = 220,
             MinWidth = 520,
@@ -317,12 +330,14 @@ public partial class MainWindow : Window
     {
         var message = new TextBlock
         {
-            Text = T($"确认删除预设“{profileName}”及其关联的应用规则吗？\n关联的应用规则会一并删除；若它是默认预设，默认预设将被清除。"),
+            Text = LocalizationService.LocalizeFormat(
+                "确认删除预设“{0}”及其关联的应用规则吗？\n关联的应用规则会一并删除；若它是默认预设，默认预设将被清除。",
+                profileName),
             TextWrapping = Avalonia.Media.TextWrapping.Wrap,
             Margin = new Avalonia.Thickness(20, 18, 20, 12)
         };
-        var cancelButton = new ArcButton { Content = T("取消"), MinWidth = 88, Variant = TKCode.Arc.ButtonVariant.Secondary, Size = TKCode.Arc.ControlSize.Small };
-        var deleteButton = new ArcButton { Content = T("删除"), MinWidth = 110, Variant = TKCode.Arc.ButtonVariant.Danger, Size = TKCode.Arc.ControlSize.Small };
+        var cancelButton = new ArcButton { Content = LocalizationService.Translate("取消"), MinWidth = 88, Variant = TKCode.Arc.ButtonVariant.Secondary, Size = TKCode.Arc.ControlSize.Small };
+        var deleteButton = new ArcButton { Content = LocalizationService.Translate("删除"), MinWidth = 110, Variant = TKCode.Arc.ButtonVariant.Danger, Size = TKCode.Arc.ControlSize.Small };
         var buttons = new StackPanel
         {
             Orientation = Avalonia.Layout.Orientation.Horizontal,
@@ -333,7 +348,7 @@ public partial class MainWindow : Window
         };
         var dialog = new Window
         {
-            Title = T("确认删除"),
+            Title = LocalizationService.Translate("确认删除"),
             Width = 520,
             Height = 210,
             MinWidth = 520,
@@ -367,12 +382,12 @@ public partial class MainWindow : Window
     {
         var message = new TextBlock
         {
-            Text = T("当前显示器的曲线文件已损坏，普通保存不会覆盖它。\n重置会先把现有文件另存为 corrupt 副本，再用界面上当前的曲线重建文件；若副本写不成，重置不会执行。"),
+            Text = LocalizationService.Translate("当前显示器的曲线文件已损坏，普通保存不会覆盖它。\n重置会先把现有文件另存为 corrupt 副本，再用界面上当前的曲线重建文件；若副本写不成，重置不会执行。"),
             TextWrapping = Avalonia.Media.TextWrapping.Wrap,
             Margin = new Avalonia.Thickness(20, 18, 20, 12)
         };
-        var cancelButton = new ArcButton { Content = T("取消"), MinWidth = 88, Variant = TKCode.Arc.ButtonVariant.Secondary, Size = TKCode.Arc.ControlSize.Small };
-        var resetButton = new ArcButton { Content = T("重置"), MinWidth = 110, Variant = TKCode.Arc.ButtonVariant.Danger, Size = TKCode.Arc.ControlSize.Small };
+        var cancelButton = new ArcButton { Content = LocalizationService.Translate("取消"), MinWidth = 88, Variant = TKCode.Arc.ButtonVariant.Secondary, Size = TKCode.Arc.ControlSize.Small };
+        var resetButton = new ArcButton { Content = LocalizationService.Translate("重置"), MinWidth = 110, Variant = TKCode.Arc.ButtonVariant.Danger, Size = TKCode.Arc.ControlSize.Small };
         var buttons = new StackPanel
         {
             Orientation = Avalonia.Layout.Orientation.Horizontal,
@@ -383,7 +398,7 @@ public partial class MainWindow : Window
         };
         var dialog = new Window
         {
-            Title = T("重置曲线文件"),
+            Title = LocalizationService.Translate("重置曲线文件"),
             Width = 520,
             Height = 210,
             MinWidth = 520,
@@ -465,13 +480,13 @@ public partial class MainWindow : Window
     {
         var message = new TextBlock
         {
-            Text = T("有未保存的预设修改。要保存、放弃还是继续编辑？"),
+            Text = LocalizationService.Translate("有未保存的预设修改。要保存、放弃还是继续编辑？"),
             TextWrapping = Avalonia.Media.TextWrapping.Wrap,
             Margin = new Avalonia.Thickness(20, 18, 20, 12)
         };
-        var stayButton = new ArcButton { Content = T("继续编辑"), MinWidth = 100, Variant = TKCode.Arc.ButtonVariant.Secondary, Size = TKCode.Arc.ControlSize.Small };
-        var discardButton = new ArcButton { Content = T("放弃修改"), MinWidth = 100, Variant = TKCode.Arc.ButtonVariant.Secondary, Size = TKCode.Arc.ControlSize.Small };
-        var saveButton = new ArcButton { Content = T("保存修改"), MinWidth = 100, Variant = TKCode.Arc.ButtonVariant.Primary, Size = TKCode.Arc.ControlSize.Small };
+        var stayButton = new ArcButton { Content = LocalizationService.Translate("继续编辑"), MinWidth = 100, Variant = TKCode.Arc.ButtonVariant.Secondary, Size = TKCode.Arc.ControlSize.Small };
+        var discardButton = new ArcButton { Content = LocalizationService.Translate("放弃修改"), MinWidth = 100, Variant = TKCode.Arc.ButtonVariant.Secondary, Size = TKCode.Arc.ControlSize.Small };
+        var saveButton = new ArcButton { Content = LocalizationService.Translate("保存修改"), MinWidth = 100, Variant = TKCode.Arc.ButtonVariant.Primary, Size = TKCode.Arc.ControlSize.Small };
         var buttons = new StackPanel
         {
             Orientation = Avalonia.Layout.Orientation.Horizontal,
@@ -482,7 +497,7 @@ public partial class MainWindow : Window
         };
         var dialog = new Window
         {
-            Title = T("未保存的预设修改"),
+            Title = LocalizationService.Translate("未保存的预设修改"),
             Width = 520,
             Height = 190,
             MinWidth = 520,
@@ -503,12 +518,12 @@ public partial class MainWindow : Window
     {
         var message = new TextBlock
         {
-            Text = T("放弃对预设所做的未保存修改吗？"),
+            Text = LocalizationService.Translate("放弃对预设所做的未保存修改吗？"),
             TextWrapping = Avalonia.Media.TextWrapping.Wrap,
             Margin = new Avalonia.Thickness(20, 18, 20, 12)
         };
-        var cancelButton = new ArcButton { Content = T("继续编辑"), MinWidth = 100, Variant = TKCode.Arc.ButtonVariant.Secondary, Size = TKCode.Arc.ControlSize.Small };
-        var discardButton = new ArcButton { Content = T("放弃修改"), MinWidth = 100, Variant = TKCode.Arc.ButtonVariant.Danger, Size = TKCode.Arc.ControlSize.Small };
+        var cancelButton = new ArcButton { Content = LocalizationService.Translate("继续编辑"), MinWidth = 100, Variant = TKCode.Arc.ButtonVariant.Secondary, Size = TKCode.Arc.ControlSize.Small };
+        var discardButton = new ArcButton { Content = LocalizationService.Translate("放弃修改"), MinWidth = 100, Variant = TKCode.Arc.ButtonVariant.Danger, Size = TKCode.Arc.ControlSize.Small };
         var buttons = new StackPanel
         {
             Orientation = Avalonia.Layout.Orientation.Horizontal,
@@ -519,7 +534,7 @@ public partial class MainWindow : Window
         };
         var dialog = new Window
         {
-            Title = T("放弃预设修改"),
+            Title = LocalizationService.Translate("放弃预设修改"),
             Width = 520,
             Height = 190,
             MinWidth = 520,
@@ -567,7 +582,7 @@ public partial class MainWindow : Window
         var apps = await catalog.GetApplicationsAsync();
         var profilePicker = new TKCode.Arc.Combobox
         {
-            Label = T("应用预设"),
+            Label = LocalizationService.Translate("应用预设"),
             ItemsSource = profiles,
             SelectedItem = profiles.FirstOrDefault(profile => string.Equals(profile.Name, defaultProfileName, StringComparison.OrdinalIgnoreCase)) ?? profiles.FirstOrDefault(),
             TextSelector = static item => (item as MonitorProfile)?.Name,
@@ -575,19 +590,21 @@ public partial class MainWindow : Window
         };
         var title = new TextBlock
         {
-            Text = T($"选择要应用预设“{(profilePicker.SelectedItem as MonitorProfile)?.Name}”的已安装程序。"),
+            Text = LocalizationService.LocalizeFormat(
+                "选择要应用预设“{0}”的已安装程序。",
+                ((profilePicker.SelectedItem as MonitorProfile)?.Name ?? string.Empty)),
             Margin = new Avalonia.Thickness(12, 10, 12, 4)
         };
         profilePicker.ItemTemplate = new FuncDataTemplate<MonitorProfile>((profile, _) => new TextBlock { Text = profile?.Name ?? "" });
         var search = new TKCode.Arc.Input
         {
-            Label = T("搜索已安装程序"),
-            Placeholder = T("搜索已安装程序"),
+            Label = LocalizationService.Translate("搜索已安装程序"),
+            Placeholder = LocalizationService.Translate("搜索已安装程序"),
             Margin = new Avalonia.Thickness(12, 4, 6, 8)
         };
         var previousApplicationButton = new ArcButton
         {
-            Content = T("使用上一个前台程序"),
+            Content = LocalizationService.Translate("使用上一个前台程序"),
             Variant = TKCode.Arc.ButtonVariant.Secondary,
             Size = TKCode.Arc.ControlSize.Medium,
             Background = Brushes.Black,
@@ -599,7 +616,7 @@ public partial class MainWindow : Window
         };
         var selectedApplicationText = new TextBlock
         {
-            Text = T("未选择程序"),
+            Text = LocalizationService.Translate("未选择程序"),
             Margin = new Avalonia.Thickness(12, 0, 12, 8),
             TextWrapping = TextWrapping.Wrap
         };
@@ -629,8 +646,8 @@ public partial class MainWindow : Window
                 };
             })
         };
-        var okButton = new ArcButton { Content = T("添加规则"), MinWidth = 90, IsEnabled = false, Variant = TKCode.Arc.ButtonVariant.Primary, Size = TKCode.Arc.ControlSize.Small };
-        var cancelButton = new ArcButton { Content = T("取消"), MinWidth = 90, Variant = TKCode.Arc.ButtonVariant.Secondary, Size = TKCode.Arc.ControlSize.Small };
+        var okButton = new ArcButton { Content = LocalizationService.Translate("添加规则"), MinWidth = 90, IsEnabled = false, Variant = TKCode.Arc.ButtonVariant.Primary, Size = TKCode.Arc.ControlSize.Small };
+        var cancelButton = new ArcButton { Content = LocalizationService.Translate("取消"), MinWidth = 90, Variant = TKCode.Arc.ButtonVariant.Secondary, Size = TKCode.Arc.ControlSize.Small };
         var searchRow = new Grid { ColumnDefinitions = new ColumnDefinitions("*,Auto") };
         searchRow.Children.Add(search);
         searchRow.Children.Add(previousApplicationButton);
@@ -668,7 +685,7 @@ public partial class MainWindow : Window
         Grid.SetRow(buttonRow, 5);
         var dialog = new Window
         {
-            Title = T("添加应用规则"),
+            Title = LocalizationService.Translate("添加应用规则"),
             Width = 820,
             Height = 620,
             MinWidth = 600,
@@ -682,14 +699,16 @@ public partial class MainWindow : Window
         {
             selectedExecutablePath = (applicationList.SelectedItem as InstalledApplication)?.ExecutablePath;
             selectedApplicationText.Text = selectedExecutablePath is null
-                ? T("未选择程序")
+                ? LocalizationService.Translate("未选择程序")
                 : $"{Path.GetFileName(selectedExecutablePath)}\n{selectedExecutablePath}";
             UpdateAddButton();
         };
         profilePicker.SelectionChanged += (_, _) =>
         {
             UpdateAddButton();
-            title.Text = T($"选择要应用预设“{(profilePicker.SelectedItem as MonitorProfile)?.Name}”的已安装程序。");
+            title.Text = LocalizationService.LocalizeFormat(
+                "选择要应用预设“{0}”的已安装程序。",
+                ((profilePicker.SelectedItem as MonitorProfile)?.Name ?? string.Empty));
         };
         search.TextChanged += (_, _) =>
         {
@@ -700,7 +719,7 @@ public partial class MainWindow : Window
                     || app.ExecutablePath.Contains(query, StringComparison.CurrentCultureIgnoreCase)).ToArray();
             applicationList.SelectedItem = null;
             selectedExecutablePath = null;
-            selectedApplicationText.Text = T("未选择程序");
+            selectedApplicationText.Text = LocalizationService.Translate("未选择程序");
             UpdateAddButton();
         };
         previousApplicationButton.Click += async (_, _) =>
@@ -709,7 +728,7 @@ public partial class MainWindow : Window
             if (string.IsNullOrWhiteSpace(previousPath))
             {
                 selectedExecutablePath = null;
-                selectedApplicationText.Text = T("还没有记录到上一个前台程序。先切换到目标程序，再返回此窗口添加规则。");
+                selectedApplicationText.Text = LocalizationService.Translate("还没有记录到上一个前台程序。先切换到目标程序，再返回此窗口添加规则。");
                 UpdateAddButton();
                 return;
             }
@@ -722,7 +741,7 @@ public partial class MainWindow : Window
         okButton.Click += (_, _) => dialog.Close(true);
         if (apps.Count == 0)
         {
-            title.Text = T("没有找到可执行文件路径有效的已安装程序。也可以使用“上一个前台程序”。");
+            title.Text = LocalizationService.Translate("没有找到可执行文件路径有效的已安装程序。也可以使用“上一个前台程序”。");
             applicationList.IsEnabled = false;
         }
         var accepted = await dialog.ShowDialog<bool>(this);
@@ -741,7 +760,7 @@ public partial class MainWindow : Window
 
         var dialog = new Window
         {
-            Title = T("切换输入源？"),
+            Title = LocalizationService.Translate("切换输入源？"),
             Width = 430,
             Height = 190,
             MinWidth = 430,
@@ -754,12 +773,14 @@ public partial class MainWindow : Window
 
         var message = new TextBlock
         {
-            Text = T($"将显示器输入切换为“{option.LocalizedLabel}”。画面可能暂时中断。是否继续？"),
+            Text = LocalizationService.LocalizeFormat(
+                "将显示器输入切换为“{0}”。画面可能暂时中断。是否继续？",
+                option.LocalizedLabel),
             TextWrapping = Avalonia.Media.TextWrapping.Wrap,
             Margin = new Avalonia.Thickness(20, 18, 20, 12)
         };
-        var cancelButton = new ArcButton { Content = T("取消"), MinWidth = 88, Variant = TKCode.Arc.ButtonVariant.Secondary, Size = TKCode.Arc.ControlSize.Small };
-        var confirmButton = new ArcButton { Content = T("切换输入源"), MinWidth = 108, Variant = TKCode.Arc.ButtonVariant.Primary, Size = TKCode.Arc.ControlSize.Small };
+        var cancelButton = new ArcButton { Content = LocalizationService.Translate("取消"), MinWidth = 88, Variant = TKCode.Arc.ButtonVariant.Secondary, Size = TKCode.Arc.ControlSize.Small };
+        var confirmButton = new ArcButton { Content = LocalizationService.Translate("切换输入源"), MinWidth = 108, Variant = TKCode.Arc.ButtonVariant.Primary, Size = TKCode.Arc.ControlSize.Small };
         var buttons = new StackPanel
         {
             Orientation = Avalonia.Layout.Orientation.Horizontal,
@@ -790,12 +811,15 @@ public partial class MainWindow : Window
         };
         var detail = new TextBlock
         {
-            Text = T($"显示模式已临时切换到 {ControlViewModel.DescribeResolution(trial.Trial.RequestedMode)}、{ControlViewModel.DescribeRefreshRate(trial.Trial.RequestedMode)}。\n如果画面显示正常，请在倒计时结束前保留；否则选择恢复或等待自动恢复。"),
+            Text = LocalizationService.LocalizeFormat(
+                "显示模式已临时切换到 {0}、{1}。\n如果画面显示正常，请在倒计时结束前保留；否则选择恢复或等待自动恢复。",
+                ControlViewModel.DescribeResolution(trial.Trial.RequestedMode),
+                ControlViewModel.DescribeRefreshRate(trial.Trial.RequestedMode)),
             TextWrapping = Avalonia.Media.TextWrapping.Wrap,
             Margin = new Avalonia.Thickness(20, 4, 20, 8)
         };
-        var revertButton = new ArcButton { Content = T("立即恢复"), MinWidth = 96, Variant = TKCode.Arc.ButtonVariant.Secondary, Size = TKCode.Arc.ControlSize.Small };
-        var keepButton = new ArcButton { Content = T("保留此设置"), MinWidth = 110, Variant = TKCode.Arc.ButtonVariant.Primary, Size = TKCode.Arc.ControlSize.Small };
+        var revertButton = new ArcButton { Content = LocalizationService.Translate("立即恢复"), MinWidth = 96, Variant = TKCode.Arc.ButtonVariant.Secondary, Size = TKCode.Arc.ControlSize.Small };
+        var keepButton = new ArcButton { Content = LocalizationService.Translate("保留此设置"), MinWidth = 110, Variant = TKCode.Arc.ButtonVariant.Primary, Size = TKCode.Arc.ControlSize.Small };
         var buttons = new StackPanel
         {
             Orientation = Avalonia.Layout.Orientation.Horizontal,
@@ -806,7 +830,7 @@ public partial class MainWindow : Window
         };
         var dialog = new Window
         {
-            Title = T("确认显示设置"),
+            Title = LocalizationService.Translate("确认显示设置"),
             Width = 500,
             Height = 230,
             MinWidth = 500,
@@ -830,17 +854,19 @@ public partial class MainWindow : Window
             var remaining = trial.Deadline - DateTimeOffset.UtcNow;
             if (remaining > TimeSpan.Zero)
             {
-                countdown.Text = T($"剩余 {Math.Ceiling(remaining.TotalSeconds)} 秒");
+                countdown.Text = LocalizationService.LocalizeFormat("剩余 {0} 秒", Math.Ceiling(remaining.TotalSeconds));
                 return;
             }
 
-            countdown.Text = T("时间已到，正在恢复原显示设置…");
+            countdown.Text = LocalizationService.Translate("时间已到，正在恢复原显示设置…");
             keepButton.IsEnabled = false;
             revertButton.IsEnabled = false;
             var state = _viewModel?.GetRefreshRateTrialState(trial.Trial.TrialId);
             if (state?.Status == RefreshRateTrialStatus.RestoreFailed)
             {
-                countdown.Text = T($"自动恢复失败：{state.LastError ?? T("未知错误")}。请返回主界面重试恢复。" );
+                countdown.Text = LocalizationService.LocalizeFormat(
+                "自动恢复失败：{0}。请返回主界面重试恢复。",
+                state.LastError ?? LocalizationService.Translate("未知错误"));
                 timer.Stop();
                 dialog.Close(false);
             }
@@ -852,7 +878,9 @@ public partial class MainWindow : Window
         };
         dialog.Opened += (_, _) =>
         {
-            countdown.Text = T($"剩余 {Math.Ceiling((trial.Deadline - DateTimeOffset.UtcNow).TotalSeconds)} 秒");
+            countdown.Text = LocalizationService.LocalizeFormat(
+                "剩余 {0} 秒",
+                Math.Ceiling((trial.Deadline - DateTimeOffset.UtcNow).TotalSeconds));
             timer.Start();
         };
         dialog.Closed += (_, _) => timer.Stop();

@@ -37,7 +37,11 @@ public abstract class ObservableObject : INotifyPropertyChanged
     protected void OnPropertyChanged([CallerMemberName] string? propertyName = null) =>
         PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(propertyName));
 
-    public void NotifyLocalizationChanged() => OnPropertyChanged(string.Empty);
+    /// <summary>
+    /// Re-reads every bound property, used when the UI language changes. Overridden where a property
+    /// is not enough — a curve chart also has to rebuild the rows that embed a device label.
+    /// </summary>
+    public virtual void NotifyLocalizationChanged() => OnPropertyChanged(string.Empty);
 
     protected static string Localize(string text) => MonitorControl.App.Services.LocalizationService.Translate(text);
 }

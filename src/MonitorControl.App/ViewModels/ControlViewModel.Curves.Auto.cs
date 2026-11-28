@@ -55,12 +55,13 @@ public sealed partial class ControlViewModel
     private (DateOnly Date, double Latitude, double Longitude, string TimeZoneId)? _locationWarningKey;
 
     /// <summary>
-    /// The draft sentence last written to <c>CurvePageStatus</c>, or empty when none is showing. The
-    /// hint itself is computed from the live drafts, so once the last draft is gone it can no longer be
-    /// compared against the status line; remembering the exact text is what lets the handler below
-    /// replace it instead of leaving a stale "unsaved edits" notice on screen.
+    /// The draft sentence last written to <c>CurvePageStatus</c>, in canonical form, or null when none
+    /// is showing. The hint itself is computed from the live drafts, so once the last draft is gone it
+    /// can no longer be compared against the status line; remembering the source form is what lets the
+    /// handler below replace it instead of leaving a stale "unsaved edits" notice on screen — and it
+    /// keeps matching after a language switch, which a remembered translation would not.
     /// </summary>
-    private string _curveDraftHintShown = string.Empty;
+    private CanonicalText? _curveDraftHintShown;
 
     /// <summary>True while any curve channel holds an unsaved draft that the user must save or discard.</summary>
     public bool HasCurveDraft => _curveChannels.Any(channel => channel.Chart.HasDraft);
@@ -84,27 +85,23 @@ public sealed partial class ControlViewModel
     /// Text for the unsaved-draft bar. It names the channels that have one, because the bar's save
     /// button writes each of them to its own manual curve and clears only that channel's checkbox.
     /// </summary>
-    public string CurveDraftHint
+    public string CurveDraftHint => DescribeCurveDraftHint().Render();
+
+    /// <summary>The unsaved-draft bar text in canonical form, so it can be stored and re-rendered.</summary>
+    private CanonicalText DescribeCurveDraftHint()
     {
-        get
+        var drafts = _curveChannels.Where(channel => channel.Chart.HasDraft).ToList();
+        if (drafts.Count == 0) return CanonicalText.Empty;
+
+        if (drafts.Count == 1)
         {
-            var drafts = _curveChannels.Where(channel => channel.Chart.HasDraft).ToList();
-            if (drafts.Count == 0) return string.Empty;
-
-            if (drafts.Count == 1)
-            {
-                var title = drafts[0].Title;
-                var english = drafts[0].Definition.TitleEn.ToLowerInvariant();
-                return CurveText(
-                    $"{title}曲线有未保存的修改，保存后存为手动曲线。",
-                    $"The {english} curve has unsaved changes; saving stores it as the manual curve.");
-            }
-
-            // 通道数量是开放的，所以这里只说"多条"而不是逐个点名。
-            return CurveText(
-                "多条曲线都有未保存的修改，保存后分别存为各自的手动曲线。",
-                "Several curves have unsaved changes; saving stores each as its own manual curve.");
+            return new CanonicalText(
+                "{0}曲线有未保存的修改，保存后存为手动曲线。",
+                new CanonicalText(drafts[0].Definition.TitleZh));
         }
+
+        // 通道数量是开放的，所以这里只说"多条"而不是逐个点名。
+        return new CanonicalText("多条曲线都有未保存的修改，保存后分别存为各自的手动曲线。");
     }
 
     /// <summary>Accepts both drafts and keeps them as manual curves; the automatic mode then stops following the season.</summary>
@@ -188,19 +185,20 @@ public sealed partial class ControlViewModel
         // 并只取消那一个通道的勾选，另一条曲线不受影响。
         if (HasCurveDraft)
         {
-            _curveDraftHintShown = CurveDraftHint;
-            CurvePageStatus = _curveDraftHintShown;
+            var hint = DescribeCurveDraftHint();
+            _curveDraftHintShown = hint;
+            SetCurvePageStatus(hint);
             return;
         }
 
         // 草稿消失后不能把"有未保存的修改"留在状态栏：那句话已经不成立，而且提示语本身
         // 随草稿一起变空，没法再拿来比对，所以记住当时显示的原句。
-        if (_curveDraftHintShown.Length > 0 && CurvePageStatus == _curveDraftHintShown)
+        if (_curveDraftHintShown is not null && _curvePageStatus == _curveDraftHintShown)
         {
-            CurvePageStatus = CurveText("曲线已保存。", "Curves saved.");
+            SetCurvePageStatus(new CanonicalText("曲线已保存。"));
         }
 
-        _curveDraftHintShown = string.Empty;
+        _curveDraftHintShown = null;
     }
 
     /// <summary>
@@ -219,22 +217,16 @@ public sealed partial class ControlViewModel
             // The mode is put back where it was, so every message below says "not changed" — claiming
             // the new mode took effect while the switch was reverted would be the lie this guard exists
             // to avoid. SetEnabled is silent, so reverting cannot re-enter this handler.
-            CurveAuto.StatusText = enabled
-                ? CurveText(
-                    "曲线有未保存的修改，自动模式未开启。请先保存或取消该修改。",
-                    "The curves have unsaved edits, so automatic mode was not turned on. Save or discard those edits first.")
-                : CurveText(
-                    "曲线有未保存的修改，自动模式仍为开启。请先保存或取消该修改。",
-                    "The curves have unsaved edits, so automatic mode stays on. Save or discard those edits first.");
+            CurveAuto.SetStatus(enabled
+                ? new CanonicalText("曲线有未保存的修改，自动模式未开启。请先保存或取消该修改。")
+                : new CanonicalText("曲线有未保存的修改，自动模式仍为开启。请先保存或取消该修改。"));
             CurveAuto.SetEnabled(!enabled);
             return;
         }
 
         if (!enabled)
         {
-            CurveAuto.StatusText = CurveText(
-                "自动模式已关闭，曲线都使用手动曲线。",
-                "Automatic mode is off; the curves use their manual curves.");
+            CurveAuto.SetStatus(new CanonicalText("自动模式已关闭，曲线都使用手动曲线。"));
             // A note about the recipe's location describes curves that are no longer the ones in use.
             SetLocationWarning(null);
             ShowEffectiveCurves();
@@ -253,15 +245,11 @@ public sealed partial class ControlViewModel
         // 自动曲线正在生效。
         if (!CurveAuto.AnySelected)
         {
-            CurveAuto.StatusText = CurveText(
-                "未选择任何曲线，曲线都使用手动曲线。",
-                "No curve is selected; the curves use their manual curves.");
+            CurveAuto.SetStatus(new CanonicalText("未选择任何曲线，曲线都使用手动曲线。"));
         }
         else if (CurveAuto.StatusText.Length == 0)
         {
-            CurveAuto.StatusText = CurveText(
-                "正在使用自动曲线。",
-                "Using the automatic curves.");
+            CurveAuto.SetStatus(new CanonicalText("正在使用自动曲线。"));
         }
 
         ShowEffectiveCurves();
@@ -284,13 +272,11 @@ public sealed partial class ControlViewModel
         ShowEffectiveCurves();
 
         var anySelected = CurveAuto.AnySelected;
-        CurveAuto.StatusText = !CurveAuto.IsEnabled
-            ? CurveText("自动模式已关闭，曲线都使用手动曲线。", "Automatic mode is off; the curves use their manual curves.")
+        CurveAuto.SetStatus(!CurveAuto.IsEnabled
+            ? new CanonicalText("自动模式已关闭，曲线都使用手动曲线。")
             : anySelected
-                ? CurveText(
-                    $"当前使用自动曲线的通道：{DescribeSelectedChannels()}。",
-                    $"Automatic curves in use: {DescribeSelectedChannels()}.")
-                : CurveText("未选择任何曲线，曲线都使用手动曲线。", "No curve is selected; the curves use their manual curves.");
+                ? new CanonicalText("当前使用自动曲线的通道：{0}。", DescribeSelectedChannels())
+                : new CanonicalText("未选择任何曲线，曲线都使用手动曲线。"));
 
         // 一个通道都没勾时自动曲线等于没开，位置合理性提示留着只会造成误解。
         if (!CurveAuto.IsEnabled || !anySelected)
@@ -306,17 +292,18 @@ public sealed partial class ControlViewModel
     /// <summary>
     /// Names the checked channels for the status line, in UI order; empty when none is checked.
     /// The names come from the channel table, so a new channel appears here without a code change.
+    /// The separator belongs to the language, so the names are joined when the line is rendered.
     /// </summary>
-    private string DescribeSelectedChannels()
+    private CanonicalText DescribeSelectedChannels()
     {
         var selected = CurveChannels.All
             .Where(definition => CurveAuto.IsSelected(definition.Kind))
             .ToList();
-        if (selected.Count == 0) return string.Empty;
+        if (selected.Count == 0) return CanonicalText.Empty;
 
-        return string.Join(
-            CurveText("、", ", "),
-            selected.Select(definition => CurveText(definition.TitleZh, definition.TitleEn.ToLowerInvariant())));
+        return new CanonicalText(
+            "{0}",
+            CanonicalText.Join("、", selected.Select(definition => new CanonicalText(definition.TitleZh))));
     }
 
     /// <summary>Points every channel chart at whichever of its two curves is live, draft permitting.</summary>
@@ -374,9 +361,7 @@ public sealed partial class ControlViewModel
             // lost: saving or cancelling the draft is all that remains.
             if (HasCurveDraft)
             {
-                CurveAuto.StatusText = CurveText(
-                    "位置已更新，但曲线有未保存的修改，未按新位置重新生成。请先保存或取消该修改。",
-                    "The location was updated, but the curves have unsaved edits, so they were not regenerated for it. Save or discard those edits first.");
+                CurveAuto.SetStatus(new CanonicalText("位置已更新，但曲线有未保存的修改，未按新位置重新生成。请先保存或取消该修改。"));
                 return;
             }
 
@@ -414,9 +399,7 @@ public sealed partial class ControlViewModel
         if (CurveMonitorId is null)
         {
             if (announce)
-                CurveAuto.StatusText = CurveText(
-                    "请先选择显示器，再生成曲线。",
-                    "Select a display before generating curves.");
+                CurveAuto.SetStatus(new CanonicalText("请先选择显示器，再生成曲线。"));
             return false;
         }
 
@@ -425,16 +408,14 @@ public sealed partial class ControlViewModel
             // A user's unsaved edit outranks every regeneration: keep the draft and say why. A silent
             // background check must not repaint the status line, so it only reports when the user asked.
             if (announce)
-                CurveAuto.StatusText = CurveText(
-                    "曲线有未保存的修改，已跳过自动重算。",
-                    "Unsaved curve edits are pending; the automatic curves were not regenerated.");
+                CurveAuto.SetStatus(new CanonicalText("曲线有未保存的修改，已跳过自动重算。"));
             return false;
         }
 
         if (!CurveAuto.TryBuildRecipe(out var recipe, out var error))
         {
-            CurveAuto.ValidationText = error;
-            if (announce) CurveAuto.StatusText = error;
+            CurveAuto.SetValidation(error);
+            if (announce) CurveAuto.SetStatus(error);
             // A recipe that does not parse has no location to judge, so any previous note would describe
             // coordinates the user has already left behind.
             SetLocationWarning(null);
@@ -443,17 +424,15 @@ public sealed partial class ControlViewModel
 
         if (!CurveTimeZone.TryResolve(recipe.TimeZoneId, out var timeZone))
         {
-            var zoneError = CurveText(
-                $"无法识别时区“{recipe.TimeZoneId}”。",
-                $"Unrecognized time zone \"{recipe.TimeZoneId}\".");
-            CurveAuto.ValidationText = zoneError;
-            if (announce) CurveAuto.StatusText = zoneError;
+            var zoneError = new CanonicalText("无法识别时区“{0}”。", recipe.TimeZoneId);
+            CurveAuto.SetValidation(zoneError);
+            if (announce) CurveAuto.SetStatus(zoneError);
             SetLocationWarning(null);
             return false;
         }
 
         _autoRecipe = recipe;
-        CurveAuto.ValidationText = string.Empty;
+        CurveAuto.SetValidation(null);
 
         // The generation date is the recipe's own local date: a curve is a function of local wall-clock
         // time, so a display in another zone must not follow this machine's date. CurveClock is the one
@@ -484,9 +463,7 @@ public sealed partial class ControlViewModel
             // only asked to stop following the recipe.
             if (!CurveAuto.AnySelected)
             {
-                CurveAuto.StatusText = CurveText(
-                    "未选择任何曲线，所有通道都使用手动曲线。",
-                    "No channel is selected; every channel uses its manual curve.");
+                CurveAuto.SetStatus(new CanonicalText("未选择任何曲线，所有通道都使用手动曲线。"));
                 return false;
             }
 
@@ -494,14 +471,13 @@ public sealed partial class ControlViewModel
             // advertise "automatic" while controlling nothing, and every later tick would report
             // success for a curve that never changes. SetEnabled is silent on purpose, so turning the
             // switch back off cannot re-enter the handler that caused this.
-            var reason = generation.Warnings.Count > 0
-                ? string.Join(CurveText("；", "; "), generation.Warnings)
-                : DescribeAutoGenerationProblems() ?? CurveText(
-                    "当前显示器没有可写入的自动曲线。",
-                    "This display has no curve the automatic mode can write.");
+            object? reason = generation.Warnings.Count > 0
+                ? CanonicalText.Join("；", generation.Warnings)
+                : DescribeAutoGenerationProblems() ?? new CanonicalText("当前显示器没有可写入的自动曲线。");
             CurveAuto.SetEnabled(false);
-            // 前缀单独本地化再拼接：reason 已经是本地化好的句子，直接整句查表永远查不到。
-            CurveAuto.StatusText = CurveText("自动模式已关闭：", "Automatic mode was turned off: ") + reason;
+            // The reason is an argument of the sentence, so the pack owns the word order and the
+            // sentence is re-rendered in the active language rather than concatenated.
+            CurveAuto.SetStatus(new CanonicalText("自动模式已关闭：{0}", reason));
             // 这次"关闭"是用户点出来的结论，必须马上落盘：AutoEnabled 是持久化字段，
             // 不写回去的话重启后开关会莫名重新打开。SaveCurvesNowAsync 写的是 CurvePageStatus，
             // 所以不会覆盖刚设置的 StatusText。
@@ -509,20 +485,22 @@ public sealed partial class ControlViewModel
             return false;
         }
 
-        CurveAuto.SummaryText = BuildCurveAutoSummary(solar, recipe);
+        CurveAuto.SetSummary(BuildCurveAutoSummary(solar, recipe));
 
         // A curve that could not be generated is reported even when the other one succeeded: the
         // skipped channel would otherwise look generated, and the user would have no hint that half of
         // the recipe never reached the display. The sentence is pushed even for a silent background
         // rebuild, because a warning is new information rather than a repeat of the last status.
         var skipped = generation.Warnings.Count > 0
-            ? CurveText("；", "; ") + string.Join(CurveText("；", "; "), generation.Warnings)
-            : string.Empty;
-        if (announce || skipped.Length > 0)
+            ? CanonicalText.Join("；", generation.Warnings)
+            : null;
+        if (announce || skipped is not null)
         {
-            CurveAuto.StatusText = CurveText(
-                $"已按位置重新生成{DescribeAppliedCurves(generation.Applied)}（{generatedDate}）{skipped}。",
-                $"Regenerated {DescribeAppliedCurves(generation.Applied)} for the location ({generatedDate}){skipped}.");
+            CurveAuto.SetStatus(new CanonicalText(
+                "已按位置重新生成{0}（{1}）{2}。",
+                DescribeAppliedCurves(generation.Applied),
+                generatedDate,
+                skipped));
         }
 
         // Persist and republish so the scheduler samples the new anchors on its next tick.
@@ -534,8 +512,8 @@ public sealed partial class ControlViewModel
 
     /// <summary>Outcome of one generation: the curves that were stored and the ones that were not.</summary>
     /// <param name="Applied">Kinds whose anchors were replaced.</param>
-    /// <param name="Warnings">One localized sentence per skipped kind, ready for the status line.</param>
-    private sealed record CurveGeneration(List<CurveControlKind> Applied, List<string> Warnings);
+    /// <param name="Warnings">One canonical sentence per skipped kind, ready for the status line.</param>
+    private sealed record CurveGeneration(List<CurveControlKind> Applied, List<CanonicalText> Warnings);
 
     /// <summary>
     /// Builds every channel's curve for one solar day and stores the ones that could be built <em>into
@@ -549,7 +527,7 @@ public sealed partial class ControlViewModel
     private CurveGeneration ApplyGeneratedCurves(SolarDay solar, string generatedDate, bool staleOnly)
     {
         var applied = new List<CurveControlKind>(CurveChannels.All.Count);
-        var warnings = new List<string>(CurveChannels.All.Count);
+        var warnings = new List<CanonicalText>(CurveChannels.All.Count);
 
         // The Kelvin resolver is only consulted by channels that declare they need one; passing it to
         // the others is harmless and keeps the call site free of per-channel branches.
@@ -603,21 +581,18 @@ public sealed partial class ControlViewModel
     /// cannot be named" — and only the second one is fixable by changing the recipe, so they never
     /// share a message.
     /// </summary>
-    private string DescribeBuildWarning(CurveControlKind kind, CurveAutoBuildWarning warning)
+    private CanonicalText DescribeBuildWarning(CurveControlKind kind, CurveAutoBuildWarning warning)
     {
         // 这个警告只有色温会产生（档位无法换算成开尔文），所以文案就事论事，不按通道分支。
         if (warning == CurveAutoBuildWarning.ColorTemperatureUnavailable)
         {
-            return CurveText(
-                "色温曲线未生成：显示器上报的色温档位无法换算为开尔文",
-                "the color-temperature curve was not generated because none of the display's presets can be mapped to Kelvin");
+            return new CanonicalText("色温曲线未生成：显示器上报的色温档位无法换算为开尔文");
         }
 
         var definition = CurveChannels.Get(kind);
-        var english = definition.TitleEn.ToLowerInvariant();
-        return CurveText(
-            $"{definition.TitleZh}曲线未生成：显示器未提供可写{definition.TitleZh}",
-            $"the {english} curve was not generated because the display reports no writable {english}");
+        return new CanonicalText(
+            "{0}曲线未生成：显示器未提供可写{0}",
+            new CanonicalText(definition.TitleZh));
     }
 
     /// <summary>
@@ -676,11 +651,11 @@ public sealed partial class ControlViewModel
         if (solar is null)
         {
             _locationWarningKey = null;
-            CurveAuto.LocationWarningText = string.Empty;
+            CurveAuto.SetLocationWarning(null);
             return;
         }
 
-        CurveAuto.LocationWarningText = DescribeLocationWarning(solar);
+        CurveAuto.SetLocationWarning(DescribeLocationWarning(solar));
         _locationWarningKey = (solar.Date, solar.Latitude, solar.Longitude, solar.TimeZoneId);
     }
 
@@ -720,17 +695,15 @@ public sealed partial class ControlViewModel
             && string.Equals(previous.TimeZoneId, recipe.TimeZoneId, StringComparison.Ordinal);
 
     /// <summary>
-    /// Builds the non-blocking hint about a location that does not match its zone, or an empty string
-    /// when the two agree. Never blocks the save and never rewrites the zone.
+    /// Builds the non-blocking hint about a location that does not match its zone, or null when the
+    /// two agree. Never blocks the save and never rewrites the zone.
     /// </summary>
-    private string DescribeLocationWarning(SolarDay solar)
+    private CanonicalText? DescribeLocationWarning(SolarDay solar)
     {
         if (SolarCalculator.NoonDeviationMinutes(solar) <= SolarCalculator.LocationToleranceMinutes)
-            return string.Empty;
+            return null;
 
-        return CurveText(
-            "注意：该经纬度与时区的太阳正午相差较多，可能不是同一个地点；曲线仍按你填写的位置生成。",
-            "Note: solar noon for this location and zone is far from local noon, so they probably describe different places; the curve still follows the coordinates you entered.");
+        return new CanonicalText("注意：该经纬度与时区的太阳正午相差较多，可能不是同一个地点；曲线仍按你填写的位置生成。");
     }
 
     /// <summary>
@@ -813,7 +786,7 @@ public sealed partial class ControlViewModel
         var stillAutomatic = CurveAuto.AnySelected;
         if (!stillAutomatic) SetLocationWarning(null);
 
-        CurveAuto.StatusText = DescribeSavedDrafts(kept, stillAutomatic);
+        CurveAuto.SetStatus(DescribeSavedDrafts(kept, stillAutomatic));
 
         _ = SaveCurvesNowAsync();
         RebuildAndPublishSnapshot();
@@ -821,16 +794,16 @@ public sealed partial class ControlViewModel
     }
 
     /// <summary>The sentence that says which channels were kept as manual curves and what follows now.</summary>
-    private string DescribeSavedDrafts(List<CurveControlKind> kept, bool stillAutomatic)
+    private CanonicalText DescribeSavedDrafts(List<CurveControlKind> kept, bool stillAutomatic)
     {
-        var keptText = string.Join(CurveText("与", " and "), kept.Select(CurveChannelName));
+        var keptText = CanonicalText.Join("与", kept.Select(CurveChannelName));
 
         // 所有通道都保存时全部勾选都已被取消，所以这里只有一种情形：主开关还开着但没有通道选中。
         if (kept.Count == CurveChannels.All.Count)
         {
-            return CurveText(
-                $"{keptText}都已保存为各自的手动曲线，自动模式仍开启，但没有通道选中。",
-                $"The {keptText} were each saved as their own manual curve; automatic mode is on with no channel ticked.");
+            return new CanonicalText(
+                "{0}都已保存为各自的手动曲线，自动模式仍开启，但没有通道选中。",
+                keptText);
         }
 
         var others = CurveChannels.All
@@ -839,23 +812,17 @@ public sealed partial class ControlViewModel
             .ToList();
         // 走到这里必然还有没保存的通道（否则上面那个分支已经返回），所以 others 一定非空。
         var otherText = stillAutomatic
-                ? CurveText(
-                    $"，{string.Join(CurveText("与", " and "), others)}仍使用自动曲线。",
-                    $"; {string.Join(" and ", others)} still use their automatic curves.")
-                : CurveText(
-                    $"，{string.Join(CurveText("与", " and "), others)}使用手动曲线。",
-                    $"; {string.Join(" and ", others)} use their manual curves.");
+            ? new CanonicalText("，{0}仍使用自动曲线。", CanonicalText.Join("与", others))
+            : new CanonicalText("，{0}使用手动曲线。", CanonicalText.Join("与", others));
 
-        return CurveText(
-            $"{keptText}已保存为手动曲线{otherText}",
-            $"The {keptText} were saved as their manual curves{otherText}");
+        return new CanonicalText("{0}已保存为手动曲线{1}", keptText, otherText);
     }
 
     /// <summary>Names a channel the way the page names it: "亮度曲线" / "the brightness curve".</summary>
-    private static string CurveChannelName(CurveControlKind kind)
+    private static CanonicalText CurveChannelName(CurveControlKind kind)
     {
         var definition = CurveChannels.Get(kind);
-        return CurveText($"{definition.TitleZh}曲线", $"the {definition.TitleEn.ToLowerInvariant()} curve");
+        return new CanonicalText("{0}曲线", new CanonicalText(definition.TitleZh));
     }
 
     /// <summary>
@@ -867,13 +834,9 @@ public sealed partial class ControlViewModel
         if (!HasCurveDraft) return;
 
         foreach (var channel in _curveChannels) channel.Chart.CancelDraft();
-        CurveAuto.StatusText = CurveAuto.IsEnabled
-            ? CurveText(
-                "已放弃未保存的修改，仍使用自动曲线。",
-                "Discarded the unsaved edits; the automatic curves are still in use.")
-            : CurveText(
-                "已放弃未保存的修改。",
-                "Discarded the unsaved edits.");
+        CurveAuto.SetStatus(CurveAuto.IsEnabled
+            ? new CanonicalText("已放弃未保存的修改，仍使用自动曲线。")
+            : new CanonicalText("已放弃未保存的修改。"));
 
         _ = SaveCurvesNowAsync();
         RebuildAndPublishSnapshot();
@@ -881,7 +844,7 @@ public sealed partial class ControlViewModel
     }
 
     /// <summary>Short description of the generated profile, shown under the recipe editor.</summary>
-    private string BuildCurveAutoSummary(SolarDay solar, CurveAutoSettings recipe)
+    private CanonicalText BuildCurveAutoSummary(SolarDay solar, CurveAutoSettings recipe)
     {
         string Describe(double? minutes) => minutes is { } value
             ? CurveEvaluator.FormatClock(value)
@@ -889,68 +852,72 @@ public sealed partial class ControlViewModel
 
         var daylight = solar.State switch
         {
-            SolarDayState.PolarDay => CurveText("极昼", "polar day"),
-            SolarDayState.PolarNight => CurveText("极夜", "polar night"),
-            _ => CurveText(
-                $"日出 {Describe(solar.SunriseMinutes)}，日落 {Describe(solar.SunsetMinutes)}。",
-                $"Sunrise {Describe(solar.SunriseMinutes)}, sunset {Describe(solar.SunsetMinutes)}.")
+            SolarDayState.PolarDay => new CanonicalText("极昼"),
+            SolarDayState.PolarNight => new CanonicalText("极夜"),
+            _ => new CanonicalText(
+                "日出 {0}，日落 {1}。",
+                Describe(solar.SunriseMinutes),
+                Describe(solar.SunsetMinutes))
         };
 
         // 每个通道一行：白天/夜间两个值与单位都来自描述表，加通道不用改这里。
-        var separator = CurveText("；", "; ");
-        var values = string.Join(separator, CurveChannels.All.Select(definition =>
+        var values = CanonicalText.Join("；", CurveChannels.All.Select(definition =>
         {
-            var title = definition.TitleZh;
-            var english = definition.TitleEn.ToLowerInvariant();
             var day = FormatAutoNumber(definition.DayValue(recipe));
             var night = FormatAutoNumber(definition.NightValue(recipe));
-            return CurveText(
-                $"白天{title} {day}{definition.RecipeUnit}，夜间{title} {night}{definition.RecipeUnit}",
-                $"day {english} {day}{definition.RecipeUnit}, night {english} {night}{definition.RecipeUnit}");
+            return new CanonicalText(
+                "白天{0} {1}{2}，夜间{0} {3}{2}",
+                new CanonicalText(definition.TitleZh),
+                day,
+                definition.RecipeUnit,
+                night);
         }));
 
-        return CurveText(
-            $"{solar.Date:yyyy-MM-dd} {daylight}{values}。",
-            $"{solar.Date:yyyy-MM-dd} {daylight}{values}.");
+        return new CanonicalText(
+            "{0} {1}{2}。",
+            solar.Date.ToString("yyyy-MM-dd", CultureInfo.CurrentCulture),
+            daylight,
+            values);
     }
 
-    private string DescribeAppliedCurves(List<CurveControlKind> applied)
+    private CanonicalText DescribeAppliedCurves(List<CurveControlKind> applied)
     {
         // 顺序固定为页面顺序，所以同一次生成的各条曲线描述每次都一样。
         var names = CurveChannels.All
             .Where(definition => applied.Contains(definition.Kind))
-            .Select(definition => CurveChannelName(definition.Kind))
+            .Select(definition => new CanonicalText("{0}曲线", new CanonicalText(definition.TitleZh)))
             .ToList();
 
-        return string.Join(CurveText("与", " and "), names);
+        return new CanonicalText("{0}", CanonicalText.Join("与", names));
     }
 
     /// <summary>Why no curve could be built, or null when the display simply offers nothing writable.</summary>
-    private string? DescribeAutoGenerationProblems()
+    private CanonicalText? DescribeAutoGenerationProblems()
     {
-        var problems = new List<string>();
+        var problems = new List<CanonicalText>();
 
         foreach (var definition in CurveChannels.All)
         {
-            var title = definition.TitleZh;
-            var english = definition.TitleEn.ToLowerInvariant();
+            var title = new CanonicalText(definition.TitleZh);
 
             if (!Channel(definition.Kind).Chart.IsSupported)
             {
-                problems.Add(CurveText($"当前显示器不支持{title}曲线", $"this display has no writable {english} curve"));
+                problems.Add(new CanonicalText("当前显示器不支持{0}曲线", title));
                 continue;
             }
 
             // 需要解析器的通道（色温）在档位无法换算成开尔文时同样算不可用。
             if (definition.RequiresDeviceResolver && ReadKelvinCodes().Count == 0)
             {
-                problems.Add(CurveText(
-                    $"显示器上报的{title}档位无法换算为开尔文，无法生成{title}曲线",
-                    $"none of the reported {english} presets can be mapped to Kelvin"));
+                problems.Add(new CanonicalText(
+                    "显示器上报的{0}档位无法换算为开尔文，无法生成{0}曲线",
+                    title));
             }
         }
 
-        return problems.Count == 0 ? null : string.Join(CurveText("；", "; "), problems) + "。";
+        return problems.Count == 0
+            ? null
+            : new CanonicalText("{0}。", CanonicalText.Join("；", problems));
     }
 
     private static string FormatAutoNumber(double value) =>

@@ -202,7 +202,7 @@ public sealed partial class ControlViewModel : ObservableObject
 
     private bool _isLoadingCurves;
     private bool _isCurveTab;
-    private string _curvePageStatus = "";
+    private CanonicalText? _curvePageStatus;
     /// <summary>
     /// 当前显示器的曲线文件读不懂且普通保存已被拒绝：此时界面才提供"重建曲线文件"。
     /// 每载入一台显示器重新判定，切走即清零，避免上一台的状态泄漏到下一台。
@@ -219,8 +219,14 @@ public sealed partial class ControlViewModel : ObservableObject
     private bool _autoHooked;
     private CancellationTokenSource? _autoRecipeDebounce;
 
-    /// <summary>曲线页顶部的状态栏文案（载入失败、重建结果等）。</summary>
-    public string CurvePageStatus { get => Localize(_curvePageStatus); private set => SetField(ref _curvePageStatus, value); }
+    /// <summary>
+    /// 曲线页顶部的状态栏文案（载入失败、重建结果等）。Held in its canonical form and rendered on
+    /// read, so a language switch re-renders the line instead of leaving the previous language there.
+    /// </summary>
+    public string CurvePageStatus => _curvePageStatus?.Render() ?? string.Empty;
+
+    /// <summary>Stores the page status in its canonical form.</summary>
+    private void SetCurvePageStatus(CanonicalText? text) => SetField(ref _curvePageStatus, text, nameof(CurvePageStatus));
 
     /// <summary>
     /// True while the selected monitor's stored curve file is unreadable and every later save is
@@ -363,12 +369,12 @@ public sealed partial class ControlViewModel : ObservableObject
 
         if (monitor is null)
         {
-            return CurveWriteResult.Failed(CurveText("未选择显示器。", "No display is selected."));
+            return CurveWriteResult.Failed("未选择显示器。");
         }
 
         if (control is null)
         {
-            return CurveWriteResult.Failed(CurveText("当前显示器没有该控件。", "This display does not expose that control."));
+            return CurveWriteResult.Failed("当前显示器没有该控件。");
         }
 
         // 换显示器可能发生在排队等设备锁之前，所以这里用 UI 线程再确认一次。
@@ -376,9 +382,7 @@ public sealed partial class ControlViewModel : ObservableObject
             () => ReferenceEquals(SelectedMonitor, monitor));
         if (!stillSelected)
         {
-            return CurveWriteResult.Failed(CurveText(
-                "显示器选择已变化，已跳过本次写入。",
-                "The selected display changed; this write was skipped."));
+            return CurveWriteResult.Failed("显示器选择已变化，已跳过本次写入。");
         }
 
         var applied = false;
@@ -394,9 +398,7 @@ public sealed partial class ControlViewModel : ObservableObject
                         monitor.Id.Value,
                         StringComparison.Ordinal))
                 {
-                    return CurveWriteResult.Failed(CurveText(
-                        "显示器选择已变化，已跳过本次写入。",
-                        "The selected display changed; this write was skipped."));
+                    return CurveWriteResult.Failed("显示器选择已变化，已跳过本次写入。");
                 }
 
                 await _backend.WriteVcpAsync(monitor.Id, control.Code, value, cancellationToken);
@@ -419,17 +421,13 @@ public sealed partial class ControlViewModel : ObservableObject
             // 所以给一句固定说明，而不是把 exception.Message 传出去。
             DiagnosticLog.Write("WARN", "curve.vcp.write.failed",
                 $"monitor={monitor.Id.Value}; kind={kind}; code=0x{control.Code:X2}; value={value}; errorType={exception.GetType().Name}; message={exception.Message}");
-            return CurveWriteResult.Failed(CurveText(
-                "显示器没有响应。",
-                "The display did not respond."));
+            return CurveWriteResult.Failed("显示器没有响应。");
         }
 
         if (!applied)
         {
             // 已被上面的选择检查拦下。
-            return CurveWriteResult.Failed(CurveText(
-                "显示器选择已变化，已跳过本次写入。",
-                "The selected display changed; this write was skipped."));
+            return CurveWriteResult.Failed("显示器选择已变化，已跳过本次写入。");
         }
 
         // Keep the control page readback in sync so the next sample can be compared against what
@@ -557,8 +555,8 @@ public sealed partial class ControlViewModel : ObservableObject
             CurveAuto.LoadRecipe(_autoRecipe);
             HookCurveAuto();
             CurveAuto.SetEnabled(stored?.AutoEnabled ?? false);
-            CurveAuto.ValidationText = string.Empty;
-            CurveAuto.StatusText = string.Empty;
+            CurveAuto.SetValidation(null);
+            CurveAuto.SetStatus(null);
 
             // 显示哪一条只能在开关与每个通道的勾选都恢复之后决定：SetEnabled/LoadSelection 都是静默的，
             // 不会触发刷新，所以这里必须直接载入生效曲线（切换显示器会丢弃上一台的草稿，直接载入）。
@@ -572,17 +570,13 @@ public sealed partial class ControlViewModel : ObservableObject
             // 发布首次不可变调度快照，供后台调度器读取。
             RebuildAndPublishSnapshot();
 
-            CurvePageStatus = load.Status switch
+            SetCurvePageStatus(load.Status switch
             {
-                CurveLoadStatus.Missing => CurveText(
-                    "已按当前显示器数值创建曲线。",
-                    "Curves were created from the display's current values."),
-                CurveLoadStatus.Loaded => CurveText(
-                    "已加载此显示器保存的曲线设置。",
-                    "Loaded the saved curves for this display."),
+                CurveLoadStatus.Missing => new CanonicalText("已按当前显示器数值创建曲线。"),
+                CurveLoadStatus.Loaded => new CanonicalText("已加载此显示器保存的曲线设置。"),
                 // 不能只说"读取失败"：用户需要知道文件没有被改写，以及为什么保存不生效。
                 _ => DescribeUnusableCurveFile(load)
-            };
+            });
             // 只有确认坏掉的文档才给"重建曲线文件"：更新的版本或别的显示器的文档虽然读不懂，
             // 但内容是完好的，重建会把别人的数据删掉。
             CanResetCurveFile = load.CanRebuild;
@@ -618,7 +612,7 @@ public sealed partial class ControlViewModel : ObservableObject
                 // 同时清掉 CurveMonitorId，让后续 ScheduleCurveSave/SaveCurvesNowAsync 提前返回，
                 // 否则下一次保存会把这份残缺文档写回磁盘，覆盖掉上一次留下的完好曲线。
                 CurveMonitorId = null;
-                var loadFailure = CurveText("读取曲线设置失败。", "Curve settings could not be read.");
+                var loadFailure = new CanonicalText("读取曲线设置失败。");
                 foreach (var channel in _curveChannels)
                 {
                     channel.Chart.Clear(loadFailure);
@@ -626,16 +620,14 @@ public sealed partial class ControlViewModel : ObservableObject
 
                 RebuildAndPublishSnapshot();
                 // 异常原文只进日志：对用户来说有用的只有"没读到"和"可以怎么办"。
-                CurvePageStatus = CurveText(
-                    "读取曲线设置失败，请重新选择显示器重试。",
-                    "Failed to read curve settings. Reselect the display to try again.");
+                SetCurvePageStatus(new CanonicalText("读取曲线设置失败，请重新选择显示器重试。"));
             }
             else
             {
                 // 曲线已经接好、快照也已发布，失败只发生在最后那一次落盘：此时保留内存里的曲线继续可用，
                 // 只报告保存失败，用户下一次编辑会重新触发保存。
                 // 同上：磁盘/权限的具体原因只写进日志，界面上只说明"没保存成功"。
-                CurvePageStatus = CurveText("保存曲线设置失败。", "Failed to save curve settings.");
+                SetCurvePageStatus(new CanonicalText("保存曲线设置失败。"));
             }
         }
         finally
@@ -650,26 +642,22 @@ public sealed partial class ControlViewModel : ObservableObject
     /// 三类失败的说法必须分开：读不懂但完好的文件没有恢复入口（不能说"可以重建"），而读取失败
     /// 只是这次打不开——文件很可能完好，既不能说"请升级"，也不能承诺已经留了副本。
     /// </summary>
-    private static string DescribeUnusableCurveFile(CurveLoadResult load) => load.Failure switch
+    private static CanonicalText DescribeUnusableCurveFile(CurveLoadResult load) => load.Failure switch
     {
-        CurveLoadFailure.Unsupported => CurveText(
-            "此显示器保存的曲线文件来自更新（或更早）的 freeOSD 版本，本版本无法理解，但没有被改写。界面暂按当前数值显示，且不会覆盖该文件。若该文件属于更新版本，请升级后再使用它。",
-            "The saved curve file for this display comes from a different freeOSD version, so this build cannot read it. It was left untouched, curves show the display's current values, and that file will not be overwritten. If it belongs to a newer version, update the app before using it."),
+        CurveLoadFailure.Unsupported => new CanonicalText("此显示器保存的曲线文件来自更新（或更早）的 freeOSD 版本，本版本无法理解，但没有被改写。界面暂按当前数值显示，且不会覆盖该文件。若该文件属于更新版本，请升级后再使用它。"),
 
         // 读取失败时我们对内容一无所知，所以不能声称有副本，也不能建议升级。
-        CurveLoadFailure.Unreadable => CurveText(
-            "暂时无法打开此显示器保存的曲线文件（可能被其他程序占用）。文件没有被改写，界面暂按当前数值显示；稍后重新选择显示器可再试一次。",
-            "The saved curve file for this display could not be opened right now, possibly because another program is using it. It was not modified and curves show the display's current values; selecting the display again retries."),
+        CurveLoadFailure.Unreadable => new CanonicalText("暂时无法打开此显示器保存的曲线文件（可能被其他程序占用）。文件没有被改写，界面暂按当前数值显示；稍后重新选择显示器可再试一次。"),
 
         _ => load.OriginalPreserved
-            ? CurveText(
-                "此显示器保存的曲线文件已损坏，已原样保留（另有一份 corrupt 副本）。界面暂按当前数值显示，且不会覆盖该文件。可点上方“重建曲线文件”用当前曲线覆盖它。",
-                "The saved curve file for this display is damaged. It was kept as-is (with a corrupt copy beside it); curves show the display's current values and that file will not be overwritten. Use Rebuild curve file above to overwrite it with the current curves.")
-            : CurveText(
-                "此显示器保存的曲线文件已损坏，但没能另存副本。它没有被改写，界面暂按当前数值显示，且不会覆盖该文件。可点上方“重建曲线文件”用当前曲线覆盖它。",
-                "The saved curve file for this display is damaged, and no copy could be written. It was not modified, curves show the display's current values, and that file will not be overwritten. Use Rebuild curve file above to overwrite it with the current curves.")
+            ? new CanonicalText("此显示器保存的曲线文件已损坏，已原样保留（另有一份 corrupt 副本）。界面暂按当前数值显示，且不会覆盖该文件。可点上方“重建曲线文件”用当前曲线覆盖它。")
+            : new CanonicalText("此显示器保存的曲线文件已损坏，但没能另存副本。它没有被改写，界面暂按当前数值显示，且不会覆盖该文件。可点上方“重建曲线文件”用当前曲线覆盖它。")
     };
 
+    /// <summary>
+    /// Clears the curve state. <paramref name="reason"/> is the canonical sentence: it becomes the
+    /// page status and the per-chart status, both of which render it in the active language.
+    /// </summary>
     private void ClearCurves(string reason)
     {
         CurveMonitorId = null;
@@ -683,9 +671,9 @@ public sealed partial class ControlViewModel : ObservableObject
         _autoRecipeDebounce = null;
         // 没有显示器时自动模式无从生成，开关先关掉，载入下一台显示器时再按该显示器恢复。
         CurveAuto.SetEnabled(false);
-        CurveAuto.ValidationText = string.Empty;
-        CurveAuto.StatusText = string.Empty;
-        CurveAuto.SummaryText = string.Empty;
+        CurveAuto.SetValidation(null);
+        CurveAuto.SetStatus(null);
+        CurveAuto.SetSummary(null);
         // 槽位一起清空：没有显示器时不能留下"当前曲线"，否则下一台载入失败会显示上一台的曲线。
         foreach (var definition in CurveChannels.All)
         {
@@ -695,19 +683,19 @@ public sealed partial class ControlViewModel : ObservableObject
             Channel(definition.Kind).LoadSelection(true);
         }
         // 草稿提示同理：上一台留下的"有未保存修改"不能贴到下一台的状态栏上。
-        _curveDraftHintShown = string.Empty;
+        _curveDraftHintShown = null;
         // The key goes with the text: the next display may have the same date and coordinates, and it
         // must be judged on its own rather than by a leftover hit from this one.
         SetLocationWarning(null);
         foreach (var channel in _curveChannels)
         {
-            channel.Chart.Clear(reason);
+            channel.Chart.Clear(new CanonicalText(reason));
         }
         // 发布空快照，使后台调度器进入 Paused 状态并停止为该显示器写入。
         RebuildAndPublishSnapshot();
         // "重建曲线文件"只对当前显示器有意义，切走即撤下，避免上一台的状态泄漏到下一台。
         CanResetCurveFile = false;
-        CurvePageStatus = reason;
+        SetCurvePageStatus(new CanonicalText(reason));
         DiagnosticLog.Write("INFO", "curve.state.cleared", $"reason={reason}");
     }
 
@@ -806,7 +794,7 @@ public sealed partial class ControlViewModel : ObservableObject
         {
             DiagnosticLog.Write("WARN", "curve.settings.save.failed",
                 $"monitor={monitorId}; errorType={exception.GetType().Name}; message={exception.Message}");
-            CurvePageStatus = CurveText("保存曲线失败。", "Failed to save curves.");
+            SetCurvePageStatus(new CanonicalText("保存曲线失败。"));
         }
     }
 
@@ -845,7 +833,7 @@ public sealed partial class ControlViewModel : ObservableObject
         {
             DiagnosticLog.Write("WARN", "curve.settings.save.failed",
                 $"monitor={monitorId.Value}; errorType={exception.GetType().Name}; message={exception.Message}");
-            CurvePageStatus = CurveText("保存曲线失败。", "Failed to save curves.");
+            SetCurvePageStatus(new CanonicalText("保存曲线失败。"));
         }
     }
 
@@ -858,14 +846,12 @@ public sealed partial class ControlViewModel : ObservableObject
         if (result.WasBlocked)
         {
             DiagnosticLog.Write("WARN", "curve.settings.save.blocked", $"reason={result.FailureReason}");
-            CurvePageStatus = CurveText(
-                "无法保存：此显示器已有一份无法读取的曲线文件，原文件已被保留且不会被覆盖。",
-                "Not saved: this display has an unreadable curve file. It was kept as-is and will not be overwritten.");
+            SetCurvePageStatus(new CanonicalText("无法保存：此显示器已有一份无法读取的曲线文件，原文件已被保留且不会被覆盖。"));
             return;
         }
 
         DiagnosticLog.Write("WARN", "curve.settings.save.failed", $"reason={result.FailureReason}");
-        CurvePageStatus = CurveText("保存曲线失败。", "Failed to save curves.");
+        SetCurvePageStatus(new CanonicalText("保存曲线失败。"));
     }
 
     /// <summary>
@@ -881,7 +867,7 @@ public sealed partial class ControlViewModel : ObservableObject
         if (!await ConfirmCurveFileResetAsync()) return;
 
         var settings = CaptureCurveSettings(monitorId.Value);
-        CurvePageStatus = CurveText("正在重建曲线文件…", "Rebuilding the curve file…");
+        SetCurvePageStatus(new CanonicalText("正在重建曲线文件…"));
         try
         {
             var result = await _curveStore.ReplaceUnusableAsync(settings);
@@ -889,9 +875,7 @@ public sealed partial class ControlViewModel : ObservableObject
             {
                 DiagnosticLog.Write("WARN", "curve.settings.replace.failed",
                     $"monitor={monitorId.Value}; reason={result.FailureReason}");
-                CurvePageStatus = CurveText(
-                    "无法重建曲线文件：原文件已被保留，且没有被修改。",
-                    "Could not rebuild the curve file: the old file was kept and left untouched.");
+                SetCurvePageStatus(new CanonicalText("无法重建曲线文件：原文件已被保留，且没有被修改。"));
                 return;
             }
         }
@@ -899,16 +883,14 @@ public sealed partial class ControlViewModel : ObservableObject
         {
             DiagnosticLog.Write("WARN", "curve.settings.replace.failed",
                 $"monitor={monitorId.Value}; errorType={exception.GetType().Name}; message={exception.Message}");
-            CurvePageStatus = CurveText("重建曲线文件失败。", "Failed to rebuild the curve file.");
+            SetCurvePageStatus(new CanonicalText("重建曲线文件失败。"));
             return;
         }
 
         CanResetCurveFile = false;
         // 重新发布快照：恢复出来的曲线要立刻生效，不能等下一次编辑或下一次调度 tick。
         RebuildAndPublishSnapshot();
-        CurvePageStatus = CurveText(
-            "已重建曲线文件：当前曲线已保存，旧文件另存为 corrupt 副本。",
-            "Curve file rebuilt: the current curves are now saved, and the old file was copied aside as corrupt.");
+        SetCurvePageStatus(new CanonicalText("已重建曲线文件：当前曲线已保存，旧文件另存为 corrupt 副本。"));
     }
 
     /// <summary>
@@ -916,12 +898,11 @@ public sealed partial class ControlViewModel : ObservableObject
     /// reached the device, so it is rendered as a device value directly (a rounded brightness number or
     /// the color-temperature preset label) rather than being re-quantized here.
     /// </summary>
-    private string DescribeScheduleDiagnostic(CurveScheduleDiagnostic diagnostic)
+    private CanonicalText DescribeScheduleDiagnostic(CurveScheduleDiagnostic diagnostic)
     {
         // 通道名与数值格式都来自描述符：新增通道不需要再改这里的分支。
         var definition = CurveChannels.Get(diagnostic.Kind);
-        var subjectChinese = definition.TitleZh;
-        var subjectEnglish = definition.TitleEn.ToLowerInvariant();
+        var subject = new CanonicalText(definition.TitleZh);
         var clock = CurveEvaluator.FormatClock(diagnostic.TimeMinutes);
         var value = diagnostic.Value is { } applied
             ? definition.IsDiscrete
@@ -931,27 +912,18 @@ public sealed partial class ControlViewModel : ObservableObject
 
         return diagnostic.Result switch
         {
-            CurveScheduleDiagnosticKind.Applied => CurveText(
-                $"已应用{subjectChinese} {value}（{clock}）。",
-                $"Applied {subjectEnglish} {value} at {clock}."),
-            CurveScheduleDiagnosticKind.Unchanged => CurveText(
-                $"输出未变化，跳过写入（{clock}）。",
-                $"Output unchanged; no write was needed ({clock})."),
-            CurveScheduleDiagnosticKind.Disabled => CurveText(
-                "曲线已禁用，未写入。",
-                "The curve is disabled; nothing was written."),
-            CurveScheduleDiagnosticKind.Unsupported => CurveText(
-                "此曲线在当前显示器上不可用，未写入。",
-                "This curve is unavailable on the current display; nothing was written."),
-            CurveScheduleDiagnosticKind.Paused => CurveText(
-                "未选择显示器，曲线调度已暂停。",
-                "No display selected; curve scheduling is paused."),
-            _ => CurveText(
-                $"写入失败：{diagnostic.Detail}",
-                $"Write failed: {diagnostic.Detail}")
+            CurveScheduleDiagnosticKind.Applied => new CanonicalText(
+                "已应用{0} {1}（{2}）。",
+                subject,
+                value,
+                clock),
+            CurveScheduleDiagnosticKind.Unchanged => new CanonicalText(
+                "输出未变化，跳过写入（{0}）。",
+                clock),
+            CurveScheduleDiagnosticKind.Disabled => new CanonicalText("曲线已禁用，未写入。"),
+            CurveScheduleDiagnosticKind.Unsupported => new CanonicalText("此曲线在当前显示器上不可用，未写入。"),
+            CurveScheduleDiagnosticKind.Paused => new CanonicalText("未选择显示器，曲线调度已暂停。"),
+            _ => new CanonicalText("写入失败：{0}", diagnostic.Detail ?? string.Empty)
         };
     }
-
-    private static string CurveText(string chinese, string english) =>
-        LocalizationService.Instance.Language == UiLanguage.Chinese ? chinese : english;
 }

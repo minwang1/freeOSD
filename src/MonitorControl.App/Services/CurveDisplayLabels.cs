@@ -48,9 +48,7 @@ public static class CurveDisplayLabels
 
         if (ColorTemperatureKelvinLabels.TryGetValue(value, out var kelvin)) return kelvin;
 
-        return LocalizationService.Instance.Language == UiLanguage.Chinese
-            ? $"自定义色温 0x{value:X2}"
-            : $"Custom color temperature 0x{value:X2}";
+        return LocalizationService.LocalizeFormat("自定义色温 0x{0}", $"{value:X2}");
     }
 
     /// <summary>

@@ -46,10 +46,10 @@ public sealed partial class CurveAutoViewModel : ObservableObject
     private string _timeZoneText = "Asia/Shanghai";
     private string _morningBlendText = "60";
     private string _eveningBlendText = "90";
-    private string _summaryText = "";
-    private string _statusText = "";
-    private string _validationText = "";
-    private string _locationWarningText = "";
+    private CanonicalText? _summary;
+    private CanonicalText? _status;
+    private CanonicalText? _validation;
+    private CanonicalText? _locationWarning;
 
     /// <summary>Raised when the automatic mode switch is flipped by the user.</summary>
     public event EventHandler? AutoModeChanged;
@@ -111,29 +111,21 @@ public sealed partial class CurveAutoViewModel : ObservableObject
     public string EveningBlendText { get => _eveningBlendText; set => SetRecipeField(ref _eveningBlendText, value); }
 
     /// <summary>What the last generation produced, e.g. "日出 04:46 · 日落 19:47 · 白天 15 小时". </summary>
-    /// <remarks>The owner localizes before assigning, so these three strings are stored and returned
-    /// verbatim; translating them again would only corrupt text that is already localized.</remarks>
-    public string SummaryText { get => _summaryText; set => SetField(ref _summaryText, value ?? string.Empty); }
+    /// <remarks>The owner stores the sentence in its canonical form and this property renders it, so a
+    /// language switch re-renders the line instead of leaving the previous language on screen.</remarks>
+    public string SummaryText => _summary?.Render() ?? string.Empty;
 
     /// <summary>Last generation failure or warning; empty when the curve is exactly what was requested.</summary>
-    public string StatusText { get => _statusText; set => SetField(ref _statusText, value ?? string.Empty); }
+    public string StatusText => _status?.Render() ?? string.Empty;
 
     /// <summary>Why the current text cannot be used; empty when it parses.</summary>
-    public string ValidationText
-    {
-        get => _validationText;
-        set
-        {
-            if (!SetField(ref _validationText, value ?? string.Empty)) return;
-            OnPropertyChanged(nameof(HasValidation));
-        }
-    }
+    public string ValidationText => _validation?.Render() ?? string.Empty;
 
     /// <summary>
     /// True while <see cref="ValidationText"/> carries a message, so the view can hide the label
     /// instead of leaving an empty line. Kept separate because <c>IsVisible</c> cannot bind to a string.
     /// </summary>
-    public bool HasValidation => !string.IsNullOrEmpty(_validationText);
+    public bool HasValidation => _validation is not null && !_validation.IsEmpty;
 
     /// <summary>
     /// Non-blocking hint that the location and the zone probably describe different places.
@@ -142,18 +134,30 @@ public sealed partial class CurveAutoViewModel : ObservableObject
     /// always applied exactly as entered, and the curve is still generated. It exists so a mistaken
     /// pairing is visible while it can still be corrected cheaply.
     /// </summary>
-    public string LocationWarningText
-    {
-        get => _locationWarningText;
-        set
-        {
-            if (!SetField(ref _locationWarningText, value ?? string.Empty)) return;
-            OnPropertyChanged(nameof(HasLocationWarning));
-        }
-    }
+    public string LocationWarningText => _locationWarning?.Render() ?? string.Empty;
 
     /// <summary>True while <see cref="LocationWarningText"/> carries a message.</summary>
-    public bool HasLocationWarning => !string.IsNullOrEmpty(_locationWarningText);
+    public bool HasLocationWarning => _locationWarning is not null && !_locationWarning.IsEmpty;
+
+    /// <summary>Stores the generation summary in its canonical form.</summary>
+    internal void SetSummary(CanonicalText? text) => SetField(ref _summary, text, nameof(SummaryText));
+
+    /// <summary>Stores the last status line in its canonical form.</summary>
+    internal void SetStatus(CanonicalText? text) => SetField(ref _status, text, nameof(StatusText));
+
+    /// <summary>Stores the validation message in its canonical form.</summary>
+    internal void SetValidation(CanonicalText? text)
+    {
+        if (!SetField(ref _validation, text, nameof(ValidationText))) return;
+        OnPropertyChanged(nameof(HasValidation));
+    }
+
+    /// <summary>Stores the location hint in its canonical form.</summary>
+    internal void SetLocationWarning(CanonicalText? text)
+    {
+        if (!SetField(ref _locationWarning, text, nameof(LocationWarningText))) return;
+        OnPropertyChanged(nameof(HasLocationWarning));
+    }
 
     public ICommand RegenerateCommand { get; }
 
@@ -197,59 +201,50 @@ public sealed partial class CurveAutoViewModel : ObservableObject
         }
 
         OnPropertyChanged(string.Empty);
-        ValidationText = "";
-        LocationWarningText = "";
+        SetValidation(null);
+        SetLocationWarning(null);
     }
 
     /// <summary>
     /// Validates every field and returns the recipe, or the first problem the user has to fix.
     /// Text that only fails while it is being typed is reported once the user asks for a generation.
     /// </summary>
-    public bool TryBuildRecipe(out CurveAutoSettings recipe, out string error)
+    public bool TryBuildRecipe(out CurveAutoSettings recipe, out CanonicalText? error)
     {
         recipe = new CurveAutoSettings();
-        error = string.Empty;
+        error = null;
 
         if (!TryReadDouble(_latitudeText, MinLatitude, MaxLatitude, out var latitude))
         {
-            error = Localize2(
-                $"纬度必须是 -90 与 90 之间的数字。",
-                "Latitude must be a number between -90 and 90.");
+            error = new CanonicalText("纬度必须是 -90 与 90 之间的数字。");
             return false;
         }
 
         if (!TryReadDouble(_longitudeText, MinLongitude, MaxLongitude, out var longitude))
         {
-            error = Localize2(
-                $"经度必须是 -180 与 180 之间的数字。",
-                "Longitude must be a number between -180 and 180.");
+            error = new CanonicalText("经度必须是 -180 与 180 之间的数字。");
             return false;
         }
 
         if (!CurveTimeZone.TryResolve(_timeZoneText, out var timeZone))
         {
-            error = Localize2(
-                $"无法识别时区“{_timeZoneText}”，请使用 IANA 名称，例如 Asia/Shanghai。",
-                $"Unrecognized time zone \"{_timeZoneText}\"; use an IANA name such as Asia/Shanghai.");
+            error = new CanonicalText(
+                "无法识别时区“{0}”，请使用 IANA 名称，例如 Asia/Shanghai。",
+                _timeZoneText);
             return false;
         }
 
         // The blend limits are formatted from the constants rather than typed out: the builder clamps
         // with the same numbers, so a message written by hand would start lying the moment one side moves.
-        var blendRangeText = $"{FormatDouble(MinBlendMinutes)} 与 {FormatDouble(MaxBlendMinutes)}";
         if (!TryReadDouble(_morningBlendText, MinBlendMinutes, MaxBlendMinutes, out var morningBlend))
         {
-            error = Localize2(
-                $"日出过渡必须是 {blendRangeText} 之间的分钟数。",
-                $"The sunrise blend must be between {FormatDouble(MinBlendMinutes)} and {FormatDouble(MaxBlendMinutes)} minutes.");
+            error = new CanonicalText("日出过渡必须是 {0} 之间的分钟数。", BlendRangeText());
             return false;
         }
 
         if (!TryReadDouble(_eveningBlendText, MinBlendMinutes, MaxBlendMinutes, out var eveningBlend))
         {
-            error = Localize2(
-                $"日落过渡必须是 {blendRangeText} 之间的分钟数。",
-                $"The sunset blend must be between {FormatDouble(MinBlendMinutes)} and {FormatDouble(MaxBlendMinutes)} minutes.");
+            error = new CanonicalText("日落过渡必须是 {0} 之间的分钟数。", BlendRangeText());
             return false;
         }
 
@@ -282,7 +277,7 @@ public sealed partial class CurveAutoViewModel : ObservableObject
             recipe = channel.Definition.WithNightValue(recipe, night);
         }
 
-        error = string.Empty;
+        error = null;
         return true;
     }
 
@@ -313,6 +308,13 @@ public sealed partial class CurveAutoViewModel : ObservableObject
     private static string FormatDouble(double value) =>
         Math.Round(value, 2, MidpointRounding.AwayFromZero).ToString("0.##", CultureInfo.InvariantCulture);
 
-    private static string Localize2(string chinese, string english) =>
-        LocalizationService.Instance.Language == UiLanguage.Chinese ? chinese : english;
+    /// <summary>
+    /// The allowed blend range as one canonical phrase. The pack owns the word that joins the two
+    /// numbers, so the sentence around it stays a single template key.
+    /// </summary>
+    private static CanonicalText BlendRangeText() => new(
+        "{0} 与 {1}",
+        FormatDouble(MinBlendMinutes),
+        FormatDouble(MaxBlendMinutes));
+
 }

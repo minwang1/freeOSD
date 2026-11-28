@@ -1,6 +1,7 @@
 using System;
 using System.IO;
 using System.Text.Json;
+using MonitorControl.App.Localization;
 
 namespace MonitorControl.App.Services;
 
@@ -22,6 +23,7 @@ public enum AccentColor
 public enum UiLanguage
 {
     Chinese,
+    TraditionalChinese,
     English
 }
 
@@ -50,9 +52,10 @@ public sealed class AppearanceSettingsStore
             var accent = TryReadEnum(root, "Accent", out AccentColor parsedAccent)
                 ? parsedAccent
                 : AccentColor.SoftBlue;
-            var language = TryReadEnum(root, "Language", out UiLanguage parsedLanguage)
-                ? parsedLanguage
-                : UiLanguage.Chinese;
+            var language = root.TryGetProperty("Language", out var languageElement)
+                && languageElement.ValueKind == JsonValueKind.String
+                ? LanguageCodes.FromCode(languageElement.GetString())
+                : LanguageCatalog.Fallback.Id;
             return new AppearanceSettings(mode, accent, language);
         }
         catch (IOException)
@@ -77,7 +80,7 @@ public sealed class AppearanceSettingsStore
         {
             Mode = settings.Mode.ToString(),
             Accent = settings.Accent.ToString(),
-            Language = settings.Language.ToString()
+            Language = LanguageCodes.ToCode(settings.Language)
         }));
         File.Move(temporaryPath, _path, overwrite: true);
     }

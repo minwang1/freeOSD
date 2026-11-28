@@ -10,6 +10,7 @@ using Avalonia.Controls;
 using Avalonia.Media;
 using Avalonia.Platform;
 using MonitorControl.App.Diagnostics;
+using MonitorControl.App.Localization;
 using MonitorControl.App.Services;
 using MonitorControl.App.ViewModels;
 using MonitorControl.Core.Abstractions;
@@ -47,7 +48,27 @@ public partial class App : Application
         _accentColor = appearanceSettings.Accent;
         _language = appearanceSettings.Language;
         LocalizationService.SetLanguage(_language);
+#if DEBUG
+        LogLocalizationCatalog();
+#endif
     }
+
+#if DEBUG
+    /// <summary>
+    /// DEBUG-only startup line recording which catalog was loaded. It deliberately makes no
+    /// completeness claim: a key a pack does not list in <c>Texts</c> may still be translated by
+    /// that pack's <c>Fragments</c> table, so "missing from Texts" is not a defect. A template with
+    /// the wrong placeholders surfaces as a <see cref="FormatException"/> from
+    /// <c>LocalizationService.LocalizeFormat</c>, with the key in the message.
+    /// </summary>
+    private static void LogLocalizationCatalog()
+    {
+        DiagnosticLog.Write(
+            "INFO",
+            "localization.catalog.ready",
+            $"packs={LanguageCatalog.All.Count}; keys={LanguageCatalog.UnionKeys.Count}");
+    }
+#endif
 
     public override void OnFrameworkInitializationCompleted()
     {

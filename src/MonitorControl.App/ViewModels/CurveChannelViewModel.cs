@@ -4,6 +4,7 @@ using System.Globalization;
 using System.Windows.Input;
 using MonitorControl.Core.Models;
 using MonitorControl.Core.Services;
+using MonitorControl.App.Services;
 
 namespace MonitorControl.App.ViewModels;
 
@@ -189,17 +190,26 @@ public sealed partial class CurveChannelViewModel : ObservableObject
         Math.Round(value, 2, MidpointRounding.AwayFromZero).ToString("0.##", System.Globalization.CultureInfo.InvariantCulture);
 
     /// <summary>Why the day field cannot be used, in the user's language.</summary>
-    public string DescribeDayRangeError() => DescribeRangeError(DayLabel);
+    public CanonicalText DescribeDayRangeError() => DescribeRangeError(DayLabelText);
 
     /// <summary>Why the night field cannot be used, in the user's language.</summary>
-    public string DescribeNightRangeError() => DescribeRangeError(NightLabel);
+    public CanonicalText DescribeNightRangeError() => DescribeRangeError(NightLabelText);
 
-    private string DescribeRangeError(string label) => Localize2(
-        $"{label}必须是 {FormatRecipeValue(RecipeMinimum)} 到 {FormatRecipeValue(RecipeMaximum)} {Unit} 之间的数值。",
-        $"{label} must be between {FormatRecipeValue(RecipeMinimum)} and {FormatRecipeValue(RecipeMaximum)} {Unit}.");
+    /// <summary>Day field label in canonical form, so a stored message can be re-rendered.</summary>
+    private CanonicalText DayLabelText => new("{0}{1}", new CanonicalText("白天"), TitleText);
 
-    private static string Localize2(string chinese, string english) =>
-        Services.LocalizationService.Instance.Language == Services.UiLanguage.Chinese ? chinese : english;
+    /// <summary>Night field label in canonical form, so a stored message can be re-rendered.</summary>
+    private CanonicalText NightLabelText => new("{0}{1}", new CanonicalText("夜间"), TitleText);
+
+    /// <summary>The channel title in canonical form.</summary>
+    private CanonicalText TitleText => new(Definition.TitleZh);
+
+    private CanonicalText DescribeRangeError(CanonicalText label) => new(
+        "{0}必须是 {1} 到 {2} {3} 之间的数值。",
+        label,
+        FormatRecipeValue(RecipeMinimum),
+        FormatRecipeValue(RecipeMaximum),
+        Unit);
 
     private void SetRecipeField(ref string field, string? value, string propertyName)
     {
