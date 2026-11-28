@@ -14,6 +14,8 @@ public static class LanguageCodes
     public const string SimplifiedChinese = "zh-Hans";
     public const string TraditionalChinese = "zh-Hant";
     public const string English = "en";
+    public const string Spanish = "es";
+    public const string Japanese = "ja";
 
     /// <summary>Maps an enum value to its persisted code.</summary>
     public static string ToCode(UiLanguage language) => LanguageCatalog.Get(language).Code;

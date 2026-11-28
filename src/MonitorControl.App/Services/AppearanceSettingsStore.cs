@@ -24,7 +24,9 @@ public enum UiLanguage
 {
     Chinese,
     TraditionalChinese,
-    English
+    English,
+    Spanish,
+    Japanese
 }
 
 public sealed record AppearanceSettings(AppearanceMode Mode, AccentColor Accent, UiLanguage Language = UiLanguage.Chinese);

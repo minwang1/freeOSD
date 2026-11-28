@@ -15,7 +15,9 @@ public static class LanguageCatalog
     [
         SimplifiedChinesePack.Create(),
         TraditionalChinesePack.Create(),
-        EnglishPack.Create()
+        EnglishPack.Create(),
+        SpanishPack.Create(),
+        JapanesePack.Create()
     ];
 
     /// <summary>Shipped languages, in picker order.</summary>
