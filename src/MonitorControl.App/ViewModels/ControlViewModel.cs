@@ -24,6 +24,7 @@ public sealed partial class ControlViewModel : ObservableObject
 
     private readonly IMonitorBackend _backend;
     private readonly IPlatformDisplaySettingsBackend? _displaySettingsBackend;
+    private readonly IMonitorLayoutProvider? _layoutProvider;
     private readonly RefreshRateTrialCoordinator? _refreshRateTrialCoordinator;
     private readonly ProfileStore _profileStore;
     private readonly ICurveSettingsStore _curveStore;
@@ -35,6 +36,11 @@ public sealed partial class ControlViewModel : ObservableObject
     private readonly SemaphoreSlim _automationApplyGate = new(1, 1);
     private readonly SemaphoreSlim _displayModeApplyGate = new(1, 1);
     private MonitorDescriptor? _selectedMonitor;
+    // The picker label callback runs for every item and on every render, so only the first
+    // occurrence of a label state is logged; the cap keeps a long session from growing the
+    // dedupe table without limit (a renumbering adds new keys).
+    private readonly HashSet<string> _loggedPickerLabels = new(StringComparer.Ordinal);
+    private const int MaxLoggedPickerLabels = 64;
     private bool _isLoading;
     private bool _isScanning;
     private bool _isRefreshing;
@@ -107,10 +113,12 @@ public sealed partial class ControlViewModel : ObservableObject
         IForegroundApplicationMonitor? foregroundApplicationMonitor = null,
         AutomationRuleStore? automationRuleStore = null,
         IInstalledApplicationCatalog? installedApplicationCatalog = null,
-        IDisplayColorProfileService? displayColorProfileService = null)
+        IDisplayColorProfileService? displayColorProfileService = null,
+        IMonitorLayoutProvider? layoutProvider = null)
     {
         _backend = backend ?? throw new ArgumentNullException(nameof(backend));
         _displaySettingsBackend = displaySettingsBackend;
+        _layoutProvider = layoutProvider;
         _refreshRateTrialCoordinator = refreshRateTrialCoordinator;
         _profileStore = profileStore ?? new ProfileStore();
         _curveStore = curveStore ?? new CurveSettingsStore();
@@ -125,6 +133,7 @@ public sealed partial class ControlViewModel : ObservableObject
             _refreshRateTrialCoordinator.StateChanged += OnRefreshRateTrialStateChanged;
         }
         RescanCommand = new AsyncCommand(RescanAsync, () => !IsScanning);
+        IdentifyDisplaysCommand = new AsyncCommand(IdentifyDisplaysAsync, () => CanIdentifyDisplays);
         ApplyRefreshRateCommand = new AsyncCommand(ApplyRefreshRateAsync, CanApplyRefreshRate);
         ApplyResolutionCommand = new AsyncCommand(ApplyResolutionAsync, CanApplyResolution);
         RetryRefreshRateRestoreCommand = new AsyncCommand(RetryRefreshRateRestoreAsync,
@@ -161,6 +170,16 @@ public sealed partial class ControlViewModel : ObservableObject
     }
 
     public ObservableCollection<MonitorDescriptor> Monitors { get; } = [];
+    private IReadOnlyList<NumberedMonitor> _numbering = [];
+    /// <summary>
+    /// Transient identification numbers for the current discovery, computed from the desktop
+    /// layout. Empty when the platform cannot report positions; the picker then shows plain names.
+    /// </summary>
+    public IReadOnlyList<NumberedMonitor> Numbering => _numbering;
+    public ICommand IdentifyDisplaysCommand { get; }
+    public bool CanIdentifyDisplays => _numbering.Count > 0;
+    /// <summary>Set by the owning window to show the identify overlay on every display.</summary>
+    public Func<IReadOnlyList<NumberedMonitor>, Task>? ShowIdentifyOverlayAsync { get; set; }
     public ObservableCollection<VcpControlViewModel> ContinuousControls { get; } = [];
     public ObservableCollection<VcpControlViewModel> DiscreteControls { get; } = [];
     public ICommand RescanCommand { get; }
@@ -586,7 +605,7 @@ public sealed partial class ControlViewModel : ObservableObject
             {
                 _ = LoadSelectedMonitorWithFlushAsync(value);
             }
-            else if (value is null)
+            else if (!_settingSelectionInternally && value is null)
             {
                 _ = UnselectMonitorAndClearCurvesAsync();
             }
@@ -660,6 +679,60 @@ public sealed partial class ControlViewModel : ObservableObject
 
     public Task InitializeAsync() => RescanAsync();
 
+    /// <summary>
+    /// Picker label: the transient number followed by the real model ("显示器 1 · DELL U2415").
+    /// Model is the Windows friendly name or the EDID name; Name stays the DXVA2 description and
+    /// is the last resort. A placeholder such as "Generic PnP Monitor" is never shown as a model.
+    /// </summary>
+    public string GetMonitorLabel(MonitorDescriptor monitor)
+    {
+        ArgumentNullException.ThrowIfNull(monitor);
+        var model = MonitorModelName.Resolve(monitor.Model);
+        var text = model ?? monitor.Name;
+        var hasNumber = MonitorNumbering.TryGetNumber(_numbering, monitor.Id, out var number);
+        var label = hasNumber ? LocalizationService.LocalizeFormat("显示器 {0} · {1}", number, text) : text;
+        var logKey = $"{monitor.ConnectionDescription}|{number}|{model ?? "<fallback>"}|{label}";
+        if (_loggedPickerLabels.Count >= MaxLoggedPickerLabels) _loggedPickerLabels.Clear();
+        if (_loggedPickerLabels.Add(logKey))
+        {
+            DiagnosticLog.Write("INFO", "monitor.picker.label", $"display={monitor.ConnectionDescription ?? "<unknown>"}; hasNumber={hasNumber}; model={model ?? "<none>"}; source={(model is null ? "description" : "resolved-model")}; label={label}");
+        }
+
+        return label;
+    }
+
+    private Task IdentifyDisplaysAsync()
+    {
+        if (_numbering.Count == 0 || ShowIdentifyOverlayAsync is not { } show) return Task.CompletedTask;
+        return show(_numbering);
+    }
+
+    /// <summary>
+    /// Rebuilds the numbering from the platform layout. A provider that cannot answer leaves the
+    /// numbering empty instead of failing the scan: discovery and control keep working, only the
+    /// numbers and the identify overlay are unavailable.
+    /// </summary>
+    private async Task RefreshNumberingAsync()
+    {
+        IReadOnlyList<NumberedMonitor> numbering = [];
+        if (_layoutProvider is not null)
+        {
+            try
+            {
+                numbering = MonitorNumbering.Create(await _layoutProvider.GetPlacementsAsync());
+            }
+            catch (Exception exception)
+            {
+                DiagnosticLog.Write("WARN", "monitor.numbering.unavailable", $"error={exception.Message}");
+            }
+        }
+
+        _numbering = numbering;
+        OnPropertyChanged(nameof(Numbering));
+        OnPropertyChanged(nameof(CanIdentifyDisplays));
+        if (IdentifyDisplaysCommand is AsyncCommand command) command.RaiseCanExecuteChanged();
+    }
+
     private async Task RescanAsync()
     {
         if (IsScanning) return;
@@ -683,17 +756,27 @@ public sealed partial class ControlViewModel : ObservableObject
                 _deviceGate.Release();
             }
 
+            await RefreshNumberingAsync();
+
             var previousId = SelectedMonitor?.Id;
             // Keep the last usable monitor list visible until discovery succeeds.
             var discoveredIds = discovered.Select(monitor => monitor.Id).ToHashSet();
-            for (var index = Monitors.Count - 1; index >= 0; index--)
-                if (!discoveredIds.Contains(Monitors[index].Id)) Monitors.RemoveAt(index);
-            foreach (var monitor in discovered)
-                if (!Monitors.Any(existing => existing.Id == monitor.Id)) Monitors.Add(monitor);
+            _settingSelectionInternally = true;
+            try
+            {
+                for (var index = Monitors.Count - 1; index >= 0; index--)
+                    if (!discoveredIds.Contains(Monitors[index].Id)) Monitors.RemoveAt(index);
+                // A later scan can resolve metadata the first one could not (the EDID name, the
+                // friendly name), so refresh existing entries rather than retaining stale labels.
+                MergeDiscoveredMonitors(discovered);
+            }
+            finally
+            {
+                _settingSelectionInternally = false;
+            }
             OnPropertyChanged(nameof(HasNoMonitors));
 
-            // Reuse the selected descriptor instance when it remains present. Clearing and
-            // rebuilding this collection briefly resets ComboBox.SelectedItem to null.
+            // Preserve selection by stable ID even though the descriptor instance may be refreshed.
             var selected = Monitors.FirstOrDefault(monitor => monitor.Id == previousId)
                 ?? Monitors.FirstOrDefault();
 
@@ -879,6 +962,11 @@ public sealed partial class ControlViewModel : ObservableObject
             return;
         }
 
+        // 能力字符串已经在手，用它补齐型号不需要再做一次 DDC/CI 事务；已有的真实
+        // Windows/EDID 型号优先，占位符（Generic PnP Monitor）不会覆盖 DDC 型号。
+        // 放在提前返回之前，能力列表为空但响应里带 model(...) 时同样能命名。
+        ApplyCapabilityModel(monitor, capabilities.RawCapabilities);
+
         if (capabilityListEmpty && ContinuousControls.Any(control => control.MonitorId == monitor.Id))
         {
             DiagnosticLog.Write("WARN", "control.capabilities.empty_preserved",
@@ -896,6 +984,88 @@ public sealed partial class ControlViewModel : ObservableObject
         // 在控制列表填充后初始化曲线，使用本次 MonitorCapabilities 与当前 VCP 控件读值。
         // capabilities 为空且无旧控件时，InitializeCurvesAsync 会将曲线范围标记为 unsupported。
         await InitializeCurvesAsync(monitor, capabilities, loadVersion);
+    }
+
+    /// <summary>
+    /// Fills the model from the DDC/CI capability response when Windows/EDID could not name the
+    /// monitor, and refreshes the picker entry in place. The descriptor is replaced (records are
+    /// immutable) but the monitor is not reloaded: the selected item is updated through the
+    /// backing field, so no second capability read is started.
+    /// </summary>
+    private void ApplyCapabilityModel(MonitorDescriptor monitor, string? rawCapabilities)
+    {
+        if (MonitorModelName.Resolve(monitor.Model) is not null) return;
+        if (!MonitorCapabilityModel.TryRead(rawCapabilities, out var capabilityModel)) return;
+
+        var resolved = MonitorModelName.Resolve(capabilityModel);
+        if (resolved is null) return;
+
+        var updated = monitor with { Model = resolved };
+        DiagnosticLog.Write("INFO", "monitor.model.resolved", $"monitor={monitor.Id.Value}; source=ddc-capabilities; model={resolved}");
+        ReplaceMonitorDescriptor(updated);
+        RebuildAndPublishSnapshot();
+    }
+
+    /// <summary>
+    /// Swaps a descriptor in the picker collection without reloading the monitor. The selected
+    /// item is written to the backing field first, so a selection change caused by the collection
+    /// update is a no-op; the internal-selection guard absorbs any re-entrant setter call.
+    /// </summary>
+    private void ReplaceMonitorDescriptor(MonitorDescriptor updated)
+    {
+        var index = IndexOfMonitor(updated.Id);
+        if (index < 0 || Monitors[index].Model == updated.Model) return;
+
+        var wasSelected = SelectedMonitor?.Id == updated.Id;
+        _settingSelectionInternally = true;
+        try
+        {
+            if (wasSelected) _selectedMonitor = updated;
+            Monitors[index] = updated;
+        }
+        finally
+        {
+            _settingSelectionInternally = false;
+        }
+
+        if (!wasSelected) return;
+
+        // The collection change may have cleared the ComboBox selection; restore it in place.
+        if (!ReferenceEquals(_selectedMonitor, updated)) _selectedMonitor = updated;
+        OnPropertyChanged(nameof(SelectedMonitor));
+    }
+
+    private int IndexOfMonitor(MonitorId id)
+    {
+        for (var index = 0; index < Monitors.Count; index++)
+        {
+            if (Monitors[index].Id == id) return index;
+        }
+
+        return -1;
+    }
+
+    /// <summary>Refreshes current picker entries from the newest discovered metadata without changing IDs.</summary>
+    private void MergeDiscoveredMonitors(IReadOnlyList<MonitorDescriptor> discovered)
+    {
+        foreach (var monitor in discovered)
+        {
+            var index = IndexOfMonitor(monitor.Id);
+            if (index < 0)
+            {
+                Monitors.Add(monitor);
+                continue;
+            }
+
+            var existing = Monitors[index];
+            if (existing.Model != monitor.Model || existing.Name != monitor.Name)
+            {
+                DiagnosticLog.Write("INFO", "monitor.descriptor.refreshed",
+                    $"display={monitor.ConnectionDescription ?? "<unknown>"}; oldModel={existing.Model ?? "<none>"}; newModel={monitor.Model ?? "<none>"}; oldDescription={existing.Name}; newDescription={monitor.Name}");
+            }
+
+            if (!ReferenceEquals(existing, monitor)) Monitors[index] = monitor;
+        }
     }
 
     private async Task LoadRefreshRateModesAsync(MonitorDescriptor monitor, long loadVersion)

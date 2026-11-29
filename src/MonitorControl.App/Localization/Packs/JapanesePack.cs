@@ -32,6 +32,8 @@ internal static class JapanesePack
             ["Nav.Settings"] = "⚙  設定",
             ["Header.Monitor"] = "ディスプレイ",
             ["Header.Rescan"] = "⟳ 再スキャン",
+            ["识别显示器"] = "ディスプレイを識別",
+            ["显示器 {0} · {1}"] = "ディスプレイ {0} · {1}",
             ["Page.Control"] = "コントロール",
             ["Page.ControlDescription"] = "ディスプレイの表示、色、入力ソースを調整します。このデバイスが対応すると宣言したコントロールのみを表示します。",
             ["Page.Curves"] = "1 日の明るさ・コントラスト・色温度曲線",

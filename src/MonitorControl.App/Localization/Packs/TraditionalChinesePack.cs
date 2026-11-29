@@ -32,6 +32,8 @@ internal static class TraditionalChinesePack
         ["Nav.Settings"] = "⚙  設定",
         ["Header.Monitor"] = "顯示器",
         ["Header.Rescan"] = "⟳ 重新掃描",
+        ["识别显示器"] = "識別顯示器",
+        ["显示器 {0} · {1}"] = "顯示器 {0} · {1}",
         ["Page.Control"] = "控制",
         ["Page.ControlDescription"] = "調整顯示器畫面、色彩與輸入源。只顯示目前裝置宣告支援的控制。",
         ["Page.Curves"] = "每日亮度/對比度/色溫曲線",

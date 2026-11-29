@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.ComponentModel;
 using System.IO;
 using System.Linq;
 using System.Threading.Tasks;
@@ -15,6 +16,7 @@ using Avalonia.Platform.Storage;
 using MonitorControl.Core.Services;
 using MonitorControl.Core.Models;
 using MonitorControl.App.Controls;
+using MonitorControl.App.Diagnostics;
 using MonitorControl.App.Localization;
 using MonitorControl.App.ViewModels;
 using MonitorControl.App.Services;
@@ -27,6 +29,13 @@ public partial class MainWindow : Window
 {
     private readonly ControlViewModel? _viewModel;
     private readonly WindowSettingsStore _windowSettingsStore = new();
+    // Diagnostic dedupe: the picker label callbacks run for every item and on every selection
+    // change, so only the first occurrence of a binding/label state is written to the log.
+    private readonly HashSet<string> _loggedPickerStates = new(StringComparer.Ordinal);
+    private const int MaxLoggedPickerStates = 64;
+    // Temporary full-screen number windows; closed with the main window so a shutdown or a crash
+    // path that ends the window never leaves an overlay behind.
+    private readonly DisplayIdentifyOverlay _identifyOverlay = new();
     // Built per call (not cached) because the labels must follow the current language; a static
     // initializer would freeze them in whatever language was active when the type was first used.
     private static AppearanceOption[] CreateAppearanceOptions() =>
@@ -69,8 +78,8 @@ public partial class MainWindow : Window
     {
         InitializeComponent();
         Icon = new WindowIcon(AssetLoader.Open(new Uri("avares://freeOSD/Assets/freeosd-logo.ico")));
-        ConfigureArcPickerTextSelectors();
         _viewModel = viewModel ?? throw new ArgumentNullException(nameof(viewModel));
+        ConfigureArcPickerTextSelectors();
         _viewModel.ConfirmInputSourceAsync = ConfirmInputSourceAsync;
         _viewModel.ConfirmDisplayModeTrialAsync = ConfirmDisplayModeTrialAsync;
         _viewModel.AddAutomationRuleDialogAsync = AddAutomationRuleDialogAsync;
@@ -81,6 +90,8 @@ public partial class MainWindow : Window
         _viewModel.ConfirmDiscardProfileEditsAsync = ConfirmDiscardProfileEditsAsync;
         _viewModel.ConfirmProfileDeletionAsync = ConfirmProfileDeletionAsync;
         _viewModel.ConfirmCurveFileResetAsync = ConfirmCurveFileResetAsync;
+        _viewModel.ShowIdentifyOverlayAsync = ShowIdentifyOverlayAsync;
+        _viewModel.PropertyChanged += OnViewModelPropertyChanged;
         DataContext = _viewModel;
         ConfigureAppearancePickers(appearanceMode, accentColor, language);
         if (this.FindControl<TextBlock>("VersionText") is { } versionText)
@@ -196,7 +207,14 @@ public partial class MainWindow : Window
     private void ConfigureArcPickerTextSelectors()
     {
         if (this.FindControl<TKCode.Arc.Combobox>("MonitorPicker") is { } monitorPicker)
-            monitorPicker.TextSelector = static item => (item as MonitorDescriptor)?.Name;
+            AttachMonitorPickerLabel(monitorPicker);
+        else
+            // A missing name silently disables both the selected text and the dropdown label;
+            // record it once so the next log proves whether the picker was found.
+            LogPickerState(
+                "binding|missing",
+                "monitor.picker.binding",
+                "picker=MonitorPicker; found=False; textSelector=False; itemTemplate=False");
         if (this.FindControl<TKCode.Arc.Combobox>("InputSourcePicker") is { } inputPicker)
             inputPicker.TextSelector = static item => (item as VcpValueOption)?.LocalizedLabel;
         if (this.FindControl<TKCode.Arc.Combobox>("ResolutionPicker") is { } resolutionPicker)
@@ -220,6 +238,70 @@ public partial class MainWindow : Window
             greenSlider.ValueFormatter = static value => $"{value:0}%";
         if (this.FindControl<TKCode.Arc.Slider>("BlueRgbSlider") is { } blueSlider)
             blueSlider.ValueFormatter = static value => $"{value:0}%";
+    }
+
+    /// <summary>
+    /// The label carries the transient identify number ("N · model"), so it is produced by the view
+    /// model instead of a compiled binding; the selected text and the dropdown rows share it, which
+    /// keeps the two identical. Re-applied when the numbering changes.
+    /// </summary>
+    private void AttachMonitorPickerLabel(TKCode.Arc.Combobox monitorPicker)
+    {
+        monitorPicker.TextSelector = item => DescribeMonitor(item as MonitorDescriptor, "selected-text");
+        monitorPicker.ItemTemplate = new FuncDataTemplate<MonitorDescriptor>(
+            (monitor, _) => new TextBlock { Text = DescribeMonitor(monitor, "dropdown-item") });
+
+        // One line per distinct binding state (items/selection/model). This is written from the
+        // attach path, not from a render callback, so it cannot spam per frame.
+        var selected = monitorPicker.SelectedItem as MonitorDescriptor;
+        var selectedModel = selected is null ? "<none>" : MonitorModelName.Resolve(selected.Model) ?? "<none>";
+        var state = $"found=True; textSelector={monitorPicker.TextSelector is not null}; itemTemplate={monitorPicker.ItemTemplate is not null}; items={monitorPicker.ItemCount}; selected={(selected is null ? "<none>" : "present")}; selectedModel={selectedModel}";
+        LogPickerState($"binding|{state}", "monitor.picker.binding", $"picker=MonitorPicker; {state}");
+    }
+
+    private string DescribeMonitor(MonitorDescriptor? monitor, string source)
+    {
+        if (monitor is null) return string.Empty;
+
+        var label = _viewModel?.GetMonitorLabel(monitor)
+            ?? (MonitorModelName.Resolve(monitor.Model) ?? monitor.Name);
+        var model = MonitorModelName.Resolve(monitor.Model);
+        var state = $"source={source}; display={monitor.ConnectionDescription ?? "<unknown>"}; model={model ?? "<none>"}; label={label}";
+        LogPickerState(
+            $"rendered|{source}|{monitor.ConnectionDescription}|{label}",
+            "monitor.picker.rendered",
+            state);
+        return label;
+    }
+
+    /// <summary>
+    /// Writes one diagnostic line per distinct key. The picker callbacks run for every item and on
+    /// every selection change, so this is the guard against per-render log spam; the bounded set
+    /// also keeps a long session from growing the dedupe table without limit.
+    /// </summary>
+    private void LogPickerState(string key, string eventName, string details)
+    {
+        if (_loggedPickerStates.Contains(key)) return;
+        if (_loggedPickerStates.Count >= MaxLoggedPickerStates) _loggedPickerStates.Clear();
+        _loggedPickerStates.Add(key);
+        DiagnosticLog.Write("INFO", eventName, details);
+    }
+
+    private void OnViewModelPropertyChanged(object? sender, PropertyChangedEventArgs change)
+    {
+        if (change.PropertyName != nameof(ControlViewModel.Numbering)) return;
+        if (this.FindControl<TKCode.Arc.Combobox>("MonitorPicker") is { } monitorPicker)
+            AttachMonitorPickerLabel(monitorPicker);
+    }
+
+    /// <summary>
+    /// Shows the identify numbers on every display. The overlay is owned by this window and is
+    /// closed with it, so a shutdown never leaves a borderless window on screen.
+    /// </summary>
+    private Task ShowIdentifyOverlayAsync(IReadOnlyList<NumberedMonitor> numbering)
+    {
+        _identifyOverlay.Show(numbering);
+        return Task.CompletedTask;
     }
 
     private async Task<string?> PickDisplayColorProfileFileAsync()
@@ -460,8 +542,10 @@ public partial class MainWindow : Window
 
     private void OnClosed(object? sender, EventArgs eventArgs)
     {
+        _identifyOverlay.Close();
         if (_viewModel is not null)
         {
+            _viewModel.ShowIdentifyOverlayAsync = null;
             _viewModel.ConfirmInputSourceAsync = null;
             _viewModel.ConfirmDisplayModeTrialAsync = null;
             _viewModel.AddAutomationRuleDialogAsync = null;

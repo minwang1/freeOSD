@@ -19,6 +19,8 @@ internal static class SimplifiedChinesePack
         ["Nav.Settings"] = "⚙  设置",
         ["Header.Monitor"] = "显示器",
         ["Header.Rescan"] = "⟳ 重新扫描",
+        ["识别显示器"] = "识别显示器",
+        ["显示器 {0} · {1}"] = "显示器 {0} · {1}",
         ["Page.Control"] = "控制",
         ["Page.ControlDescription"] = "调节显示器画面、色彩与输入源。只显示当前设备声明支持的控制。",
         ["Page.Curves"] = "每日亮度/对比度/色温曲线",

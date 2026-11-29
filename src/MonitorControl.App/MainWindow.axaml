@@ -96,24 +96,22 @@
     <Grid RowDefinitions="Auto,*,Auto" Background="{arc:ArcDesignTokenResource Background}">
         <Border Grid.Row="0" Background="{arc:ArcDesignTokenResource Surface}" Padding="20,14" BorderBrush="{arc:ArcDesignTokenResource BorderSubtle}" BorderThickness="0,0,0,1"
                 IsEnabled="{Binding IsUiInteractionEnabled}">
-            <Grid ColumnDefinitions="*,Auto,Auto,Auto" RowDefinitions="Auto,Auto" ColumnSpacing="14" RowSpacing="4">
+            <Grid ColumnDefinitions="*,Auto,Auto,Auto,Auto" RowDefinitions="Auto,Auto" ColumnSpacing="14" RowSpacing="4">
                 <TextBlock Grid.RowSpan="2" Text="freeOSD" FontSize="{arc:ArcDesignTokenResource TypeXL}" FontWeight="SemiBold" VerticalAlignment="Center" />
                 <TextBlock Grid.Column="1" Text="{loc:Loc Header.Monitor}" Foreground="{arc:ArcDesignTokenResource TextSecondary}" FontSize="{arc:ArcDesignTokenResource TypeXS}" />
-                <arc:Combobox Grid.Row="1" Grid.Column="1" MinWidth="240" Classes="field-picker"
+                <!-- 选择器行文本与下拉项都由 MainWindow 代码设置（编号 + 型号），因此这里不再声明 ItemTemplate。
+                     x:Name 必须保留：ConfigureArcPickerTextSelectors 通过它附加 TextSelector/ItemTemplate。 -->
+                <arc:Combobox x:Name="MonitorPicker" Grid.Row="1" Grid.Column="1" MinWidth="240" Classes="field-picker"
                           ItemsSource="{Binding Monitors}"
                           SelectedItem="{Binding SelectedMonitor, Mode=TwoWay}"
-                          IsEnabled="{Binding CanChangeMonitorSelection}">
-                    <arc:Combobox.ItemTemplate>
-                        <DataTemplate x:DataType="core:MonitorDescriptor">
-                            <TextBlock Text="{Binding Name}" />
-                        </DataTemplate>
-                    </arc:Combobox.ItemTemplate>
-                </arc:Combobox>
+                          IsEnabled="{Binding CanChangeMonitorSelection}" />
                 <StackPanel Grid.Row="1" Grid.Column="2" Orientation="Horizontal" Spacing="7" VerticalAlignment="Center">
                     <Ellipse Width="8" Height="8" Fill="{arc:ArcDesignTokenResource AccentStrong}" VerticalAlignment="Center" IsVisible="{Binding IsConnected}" />
                     <TextBlock Text="{Binding ConnectionStatus}" VerticalAlignment="Center" Foreground="{arc:ArcDesignTokenResource TextSecondary}" />
                 </StackPanel>
-                <arc:Button Grid.Row="1" Grid.Column="3" Classes="field-action" Content="{loc:Loc Header.Rescan}" Command="{Binding RescanCommand}" IsEnabled="{Binding CanChangeProfileSelection}" Variant="Secondary" />
+                <arc:Button Grid.Row="1" Grid.Column="3" Classes="field-action" Content="{loc:Loc '识别显示器'}"
+                            Command="{Binding IdentifyDisplaysCommand}" IsEnabled="{Binding CanIdentifyDisplays}" Variant="Secondary" />
+                <arc:Button Grid.Row="1" Grid.Column="4" Classes="field-action" Content="{loc:Loc Header.Rescan}" Command="{Binding RescanCommand}" IsEnabled="{Binding CanChangeProfileSelection}" Variant="Secondary" />
             </Grid>
         </Border>
 

@@ -18,6 +18,40 @@ public sealed record MonitorDescriptor(
     public override string ToString() => Name;
 }
 
+/// <summary>
+/// Where one active display currently sits on the desktop, in physical pixels. The platform layer
+/// reports it so the shared numbering and the identify overlay never have to call OS APIs.
+/// </summary>
+/// <param name="Id">Identity of the discovered monitor; matches <see cref="MonitorDescriptor.Id"/>.</param>
+/// <param name="DisplayName">GDI display name, for example <c>\\.\DISPLAY1</c>.</param>
+/// <param name="PhysicalIndex">DXVA2 physical monitor index inside that GDI display.</param>
+/// <param name="Left">Desktop origin of the display area.</param>
+/// <param name="Top">Desktop origin of the display area.</param>
+/// <param name="Width">Display area width; 0 when the platform could not report a desktop area.</param>
+/// <param name="Height">Display area height; 0 when the platform could not report a desktop area.</param>
+public readonly record struct MonitorPlacement(
+    MonitorId Id,
+    string DisplayName,
+    int PhysicalIndex,
+    int Left,
+    int Top,
+    int Width,
+    int Height);
+
+/// <summary>
+/// A discovered monitor together with its transient identification number. Numbers are derived from
+/// the current desktop layout only and are never persisted.
+/// </summary>
+public readonly record struct NumberedMonitor(
+    MonitorId Id,
+    int Number,
+    string DisplayName,
+    int PhysicalIndex,
+    int Left,
+    int Top,
+    int Width,
+    int Height);
+
 public enum VcpFeatureKind
 {
     Continuous,

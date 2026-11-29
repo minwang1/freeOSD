@@ -88,7 +88,10 @@ public partial class App : Application
                     loginStartupService: new WindowsLoginStartupService(),
                     foregroundApplicationMonitor: new WindowsForegroundApplicationMonitor(),
                     installedApplicationCatalog: new WindowsInstalledApplicationCatalog(),
-                    displayColorProfileService: new WindowsDisplayColorProfileService()), _appearanceMode, _accentColor, _language);
+                    displayColorProfileService: new WindowsDisplayColorProfileService(),
+                    // The DXVA2 backend already enumerates the GDI desktop rectangles, so it is
+                    // also the layout source for the picker numbers and the identify overlay.
+                    layoutProvider: monitorBackend), _appearanceMode, _accentColor, _language);
             }
             else
             {

@@ -12,7 +12,7 @@ freeOSD is being developed for people whose mid-range or entry-level monitors la
 
 ## Features
 
-- **Monitor controls:** Discover available monitors and show brightness, contrast, color-preset, and input-source controls according to each device's reported capabilities. Input-source changes require confirmation.
+- **Monitor controls:** Discover available monitors and show brightness, contrast, color-preset, and input-source controls according to each device's reported capabilities. Input-source changes require confirmation. On Windows the picker labels each display with a transient number and the real model ("Display 1 · DELL U2415", localized), taken from the display configuration API and, when that name is missing or a generic placeholder, from the monitor's EDID; **Identify displays** shows that same number in the middle of every screen for five seconds.
 - **Windows display settings:** Query and change HDR, resolution, and refresh rate. Resolution and refresh rate are separate operations. A mode change starts a 15-second trial; keep the change to confirm it, or let the app attempt to restore the previous mode when the trial expires.
 - **Profiles and automation:** Save and apply monitor presets, including the current resolution and refresh rate and, where the platform reports HDR read/write capability, the HDR state. Review and edit saved values, and enable or disable individual settings. Switch presets based on the foreground application and choose a default preset. Each preset with a saved display mode has its own switch for applying that mode during automatic switching. Each automatic mode change has a 15-second rollback window and must pass readback verification. Automatic application skips input-source changes.
 - **Color management:** Import, apply, and restore ICC/ICM profiles. SDR RGB calibration creates a separate ICC profile with VCGT data. SDR VCGT calibration is not applied while HDR is enabled.
@@ -21,9 +21,11 @@ freeOSD is being developed for people whose mid-range or entry-level monitors la
 
 DDC/CI requires a compatible monitor and connection path, and must be enabled in the monitor's on-screen menu. Monitor-control writes take effect immediately. Installing an ICC profile may require administrator privileges. Capabilities vary by monitor, GPU, driver, and connection type; some Windows hardware operations still need validation on target devices.
 
+Display numbers are transient: they are derived from the current desktop layout (left-to-right, then top-to-bottom, with the display name and physical monitor index as deterministic tie breakers) and are never persisted, so a rescan or a new arrangement can renumber the displays. Model names come from the Windows display configuration API, then the monitor's EDID (monitor-name descriptor `0xFC`, read from the device instance under `HKLM\SYSTEM\CurrentControlSet\Enum\DISPLAY`), and finally the `model(...)` section of the DDC/CI capability response that is already read for the controls — for example `model(Model: Mi Monitor)` resolves to `Mi Monitor`. A placeholder such as "Generic PnP Monitor" is never shown as a model and never overrides a DDC-reported one; the DXVA2 description is used only when no real model can be read. EDID and registry access are optional: if they fail, discovery still succeeds and no serial number is exposed. Mirrored outputs share one logical desktop area, so the identify overlay draws a single number for that area.
+
 ## Platform support
 
-- **Windows:** The primary hardware backend currently provides DDC/CI, HDR, display modes, ICC/RGB color management, foreground-app monitoring, tray integration, and sign-in startup. Hardware combinations still require validation.
+- **Windows:** The primary hardware backend currently provides DDC/CI, HDR, display modes, ICC/RGB color management, foreground-app monitoring, tray integration, and sign-in startup. Monitor discovery also reports each display's desktop position, which drives the transient picker numbers and the identify overlay. Hardware combinations still require validation.
 - **Linux:** The app uses a cross-platform UI and Core contracts, but the Linux DDC/CI backend and desktop integrations have not been implemented. Linux hardware support is not currently claimed.
 
 ## Download and use

@@ -42,7 +42,31 @@ internal static class Program
             (nameof(CurveEvaluatorTests.ColorTemperatureWithoutKelvinCodesIsUnavailable), Sync(CurveEvaluatorTests.ColorTemperatureWithoutKelvinCodesIsUnavailable)),
             (nameof(CurveEvaluatorTests.SuccessfulBuildCarriesNoWarning), Sync(CurveEvaluatorTests.SuccessfulBuildCarriesNoWarning)),
             (nameof(CurveEvaluatorTests.ColorTemperatureUsesTheResolverForBothEnds), Sync(CurveEvaluatorTests.ColorTemperatureUsesTheResolverForBothEnds)),
-            (nameof(CurveEvaluatorTests.OnlyDamagedDocumentsMayBeRebuilt), Sync(CurveEvaluatorTests.OnlyDamagedDocumentsMayBeRebuilt))
+            (nameof(CurveEvaluatorTests.OnlyDamagedDocumentsMayBeRebuilt), Sync(CurveEvaluatorTests.OnlyDamagedDocumentsMayBeRebuilt)),
+            (nameof(MonitorNumberingTests.NumbersRunLeftToRightThenTopToBottom), Sync(MonitorNumberingTests.NumbersRunLeftToRightThenTopToBottom)),
+            (nameof(MonitorNumberingTests.TiesBreakOnDisplayNameThenPhysicalIndex), Sync(MonitorNumberingTests.TiesBreakOnDisplayNameThenPhysicalIndex)),
+            (nameof(MonitorNumberingTests.NumberingIsIndependentOfInputOrder), Sync(MonitorNumberingTests.NumberingIsIndependentOfInputOrder)),
+            (nameof(MonitorNumberingTests.MirroredOutputsShareOneDesktopArea), Sync(MonitorNumberingTests.MirroredOutputsShareOneDesktopArea)),
+            (nameof(MonitorNumberingTests.EmptyPlacementsProduceNoNumbers), Sync(MonitorNumberingTests.EmptyPlacementsProduceNoNumbers)),
+            (nameof(MonitorNumberingTests.TryGetNumberFindsOnlyNumberedMonitors), Sync(MonitorNumberingTests.TryGetNumberFindsOnlyNumberedMonitors)),
+            (nameof(MonitorEdidTests.MonitorNameDescriptorIsParsed), Sync(MonitorEdidTests.MonitorNameDescriptorIsParsed)),
+            (nameof(MonitorEdidTests.NameStopsAtThePaddingTerminator), Sync(MonitorEdidTests.NameStopsAtThePaddingTerminator)),
+            (nameof(MonitorEdidTests.EdidWithoutNameDescriptorHasNoName), Sync(MonitorEdidTests.EdidWithoutNameDescriptorHasNoName)),
+            (nameof(MonitorEdidTests.GenericPlaceholderIsNotAModel), Sync(MonitorEdidTests.GenericPlaceholderIsNotAModel)),
+            (nameof(MonitorEdidTests.RealNamesResolveAndBlankDoesNot), Sync(MonitorEdidTests.RealNamesResolveAndBlankDoesNot)),
+            (nameof(MonitorEdidTests.MissingOrGenericModelFallsBackToTheDescription), Sync(MonitorEdidTests.MissingOrGenericModelFallsBackToTheDescription)),
+            (nameof(MonitorEdidTests.IdentityDecodesManufacturerAndProduct), Sync(MonitorEdidTests.IdentityDecodesManufacturerAndProduct)),
+            (nameof(MonitorEdidTests.IdentityRejectsAnInvalidManufacturerField), Sync(MonitorEdidTests.IdentityRejectsAnInvalidManufacturerField)),
+            (nameof(MonitorEdidTests.MalformedEdidIsRejected), Sync(MonitorEdidTests.MalformedEdidIsRejected)),
+            (nameof(MonitorCapabilityModelTests.ExampleResponseYieldsTheModel), Sync(MonitorCapabilityModelTests.ExampleResponseYieldsTheModel)),
+            (nameof(MonitorCapabilityModelTests.LabelIsOptionalAndCaseInsensitive), Sync(MonitorCapabilityModelTests.LabelIsOptionalAndCaseInsensitive)),
+            (nameof(MonitorCapabilityModelTests.WhitespaceIsIgnored), Sync(MonitorCapabilityModelTests.WhitespaceIsIgnored)),
+            (nameof(MonitorCapabilityModelTests.EmptyOrMalformedSectionsAreRejected), Sync(MonitorCapabilityModelTests.EmptyOrMalformedSectionsAreRejected)),
+            (nameof(MonitorCapabilityModelTests.PlaceholderValuesAreRejected), Sync(MonitorCapabilityModelTests.PlaceholderValuesAreRejected)),
+            (nameof(MonitorCapabilityModelTests.MissingModelSectionYieldsNothing), Sync(MonitorCapabilityModelTests.MissingModelSectionYieldsNothing)),
+            (nameof(MonitorCapabilityModelTests.NestedOrOversizedValuesAreRejected), Sync(MonitorCapabilityModelTests.NestedOrOversizedValuesAreRejected)),
+            (nameof(MonitorCapabilityModelTests.TokenMustBeAWholeWord), Sync(MonitorCapabilityModelTests.TokenMustBeAWholeWord)),
+            (nameof(MonitorCapabilityModelTests.LaterValidSectionIsUsed), Sync(MonitorCapabilityModelTests.LaterValidSectionIsUsed))
         };
 
         var failures = 0;

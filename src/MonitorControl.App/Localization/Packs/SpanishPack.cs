@@ -32,6 +32,8 @@ internal static class SpanishPack
             ["Nav.Settings"] = "⚙  Ajustes",
             ["Header.Monitor"] = "Pantalla",
             ["Header.Rescan"] = "⟳  Volver a examinar",
+            ["识别显示器"] = "Identificar pantallas",
+            ["显示器 {0} · {1}"] = "Pantalla {0} · {1}",
             ["Page.Control"] = "Controles",
             ["Page.ControlDescription"] = "Ajusta la imagen, el color y la fuente de entrada. Solo se muestran los controles que admite este dispositivo.",
             ["Page.Curves"] = "Curva diaria de brillo / contraste / temperatura de color",

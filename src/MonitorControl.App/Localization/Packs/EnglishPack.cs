@@ -32,6 +32,8 @@ internal static class EnglishPack
             ["Nav.Settings"] = "⚙  Settings",
             ["Header.Monitor"] = "Display",
             ["Header.Rescan"] = "⟳ Rescan",
+            ["识别显示器"] = "Identify displays",
+            ["显示器 {0} · {1}"] = "Display {0} · {1}",
             ["Page.Control"] = "Controls",
             ["Page.ControlDescription"] = "Adjust display, color, and input source. Only controls supported by this device are shown.",
             ["Page.Curves"] = "Daily Brightness / Contrast / Color Temperature Curve",

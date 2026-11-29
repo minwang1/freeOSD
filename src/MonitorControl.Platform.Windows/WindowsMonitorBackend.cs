@@ -2,16 +2,24 @@ using System.ComponentModel;
 using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Runtime.InteropServices;
+using System.Runtime.Versioning;
 using System.Text;
 using System.Text.RegularExpressions;
+using Microsoft.Win32;
 using Microsoft.Win32.SafeHandles;
 using MonitorControl.Core.Abstractions;
 using MonitorControl.Core.Models;
+using MonitorControl.Core.Services;
 
 namespace MonitorControl.Platform.Windows;
 
-/// <summary>Windows DXVA2 implementation of monitor discovery and DDC/CI VCP access.</summary>
-public sealed class WindowsMonitorBackend : IMonitorBackend
+/// <summary>
+/// Windows DXVA2 implementation of monitor discovery and DDC/CI VCP access.
+/// It also reports the desktop layout (<see cref="IMonitorLayoutProvider"/>) because the GDI
+/// monitor enumeration that feeds DXVA2 already carries each display's desktop rectangle.
+/// </summary>
+[SupportedOSPlatform("windows")]
+public sealed class WindowsMonitorBackend : IMonitorBackend, IMonitorLayoutProvider
 {
     private const int InvalidDdcciCommandError = unchecked((int)0xC0262589);
     private readonly object _sync = new();
@@ -27,6 +35,9 @@ public sealed class WindowsMonitorBackend : IMonitorBackend
             var discovered = EnumeratePhysicalMonitors(cancellationToken);
             try
             {
+                // Identity metadata is a best-effort enrichment: a failed or ambiguous
+                // DisplayConfig query must never fail monitor discovery.
+                var identities = TryReadDisplayIdentities();
                 var routes = new Dictionary<MonitorId, MonitorRoute>();
                 var descriptors = new List<MonitorDescriptor>();
                 foreach (var item in discovered)
@@ -34,10 +45,53 @@ public sealed class WindowsMonitorBackend : IMonitorBackend
                     cancellationToken.ThrowIfCancellationRequested();
                     var id = new MonitorId($"{item.DisplayName}|{item.Index}|{item.Description}");
                     routes[id] = new MonitorRoute(item.DisplayName, item.Index, item.Description);
-                    descriptors.Add(new MonitorDescriptor(id, item.Description, ConnectionDescription: item.DisplayName));
+                    DisplayIdentity? identity = identities.TryGetValue(item.DisplayName, out var found) ? found : null;
+                    descriptors.Add(new MonitorDescriptor(
+                        id,
+                        item.Description,
+                        Manufacturer: identity?.Manufacturer,
+                        Model: identity?.Model,
+                        ConnectionDescription: item.DisplayName));
                 }
                 lock (_sync) _routes = routes;
                 return descriptors;
+            }
+            finally
+            {
+                foreach (var item in discovered) item.Handle.Dispose();
+            }
+        }, cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Reports one placement per discovered monitor. The rectangle comes from the same GDI
+    /// enumeration that feeds DXVA2, so a mirrored (clone) group shares one desktop area and the
+    /// caller can collapse it to a single identify overlay.
+    /// </summary>
+    public async ValueTask<IReadOnlyList<MonitorPlacement>> GetPlacementsAsync(CancellationToken cancellationToken = default)
+    {
+        EnsureWindows();
+        cancellationToken.ThrowIfCancellationRequested();
+        return await Task.Run<IReadOnlyList<MonitorPlacement>>(() =>
+        {
+            var discovered = EnumeratePhysicalMonitors(cancellationToken);
+            try
+            {
+                var placements = new List<MonitorPlacement>(discovered.Count);
+                foreach (var item in discovered)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    placements.Add(new MonitorPlacement(
+                        new MonitorId($"{item.DisplayName}|{item.Index}|{item.Description}"),
+                        item.DisplayName,
+                        item.Index,
+                        item.Left,
+                        item.Top,
+                        item.Width,
+                        item.Height));
+                }
+
+                return placements;
             }
             finally
             {
@@ -180,7 +234,17 @@ public sealed class WindowsMonitorBackend : IMonitorBackend
             try
             {
                 for (var i = 0; i < monitors.Length; i++)
-                    result.Add(new DiscoveredMonitor(info.DeviceName, i, monitors[i].Description, wrapped[i]));
+                {
+                    result.Add(new DiscoveredMonitor(
+                        info.DeviceName,
+                        i,
+                        monitors[i].Description,
+                        info.Monitor.Left,
+                        info.Monitor.Top,
+                        info.Monitor.Right - info.Monitor.Left,
+                        info.Monitor.Bottom - info.Monitor.Top,
+                        wrapped[i]));
+                }
             }
             catch (Exception exception)
             {
@@ -203,6 +267,227 @@ public sealed class WindowsMonitorBackend : IMonitorBackend
             foreach (var item in result) item.Handle.Dispose();
             throw;
         }
+    }
+
+    /// <summary>
+    /// Reads monitorFriendlyDeviceName plus the manufacturer/product codes from the active
+    /// DisplayConfig paths, keyed by GDI display name. A source that maps to zero or several
+    /// targets (a mirrored/clone group) is left out on purpose: in that layout the DXVA2
+    /// description is the only unambiguous name, so the descriptor keeps it as its name.
+    /// When the friendly name is missing or a generic placeholder, the monitor's EDID is read
+    /// from the device instance to recover the real model name.
+    /// </summary>
+    private static IReadOnlyDictionary<string, DisplayIdentity> TryReadDisplayIdentities()
+    {
+        var identities = new Dictionary<string, DisplayIdentity>(StringComparer.OrdinalIgnoreCase);
+        var ambiguous = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        try
+        {
+            foreach (var path in ReadActiveDisplayPaths())
+            {
+                if (!TryGetSourceDeviceName(path.Source, out var gdiDeviceName)) continue;
+                if (ambiguous.Contains(gdiDeviceName)) continue;
+                if (!TryGetTargetDeviceName(path.Target, out var targetName)) continue;
+                if (identities.ContainsKey(gdiDeviceName))
+                {
+                    // Several targets share this GDI source: no single identity can be attributed.
+                    identities.Remove(gdiDeviceName);
+                    ambiguous.Add(gdiDeviceName);
+                    continue;
+                }
+
+                var identity = ResolveIdentity(targetName);
+                identities[gdiDeviceName] = identity;
+                Trace.TraceInformation(
+                    $"monitor.identity.resolved display={gdiDeviceName} friendly={targetName.FriendlyName ?? "<none>"} model={identity.Model ?? "<none>"} modelSource={(MonitorModelName.Resolve(targetName.FriendlyName) is not null ? "display-config" : identity.Model is not null ? "edid" : "none")}");
+            }
+        }
+        catch (Exception exception)
+        {
+            Trace.TraceWarning($"monitor.identity.unavailable error={exception.Message}");
+            return new Dictionary<string, DisplayIdentity>(StringComparer.OrdinalIgnoreCase);
+        }
+
+        return identities;
+    }
+
+    /// <summary>
+    /// Prefers the Windows friendly name and falls back to the EDID monitor-name descriptor when
+    /// the friendly name is empty or a placeholder such as "Generic PnP Monitor". EDID access is
+    /// best-effort: a registry failure leaves the identity without a model, never a failed scan.
+    /// </summary>
+    private static DisplayIdentity ResolveIdentity(TargetDeviceName target)
+    {
+        var model = MonitorModelName.Resolve(target.FriendlyName);
+        var manufacturer = target.Manufacturer;
+        var product = target.Product;
+
+        if (model is null || manufacturer is null || product is null)
+        {
+            if (TryReadMonitorEdid(target.DevicePath) is { } edid)
+            {
+                if (model is null && MonitorEdid.TryReadMonitorName(edid, out var edidName))
+                {
+                    model = MonitorModelName.Resolve(edidName);
+                    if (model is not null)
+                        Trace.TraceInformation($"monitor.identity.edid.name model={model}");
+                }
+
+                if (MonitorEdid.TryReadIdentity(edid, out var edidManufacturer, out var edidProduct))
+                {
+                    manufacturer ??= edidManufacturer;
+                    product ??= edidProduct;
+                }
+            }
+        }
+
+        return new DisplayIdentity(manufacturer, model);
+    }
+
+    /// <summary>
+    /// Reads the raw EDID blob of a monitor device instance. The value lives under
+    /// <c>HKLM\SYSTEM\CurrentControlSet\Enum\DISPLAY\&lt;vendor&gt;\&lt;product&gt;\&lt;instance&gt;\Device Parameters\EDID</c>;
+    /// any failure (no path, no key, no value, wrong type) returns null.
+    /// </summary>
+    private static byte[]? TryReadMonitorEdid(string? devicePath)
+    {
+        var registryPath = ToMonitorRegistryPath(devicePath);
+        if (registryPath is null) return null;
+
+        try
+        {
+            using var baseKey = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, RegistryView.Registry64);
+            using var deviceKey = baseKey.OpenSubKey(registryPath, writable: false);
+            using var parametersKey = deviceKey?.OpenSubKey("Device Parameters", writable: false);
+            return parametersKey?.GetValue("EDID") as byte[] is { Length: >= MonitorEdid.BlockLength } edid
+                ? edid
+                : null;
+        }
+        catch (Exception exception)
+        {
+            // Security/IO failures are expected on locked-down machines; discovery continues.
+            Trace.TraceWarning($"monitor.identity.edid.unavailable error={exception.Message}");
+            return null;
+        }
+    }
+
+    /// <summary>
+    /// Turns a monitor device path (<c>\\?\DISPLAY#DEL4123#5&amp;...#...#{guid}</c>) into its
+    /// registry key. The trailing interface GUID and the <c>\\?\</c> prefix are not part of the
+    /// key, and <c>#</c> separates the key segments.
+    /// </summary>
+    private static string? ToMonitorRegistryPath(string? devicePath)
+    {
+        if (string.IsNullOrWhiteSpace(devicePath)) return null;
+
+        const string devicePrefix = @"\\?\";
+        if (!devicePath.StartsWith(devicePrefix, StringComparison.Ordinal)) return null;
+
+        var instance = devicePath[devicePrefix.Length..];
+        var interfaceSeparator = instance.IndexOf('{');
+        if (interfaceSeparator >= 0) instance = instance[..interfaceSeparator];
+        if (instance.Length == 0) return null;
+
+        return @"SYSTEM\CurrentControlSet\Enum\" + instance.Replace('#', '\\');
+    }
+
+    /// <summary>
+    /// Queries the active display paths (QDC_ONLY_ACTIVE_PATHS). Any failure returns an empty list
+    /// so the caller falls back to the DXVA2 description instead of failing discovery.
+    /// </summary>
+    private static IReadOnlyList<ActiveDisplayPath> ReadActiveDisplayPaths()
+    {
+        const uint qdcOnlyActivePaths = 0x00000002;
+        var result = Native.GetDisplayConfigBufferSizes(qdcOnlyActivePaths, out var pathCount, out var modeCount);
+        if (result != 0)
+        {
+            Trace.TraceWarning($"monitor.identity.paths.unavailable result={result}");
+            return [];
+        }
+
+        var paths = new Native.PathInfo[pathCount];
+        var modes = new Native.ModeInfo[modeCount];
+        result = Native.QueryDisplayConfig(qdcOnlyActivePaths, ref pathCount, paths, ref modeCount, modes, IntPtr.Zero, 0);
+        if (result != 0)
+        {
+            Trace.TraceWarning($"monitor.identity.paths.unavailable result={result}");
+            return [];
+        }
+
+        var active = new List<ActiveDisplayPath>((int)pathCount);
+        foreach (var path in paths.Take((int)pathCount))
+            active.Add(new ActiveDisplayPath(path.Source, path.Target));
+        return active;
+    }
+
+    private static bool TryGetSourceDeviceName(Native.PathSourceInfo source, out string gdiDeviceName)
+    {
+        var packet = new Native.SourceDeviceName
+        {
+            Header = Native.CreateHeader(Native.GetSourceNameType, Marshal.SizeOf<Native.SourceDeviceName>(), source.AdapterId, source.Id),
+            ViewGdiDeviceName = string.Empty
+        };
+        if (Native.DisplayConfigGetDeviceInfo(ref packet) != 0)
+        {
+            gdiDeviceName = string.Empty;
+            return false;
+        }
+
+        gdiDeviceName = packet.ViewGdiDeviceName;
+        return !string.IsNullOrWhiteSpace(gdiDeviceName);
+    }
+
+    private static bool TryGetTargetDeviceName(Native.PathTargetInfo target, out TargetDeviceName targetName)
+    {
+        var packet = new Native.TargetDeviceName
+        {
+            Header = Native.CreateHeader(Native.GetTargetNameType, Marshal.SizeOf<Native.TargetDeviceName>(), target.AdapterId, target.Id),
+            MonitorFriendlyDeviceName = string.Empty,
+            MonitorDevicePath = string.Empty
+        };
+        if (Native.DisplayConfigGetDeviceInfo(ref packet) != 0)
+        {
+            targetName = new TargetDeviceName(null, null, null, null);
+            return false;
+        }
+
+        ParseMonitorDevicePath(packet.MonitorDevicePath, out var manufacturer, out var product);
+        // The friendly name is kept raw: it is frequently the "Generic PnP Monitor" placeholder,
+        // which ResolveIdentity rejects before it can reach the UI.
+        var friendlyName = string.IsNullOrWhiteSpace(packet.MonitorFriendlyDeviceName)
+            ? null
+            : packet.MonitorFriendlyDeviceName.Trim();
+        targetName = new TargetDeviceName(manufacturer, friendlyName, product, packet.MonitorDevicePath);
+        return true;
+    }
+
+    /// <summary>
+    /// A monitor device path looks like <c>\\?\DISPLAY#XMI3006#5&amp;...#...#{...}</c>: the second
+    /// segment is a single token that packs the 3-letter EDID manufacturer code and the 4-digit
+    /// product code (the same <c>MONITOR\&lt;mfg&gt;&lt;product&gt;</c> token the device instance
+    /// uses), so it is split in half rather than read as two separate segments.
+    /// </summary>
+    private static void ParseMonitorDevicePath(string? devicePath, out string? manufacturer, out string? product)
+    {
+        manufacturer = null;
+        product = null;
+        if (string.IsNullOrWhiteSpace(devicePath)) return;
+
+        var segments = devicePath.Split('#');
+        if (segments.Length < 2) return;
+
+        var token = segments[1].Trim();
+        if (token.Length != 7) return;
+
+        var vendor = token[..3];
+        var productCode = token[3..];
+        for (var index = 0; index < vendor.Length; index++)
+            if (!char.IsAsciiLetter(vendor[index])) return;
+        for (var index = 0; index < productCode.Length; index++)
+            if (!Uri.IsHexDigit(productCode[index])) return;
+
+        manufacturer = vendor;
+        product = productCode;
     }
 
     private static string ReadCapabilities(IntPtr handle)
@@ -308,7 +593,24 @@ public sealed class WindowsMonitorBackend : IMonitorBackend
     }
 
     private sealed record MonitorRoute(string DisplayName, int Index, string Description);
-    private sealed record DiscoveredMonitor(string DisplayName, int Index, string Description, SafePhysicalMonitorHandle Handle);
+
+    /// <summary>A physical monitor plus the GDI desktop rectangle it is displayed in.</summary>
+    private sealed record DiscoveredMonitor(
+        string DisplayName,
+        int Index,
+        string Description,
+        int Left,
+        int Top,
+        int Width,
+        int Height,
+        SafePhysicalMonitorHandle Handle);
+
+    private sealed record ActiveDisplayPath(Native.PathSourceInfo Source, Native.PathTargetInfo Target);
+
+    /// <summary>Friendly name, product code and device instance path of one display target.</summary>
+    private sealed record TargetDeviceName(string? Manufacturer, string? FriendlyName, string? Product, string? DevicePath);
+
+    private sealed record DisplayIdentity(string? Manufacturer, string? Model);
 
     private sealed class SafePhysicalMonitorHandle : SafeHandleZeroOrMinusOneIsInvalid
     {
@@ -350,5 +652,76 @@ public sealed class WindowsMonitorBackend : IMonitorBackend
         internal static extern bool GetVCPFeatureAndVCPFeatureReply(IntPtr monitor, byte code, out uint type, out uint current, out uint maximum);
         [DllImport("dxva2.dll", SetLastError = true)] [return: MarshalAs(UnmanagedType.Bool)]
         internal static extern bool SetVCPFeature(IntPtr monitor, byte code, uint value);
+
+        // Active display paths, used only to name the monitors the DXVA2 enumeration found.
+        internal const int GetSourceNameType = 1;
+        internal const int GetTargetNameType = 2;
+
+        [StructLayout(LayoutKind.Sequential)]
+        internal struct Luid { public uint LowPart; public int HighPart; }
+
+        [StructLayout(LayoutKind.Sequential)]
+        internal struct DeviceInfoHeader { public int Type; public uint Size; public Luid AdapterId; public uint Id; }
+
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        internal struct SourceDeviceName
+        {
+            public DeviceInfoHeader Header;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] public string ViewGdiDeviceName;
+        }
+
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        internal struct TargetDeviceName
+        {
+            public DeviceInfoHeader Header;
+            public uint Flags;
+            public uint OutputTechnology;
+            public ushort EdidManufacturerId;
+            public ushort EdidProductCodeId;
+            public uint ConnectorInstance;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 64)] public string MonitorFriendlyDeviceName;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 128)] public string MonitorDevicePath;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        internal struct PathSourceInfo { public Luid AdapterId; public uint Id; public uint ModeInfoIndex; public uint StatusFlags; }
+
+        [StructLayout(LayoutKind.Sequential)]
+        internal struct Rational { public uint Numerator; public uint Denominator; }
+
+        [StructLayout(LayoutKind.Sequential)]
+        internal struct PathTargetInfo
+        {
+            public Luid AdapterId; public uint Id; public uint ModeInfoIndex;
+            public uint OutputTechnology; public uint Rotation; public uint Scaling;
+            public Rational RefreshRate; public uint ScanLineOrdering;
+            [MarshalAs(UnmanagedType.Bool)] public bool TargetAvailable;
+            public uint StatusFlags;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        internal struct PathInfo { public PathSourceInfo Source; public PathTargetInfo Target; public uint Flags; }
+
+        // DISPLAYCONFIG_MODE_INFO is 64 bytes: the 16-byte header (infoType, id, LUID) plus the
+        // 48-byte target-mode union. QueryDisplayConfig writes one native-sized element for every
+        // entry GetDisplayConfigBufferSizes reported, so this stride has to match the native one
+        // exactly; the payload is never read here, the struct only fixes the element size.
+        [StructLayout(LayoutKind.Sequential, Size = 64)]
+        internal struct ModeInfo { private long _reserved; }
+
+        internal static DeviceInfoHeader CreateHeader(int type, int size, Luid adapterId, uint id) =>
+            new() { Type = type, Size = checked((uint)size), AdapterId = adapterId, Id = id };
+
+        [DllImport("user32.dll", ExactSpelling = true)]
+        internal static extern int GetDisplayConfigBufferSizes(uint flags, out uint numPathArrayElements, out uint numModeInfoArrayElements);
+
+        [DllImport("user32.dll", ExactSpelling = true)]
+        internal static extern int QueryDisplayConfig(uint flags, ref uint numPathArrayElements, [Out] PathInfo[] pathArray, ref uint numModeInfoArrayElements, [Out] ModeInfo[] modeInfoArray, IntPtr currentTopologyId, uint reserved);
+
+        [DllImport("user32.dll", ExactSpelling = true)]
+        internal static extern int DisplayConfigGetDeviceInfo(ref SourceDeviceName requestPacket);
+
+        [DllImport("user32.dll", ExactSpelling = true)]
+        internal static extern int DisplayConfigGetDeviceInfo(ref TargetDeviceName requestPacket);
     }
 }
