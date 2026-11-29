@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Collections.ObjectModel;
 using System.ComponentModel;
+using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Runtime.CompilerServices;
@@ -29,18 +30,40 @@ public sealed partial class ControlViewModel : ObservableObject
             DisplayColorProfileStatus = "此 Windows 版本或当前显示器不支持 ICC profile 管理。";
             return;
         }
+        var stageClock = Stopwatch.StartNew();
+        // -1 表示该阶段未执行（前一个 await 抛异常）；timing 行写在 finally 里，失败路径同样有耗时。
+        var activeMs = -1L;
+        var profilesMs = -1L;
+        var profileCount = 0;
+        var originalMs = -1L;
+        var pipelineMs = -1L;
         try
         {
+            var activeClock = Stopwatch.StartNew();
             var active = await _displayColorProfileService.GetActiveProfilePathAsync(displayName);
+            activeMs = activeClock.ElapsedMilliseconds;
+            var profilesClock = Stopwatch.StartNew();
             var profiles = await _displayColorProfileService.GetProfilesAsync(displayName);
+            profilesMs = profilesClock.ElapsedMilliseconds;
+            profileCount = profiles.Count;
             DisplayColorProfiles.Clear();
             foreach (var profile in profiles) DisplayColorProfiles.Add(profile);
             SelectedDisplayColorProfile = DisplayColorProfiles.FirstOrDefault(profile => string.Equals(profile.Path, active, StringComparison.OrdinalIgnoreCase)) ?? DisplayColorProfiles.FirstOrDefault();
+            var originalClock = Stopwatch.StartNew();
             HasOriginalDisplayColorProfile = await _displayColorProfileService.HasOriginalProfileAsync(displayName);
+            originalMs = originalClock.ElapsedMilliseconds;
             DisplayColorProfileStatus = profiles.Count == 0 ? "此显示器没有可选择的已关联 ICC 配置文件。" : $"已读取 {profiles.Count} 个配置文件。当前：{Path.GetFileName(active)}";
+            var pipelineClock = Stopwatch.StartNew();
             await LoadDisplayColorPipelineStatusAsync(displayName, monitor);
+            pipelineMs = pipelineClock.ElapsedMilliseconds;
         }
         catch (Exception exception) { DisplayColorProfileStatus = $"读取显示器 ICC 配置文件失败：{exception.Message}"; }
+        finally
+        {
+            // 失败路径也要有耗时：catch 仍然只改状态文案，行为不变。
+            DiagnosticLog.Write("INFO", "display.icc.load.timing",
+                $"display={displayName}; activeProfileMs={activeMs}; profilesMs={profilesMs}; profileCount={profileCount}; originalProfileMs={originalMs}; pipelineMs={pipelineMs}; totalMs={stageClock.ElapsedMilliseconds}");
+        }
     }
 
     private async Task LoadDisplayColorPipelineStatusAsync(string displayName, MonitorDescriptor monitor)

@@ -388,7 +388,9 @@ public sealed partial class ControlViewModel : ObservableObject
         var applied = false;
         try
         {
-            await _deviceGate.WaitAsync(cancellationToken);
+            // 只取这台显示器的锁：不同显示器之间不互相阻塞。
+            var gate = MonitorGate(monitor.Id);
+            await gate.WaitAsync(cancellationToken);
             try
             {
                 // 等锁期间用户可能已经切走：CurveMonitorId 由 UI 线程同步清空，是这里唯一可安全
@@ -401,6 +403,8 @@ public sealed partial class ControlViewModel : ObservableObject
                     return CurveWriteResult.Failed("显示器选择已变化，已跳过本次写入。");
                 }
 
+                // 曲线调度写入前作废快照：写失败同样可能有副作用。
+                InvalidateVcpSnapshot(monitor.Id, "curve-scheduler-write");
                 await _backend.WriteVcpAsync(monitor.Id, control.Code, value, cancellationToken);
                 applied = true;
                 DiagnosticLog.Write("INFO", "curve.vcp.write.completed",
@@ -408,7 +412,7 @@ public sealed partial class ControlViewModel : ObservableObject
             }
             finally
             {
-                _deviceGate.Release();
+                gate.Release();
             }
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)

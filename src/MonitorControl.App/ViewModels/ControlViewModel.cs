@@ -1,7 +1,9 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Collections.ObjectModel;
 using System.ComponentModel;
+using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Runtime.CompilerServices;
@@ -32,7 +34,10 @@ public sealed partial class ControlViewModel : ObservableObject
     private readonly IDisplayColorProfileService? _displayColorProfileService;
     private readonly IForegroundApplicationMonitor? _foregroundApplicationMonitor;
     private readonly AutomationRuleStore _automationRuleStore;
-    private readonly SemaphoreSlim _deviceGate = new(1, 1);
+    // 显示器发现与显示器 DDC/CI 分开加锁：发现只与发现互斥，不阻塞任何一次显示器操作。
+    private readonly SemaphoreSlim _discoveryGate = new(1, 1);
+    // 每台显示器一把锁：同一显示器的读写串行，不同显示器互不阻塞（后台预取因此不会拖慢前台切换）。
+    private readonly ConcurrentDictionary<MonitorId, SemaphoreSlim> _monitorGates = new();
     private readonly SemaphoreSlim _automationApplyGate = new(1, 1);
     private readonly SemaphoreSlim _displayModeApplyGate = new(1, 1);
     private MonitorDescriptor? _selectedMonitor;
@@ -102,6 +107,10 @@ public sealed partial class ControlViewModel : ObservableObject
     private string? _activeRefreshRateTrialId;
     private string? _restoreFailureTrialId;
     private CurveScheduler? _curveScheduler;
+
+    /// <summary>Semaphore that serializes DDC/CI work for one monitor; never shared across monitors.</summary>
+    private SemaphoreSlim MonitorGate(MonitorId id) =>
+        _monitorGates.GetOrAdd(id, static _ => new SemaphoreSlim(1, 1));
 
     public ControlViewModel(
         IMonitorBackend backend,
@@ -587,6 +596,8 @@ public sealed partial class ControlViewModel : ObservableObject
         set
         {
             var previousDisplayName = GetSelectedDisplayName(_selectedMonitor);
+            // 采样切换前的 ID：SetField 之后 _selectedMonitor 已经是新值，旧 ID 只能提前取。
+            var previousId = _selectedMonitor?.Id.Value;
             if (!SetField(ref _selectedMonitor, value)) return;
             // 立即清空发布的调度快照，阻止后台 tick 在异步 flush/load 完成前读取旧显示器快照。
             PublishSnapshot(null);
@@ -603,7 +614,13 @@ public sealed partial class ControlViewModel : ObservableObject
             }
             if (!_settingSelectionInternally && value is not null)
             {
-                _ = LoadSelectedMonitorWithFlushAsync(value);
+                // 切换显示器的总耗时起点：旧曲线落盘、能力查询、初始 VCP 读、刷新率与 ICC 读取
+                // 都累计在同一个时钟上，结束时由 monitor.selection.completed 输出总时长。
+                // 前台 DDC 租约由 LoadSelectedMonitorWithFlushAsync 自己持有，保证异常/提前返回也能配对。
+                var selectionClock = Stopwatch.StartNew();
+                DiagnosticLog.Write("INFO", "monitor.selection.started",
+                    $"monitor={value.Id.Value}; previous={previousId ?? "<none>"}; display={value.ConnectionDescription ?? "<unknown>"}");
+                _ = LoadSelectedMonitorWithFlushAsync(value, selectionClock);
             }
             else if (!_settingSelectionInternally && value is null)
             {
@@ -741,11 +758,16 @@ public sealed partial class ControlViewModel : ObservableObject
         IsLoading = true;
         HasScanError = false;
         StatusText = "正在查找显示器…";
+        // 扫描期间不允许后台预取发起新的设备请求；旧快照一律作废（硬件可能已变化）。
+        // 租约由 using 声明持有，扫描的任何退出路径（含异常）都会配对释放。
+        using var foreground = BeginForegroundDdcWork();
+        ClearVcpSnapshots("rescan");
         var loadVersion = Interlocked.Increment(ref _loadVersion);
 
         try
         {
-            await _deviceGate.WaitAsync();
+            // 发现只与发现互斥：不放行中的显示器操作，也不被它们阻塞（后端按显示器串行）。
+            await _discoveryGate.WaitAsync();
             IReadOnlyList<MonitorDescriptor> discovered;
             try
             {
@@ -753,8 +775,15 @@ public sealed partial class ControlViewModel : ObservableObject
             }
             finally
             {
-                _deviceGate.Release();
+                _discoveryGate.Release();
             }
+
+            // 发现已成功替换路由表：再清一次快照以推进 generation。
+            // 只靠扫描开始时的 clear 不够——扫描与 per-monitor 读取不再互斥，某次读取可能在第一次
+            // clear 之后、路由替换期间捕获 generation 并跨越替换，最终把旧能力写回 App 快照。
+            // 这里推进 generation 后，所有跨越路由替换的提交都会被 StoreVcpSnapshot 拒绝。
+            // 放在 discovery 成功之后：失败扫描不会走到这里，已有列表与快照语义保持不变。
+            ClearVcpSnapshots("rescan-routes-replaced");
 
             await RefreshNumberingAsync();
 
@@ -832,7 +861,7 @@ public sealed partial class ControlViewModel : ObservableObject
         }
     }
 
-    private async Task LoadSelectedMonitorAsync(MonitorDescriptor monitor)
+    private async Task LoadSelectedMonitorAsync(MonitorDescriptor monitor, Stopwatch selectionClock)
     {
         var loadVersion = Interlocked.Increment(ref _loadVersion);
         IsLoading = true;
@@ -856,18 +885,43 @@ public sealed partial class ControlViewModel : ObservableObject
             {
                 IsLoading = false;
             }
+
+            // 总时长：从 SelectedMonitor 赋值（含旧曲线落盘）到三个阶段全部结束。
+            // current=false 表示这次加载已被更新的选择/扫描取代，其耗时只用于对比。
+            DiagnosticLog.Write("INFO", "monitor.selection.completed",
+                $"monitor={monitor.Id.Value}; loadVersion={loadVersion}; current={loadVersion == Volatile.Read(ref _loadVersion)}; elapsedMs={selectionClock.ElapsedMilliseconds}");
         }
     }
 
     /// <summary>切换到新监视器前先落盘旧监视器尚未持久化的曲线锚点/开关，再加载新监视器。</summary>
-    private async Task LoadSelectedMonitorWithFlushAsync(MonitorDescriptor monitor)
+    private async Task LoadSelectedMonitorWithFlushAsync(MonitorDescriptor monitor, Stopwatch selectionClock)
     {
-        await FlushCurvesAsync();
+        // 整个选择包装（含 flush、提前返回与异常）都算前台 DDC 工作：using 声明保证 finally 配对。
+        using var foreground = BeginForegroundDdcWork();
+        var flushClock = Stopwatch.StartNew();
+        try
+        {
+            await FlushCurvesAsync();
+        }
+        catch
+        {
+            // 落盘失败同样输出耗时，然后原样抛出：切换流程的失败语义保持不变。
+            DiagnosticLog.Write("WARN", "monitor.selection.curves_flush_failed",
+                $"monitor={monitor.Id.Value}; elapsedMs={flushClock.ElapsedMilliseconds}");
+            throw;
+        }
+        DiagnosticLog.Write("INFO", "monitor.selection.curves_flushed",
+            $"monitor={monitor.Id.Value}; elapsedMs={flushClock.ElapsedMilliseconds}");
         // flush 期间用户可能已切换显示器，过期目标直接放弃，不启动错误监视器的加载。
-        if (SelectedMonitor?.Id != monitor.Id) return;
+        if (SelectedMonitor?.Id != monitor.Id)
+        {
+            DiagnosticLog.Write("WARN", "monitor.selection.superseded",
+                $"monitor={monitor.Id.Value}; elapsedMs={selectionClock.ElapsedMilliseconds}");
+            return;
+        }
         // 旧曲线设置已落盘，disarm 旧 VM 并取消旧 monitor identity，避免旧面板在新显示器选定后继续显示/编辑。
         ClearCurves("正在切换显示器，请稍候…");
-        await LoadSelectedMonitorAsync(monitor);
+        await LoadSelectedMonitorAsync(monitor, selectionClock);
     }
 
     /// <summary>取消选择监视器时，先落盘旧监视器曲线设置，再清空控件并发布 null 快照，避免旧显示器快照误写到新屏。</summary>
@@ -885,76 +939,137 @@ public sealed partial class ControlViewModel : ObservableObject
 
     private async Task LoadMonitorDataAsync(MonitorDescriptor monitor, long loadVersion)
     {
-        await _deviceGate.WaitAsync();
+        var stageClock = Stopwatch.StartNew();
+        // 只等这台显示器的锁：另一台显示器的后台预取或曲线写入不会拖慢本次切换。
+        var gate = MonitorGate(monitor.Id);
+        await gate.WaitAsync();
+        // 等待显示器锁的时间单独计量：同一显示器的曲线调度/写入占用 DDC/CI 时，切换卡顿往往来自这里。
+        var gateWaitMs = stageClock.ElapsedMilliseconds;
         MonitorCapabilities capabilities;
         var continuous = new List<VcpControlViewModel>();
         var discrete = new List<VcpControlViewModel>();
         var capabilityListEmpty = false;
+        // capabilitiesMs 在查询成功和抛异常两条路径上都会写入；-1 只是防御性初值。
+        // timing 行写在 finally 里，失败的加载同样能定位耗时。
+        var capabilitiesMs = -1L;
+        // 计数按“尝试过的读”统计：失败的读同样消耗 DDC/CI 时间，必须计入。
+        var vcpReadAttempts = 0;
+        var vcpReadsMs = 0L;
+        // hardware = 真实读取；snapshot = 未过期的完整快照（未打开原生监视器）。
+        var cacheSource = "hardware";
         try
         {
-            capabilities = await _backend.GetCapabilitiesAsync(monitor.Id);
-            var features = capabilities.VcpFeatures
-                .Where(feature => feature.Availability != CapabilityAvailability.Unsupported)
-                .Where(feature => feature.Discovery == VcpCapabilityDiscovery.Advertised)
-                .GroupBy(feature => feature.Code)
-                .ToDictionary(group => group.Key, group => group.First());
-            capabilityListEmpty = features.Count == 0;
-            DiagnosticLog.Write(features.Count == 0 ? "WARN" : "INFO", "control.capabilities.loaded",
-                $"monitor={monitor.Id.Value}; rawFeatureCount={capabilities.VcpFeatures.Count}; acceptedFeatureCount={features.Count}; rawResponsePresent={!string.IsNullOrWhiteSpace(capabilities.RawCapabilities)}; continuousCandidates={ContinuousCodes.Length}; discreteCandidates={DiscreteCodes.Length}");
-
-            foreach (var code in ContinuousCodes)
+            if (TryGetVcpSnapshot(monitor.Id, out var snapshot) && snapshot is not null)
             {
-                if (!features.TryGetValue(code, out var feature)) continue;
-                var (name, _, _) = Describe(code);
-                try
-                {
-                    var value = await _backend.ReadVcpAsync(monitor.Id, code);
-                    DiagnosticLog.Write("INFO", "control.vcp.readable", $"code=0x{code:X2} current={value.Current} maximum={value.Maximum}");
-                    var maximum = value.Maximum is > 0 ? value.Maximum.Value
-                        : feature.MaximumValue is > 0 ? feature.MaximumValue.Value : 100u;
-                    continuous.Add(new VcpControlViewModel(this, code, name, true,
-                        monitor.Id, maximum, null, value.Current));
-                }
-                catch (Exception exception)
-                {
-                    DiagnosticLog.Write("WARN", "control.vcp.unreadable", $"code=0x{code:X2} errorType={exception.GetType().Name} message={exception.Message}");
-                    continuous.Add(new VcpControlViewModel(this, code, name, true,
-                        monitor.Id, feature.MaximumValue is > 0 ? feature.MaximumValue.Value : 100u,
-                        exception.Message, null));
-                }
+                // 快照命中：能力与初始 VCP 值都来自内存，直接构建控件，跳过能力/值读取。
+                cacheSource = "snapshot";
+                capabilities = snapshot.Capabilities;
+                capabilitiesMs = 0L;
+                var cachedFeatures = GetAdvertisedFeatures(capabilities);
+                capabilityListEmpty = cachedFeatures.Count == 0;
+                DiagnosticLog.Write(cachedFeatures.Count == 0 ? "WARN" : "INFO", "control.capabilities.loaded",
+                    $"monitor={monitor.Id.Value}; rawFeatureCount={capabilities.VcpFeatures.Count}; acceptedFeatureCount={cachedFeatures.Count}; rawResponsePresent={!string.IsNullOrWhiteSpace(capabilities.RawCapabilities)}; continuousCandidates={ContinuousCodes.Length}; discreteCandidates={DiscreteCodes.Length}; cacheSource=snapshot");
+                BuildControlsFromValues(monitor, cachedFeatures, snapshot.Values, null, continuous, discrete);
             }
-
-            foreach (var code in DiscreteCodes)
+            else
             {
-                if (!features.TryGetValue(code, out var feature)) continue;
-                var (name, _, fallbackOptions) = Describe(code);
-                // 色温选项的显示名与其他曲线表面共用同一套 Kelvin 标签，避免控制页显示裸 0xNN。
-                var friendlyLabels = new Dictionary<uint, string>(CurveDisplayLabels.ColorTemperatureKelvinLabels);
-                foreach (var option in fallbackOptions) friendlyLabels[option.Value] = option.Label;
-                var options = feature.EnumeratedValues is { Count: > 0 }
-                    ? feature.EnumeratedValues.Select(pair => new VcpValueOption(pair.Key,
-                        friendlyLabels.TryGetValue(pair.Key, out var friendlyLabel)
-                            ? friendlyLabel
-                            : string.IsNullOrWhiteSpace(pair.Value) ? $"0x{pair.Key:X2}" : pair.Value)).ToArray()
-                    : fallbackOptions;
+                // 读取前捕获 generation：若期间发生 invalidate/clear，提交时会被拒绝。
+                var snapshotGeneration = BeginVcpSnapshotRead(monitor.Id);
+                var capabilitiesClock = Stopwatch.StartNew();
                 try
                 {
-                    var value = await _backend.ReadVcpAsync(monitor.Id, code);
-                    DiagnosticLog.Write("INFO", "control.vcp.readable", $"code=0x{code:X2} current={value.Current} maximum={value.Maximum}");
-                    discrete.Add(new VcpControlViewModel(this, code, name, false,
-                        monitor.Id, 0, null, value.Current, options));
+                    capabilities = await _backend.GetCapabilitiesAsync(monitor.Id);
                 }
                 catch (Exception exception)
                 {
-                    DiagnosticLog.Write("WARN", "control.vcp.unreadable", $"code=0x{code:X2} errorType={exception.GetType().Name} message={exception.Message}");
-                    discrete.Add(new VcpControlViewModel(this, code, name, false,
-                        monitor.Id, 0, exception.Message, null, options));
+                    // 能力查询抛异常时先记下耗时再原样抛出：上层失败路径不变，但日志不再是 -1。
+                    capabilitiesMs = capabilitiesClock.ElapsedMilliseconds;
+                    DiagnosticLog.Write("WARN", "control.capabilities.failed",
+                        $"monitor={monitor.Id.Value}; elapsedMs={capabilitiesMs}; errorType={exception.GetType().Name}; message={exception.Message}");
+                    throw;
+                }
+                capabilitiesMs = capabilitiesClock.ElapsedMilliseconds;
+                // 后端可能命中自己的能力缓存；具体来源由 ddcci.capabilities.cache.* 记录。
+                var features = GetAdvertisedFeatures(capabilities);
+                capabilityListEmpty = features.Count == 0;
+                DiagnosticLog.Write(features.Count == 0 ? "WARN" : "INFO", "control.capabilities.loaded",
+                    $"monitor={monitor.Id.Value}; rawFeatureCount={capabilities.VcpFeatures.Count}; acceptedFeatureCount={features.Count}; rawResponsePresent={!string.IsNullOrWhiteSpace(capabilities.RawCapabilities)}; continuousCandidates={ContinuousCodes.Length}; discreteCandidates={DiscreteCodes.Length}; cacheSource=hardware");
+
+                var values = new Dictionary<byte, VcpValue>();
+                var readErrors = new Dictionary<byte, string>();
+                foreach (var code in ContinuousCodes)
+                {
+                    if (!features.TryGetValue(code, out _)) continue;
+                    var readClock = Stopwatch.StartNew();
+                    try
+                    {
+                        var value = await _backend.ReadVcpAsync(monitor.Id, code);
+                        var readMs = readClock.ElapsedMilliseconds;
+                        vcpReadAttempts++;
+                        vcpReadsMs += readMs;
+                        DiagnosticLog.Write("INFO", "control.vcp.readable", $"code=0x{code:X2} current={value.Current} maximum={value.Maximum}; elapsedMs={readMs}");
+                        values[code] = value;
+                    }
+                    catch (Exception exception)
+                    {
+                        // 读失败往往就是切换慢的原因（DDC/CI 超时），耗时必须与成功读一样可见。
+                        var readMs = readClock.ElapsedMilliseconds;
+                        vcpReadAttempts++;
+                        vcpReadsMs += readMs;
+                        DiagnosticLog.Write("WARN", "control.vcp.unreadable", $"code=0x{code:X2} errorType={exception.GetType().Name} message={exception.Message}; elapsedMs={readMs}");
+                        readErrors[code] = exception.Message;
+                    }
+                }
+
+                foreach (var code in DiscreteCodes)
+                {
+                    if (!features.TryGetValue(code, out _)) continue;
+                    var readClock = Stopwatch.StartNew();
+                    try
+                    {
+                        var value = await _backend.ReadVcpAsync(monitor.Id, code);
+                        var readMs = readClock.ElapsedMilliseconds;
+                        vcpReadAttempts++;
+                        vcpReadsMs += readMs;
+                        DiagnosticLog.Write("INFO", "control.vcp.readable", $"code=0x{code:X2} current={value.Current} maximum={value.Maximum}; elapsedMs={readMs}");
+                        values[code] = value;
+                    }
+                    catch (Exception exception)
+                    {
+                        // 与连续通道一致：失败的读也计入尝试次数与耗时。
+                        var readMs = readClock.ElapsedMilliseconds;
+                        vcpReadAttempts++;
+                        vcpReadsMs += readMs;
+                        DiagnosticLog.Write("WARN", "control.vcp.unreadable", $"code=0x{code:X2} errorType={exception.GetType().Name} message={exception.Message}; elapsedMs={readMs}");
+                        readErrors[code] = exception.Message;
+                    }
+                }
+
+                BuildControlsFromValues(monitor, features, values, readErrors, continuous, discrete);
+                // 只缓存完整读取：任一广告码失败都说明快照不完整，不能替代硬件读取。
+                if (readErrors.Count > 0)
+                {
+                    DiagnosticLog.Write("WARN", "control.vcp.snapshot.skip",
+                        $"monitor={monitor.Id.Value}; reason=partial-read; failedCodeCount={readErrors.Count}; failedCodes={string.Join(",", readErrors.Keys.Select(code => $"0x{code:X2}"))}");
+                }
+                else if (values.Count > 0)
+                {
+                    // generation 不匹配（读取期间发生写入/扫描作废）时返回 false，快照被丢弃。
+                    if (!StoreVcpSnapshot(monitor.Id, snapshotGeneration, capabilities, values))
+                    {
+                        DiagnosticLog.Write("WARN", "control.vcp.snapshot.skip",
+                            $"monitor={monitor.Id.Value}; reason=invalidated-during-read");
+                    }
                 }
             }
         }
         finally
         {
-            _deviceGate.Release();
+            gate.Release();
+            // 前台租约不在这里释放：它由外层选择包装/扫描的 using 声明持有，
+            // 这样 flush 抛异常或提前返回时计数也不会卡住。
+            DiagnosticLog.Write("INFO", "control.capabilities.timing",
+                $"monitor={monitor.Id.Value}; gateWaitMs={gateWaitMs}; capabilitiesMs={capabilitiesMs}; vcpReadAttempts={vcpReadAttempts}; vcpReadsMs={vcpReadsMs}; cacheSource={cacheSource}; stageTotalMs={stageClock.ElapsedMilliseconds}");
         }
 
         if (loadVersion != Volatile.Read(ref _loadVersion) || SelectedMonitor?.Id != monitor.Id)
@@ -983,7 +1098,13 @@ public sealed partial class ControlViewModel : ObservableObject
 
         // 在控制列表填充后初始化曲线，使用本次 MonitorCapabilities 与当前 VCP 控件读值。
         // capabilities 为空且无旧控件时，InitializeCurvesAsync 会将曲线范围标记为 unsupported。
+        var curvesClock = Stopwatch.StartNew();
         await InitializeCurvesAsync(monitor, capabilities, loadVersion);
+        DiagnosticLog.Write("INFO", "control.curves.initialize.timing",
+            $"monitor={monitor.Id.Value}; elapsedMs={curvesClock.ElapsedMilliseconds}");
+
+        // 选中显示器的 DDC/控制加载已完成：为其余已发现的显示器排队后台预取（不阻塞、不更新绑定控件）。
+        StartPrefetch();
     }
 
     /// <summary>
@@ -1070,6 +1191,7 @@ public sealed partial class ControlViewModel : ObservableObject
 
     private async Task LoadRefreshRateModesAsync(MonitorDescriptor monitor, long loadVersion)
     {
+        var stageClock = Stopwatch.StartNew();
         ClearRefreshRateModes();
         if (_displaySettingsBackend is null)
         {
@@ -1080,9 +1202,28 @@ public sealed partial class ControlViewModel : ObservableObject
         IsLoadingRefreshRates = true;
         RefreshRateError = null;
         RefreshRateStatusText = "正在读取可用刷新率…";
+        // -1 表示该阶段未执行（能力不支持 HDR/模式枚举、被更新的加载取代）；capabilitiesMs 抛异常时也会写入。
+        var capabilitiesMs = -1L;
+        var hdrStateMs = -1L;
+        var modesMs = -1L;
+        var modeCount = 0;
         try
         {
-            var capabilities = await _displaySettingsBackend.GetCapabilitiesAsync(monitor.Id);
+            var capabilitiesClock = Stopwatch.StartNew();
+            PlatformDisplayCapabilities capabilities;
+            try
+            {
+                capabilities = await _displaySettingsBackend.GetCapabilitiesAsync(monitor.Id);
+            }
+            catch (Exception exception)
+            {
+                // 与 DDC/CI 能力查询一致：抛异常时先记录耗时再原样抛出，timing 行不再是 -1。
+                capabilitiesMs = capabilitiesClock.ElapsedMilliseconds;
+                DiagnosticLog.Write("WARN", "display.refresh-rate.capabilities_failed",
+                    $"monitor={monitor.Id.Value}; elapsedMs={capabilitiesMs}; errorType={exception.GetType().Name}; message={exception.Message}");
+                throw;
+            }
+            capabilitiesMs = capabilitiesClock.ElapsedMilliseconds;
             if (loadVersion != Volatile.Read(ref _loadVersion) || SelectedMonitor?.Id != monitor.Id) return;
 
             CanSetRefreshRate = capabilities.SetRefreshRate == CapabilityAvailability.Supported;
@@ -1091,7 +1232,9 @@ public sealed partial class ControlViewModel : ObservableObject
                              capabilities.SetHdr == CapabilityAvailability.Supported;
             if (IsHdrSupported)
             {
+                var hdrClock = Stopwatch.StartNew();
                 var hdrState = await _displaySettingsBackend.GetHdrStateAsync(monitor.Id);
+                hdrStateMs = hdrClock.ElapsedMilliseconds;
                 IsHdrSupported = hdrState.IsSupported;
                 IsHdrEnabled = hdrState.IsEnabled;
                 HdrStatus = IsHdrSupported ? (IsHdrEnabled ? "HDR 已开启。" : "HDR 已关闭。") : "当前显示器不支持 HDR。";
@@ -1107,7 +1250,9 @@ public sealed partial class ControlViewModel : ObservableObject
                 return;
             }
 
+            var modesClock = Stopwatch.StartNew();
             var modes = await _displaySettingsBackend.GetAvailableModesAsync(monitor.Id);
+            modesMs = modesClock.ElapsedMilliseconds;
             if (loadVersion != Volatile.Read(ref _loadVersion) || SelectedMonitor?.Id != monitor.Id) return;
 
             var currentMode = modes.FirstOrDefault(mode => mode.IsCurrent);
@@ -1133,6 +1278,7 @@ public sealed partial class ControlViewModel : ObservableObject
                 .ThenBy(mode => mode.Height);
 
             var allModes = uniqueModes.ToArray();
+            modeCount = allModes.Length;
             _availableDisplayModes = allModes;
             _availableDisplayModesMonitorId = monitor.Id.Value;
             if (SelectedProfile is not null || IsEditingProfile) RebuildProfileSettingItems(SelectedProfile);
@@ -1180,6 +1326,9 @@ public sealed partial class ControlViewModel : ObservableObject
             {
                 IsLoadingRefreshRates = false;
             }
+
+            DiagnosticLog.Write("INFO", "display.refresh-rate.timing",
+                $"monitor={monitor.Id.Value}; capabilitiesMs={capabilitiesMs}; hdrStateMs={hdrStateMs}; modesMs={modesMs}; modeCount={modeCount}; totalMs={stageClock.ElapsedMilliseconds}");
         }
     }
 

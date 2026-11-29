@@ -233,9 +233,13 @@ public sealed partial class ControlViewModel : ObservableObject
             }
             try
             {
-                await _deviceGate.WaitAsync();
+                // 只取这台显示器的锁：写+读回按显示器串行，不同显示器互不阻塞。
+                var gate = MonitorGate(monitor.Id);
+                await gate.WaitAsync();
                 try
                 {
+                    // 预设自动化写入同样先作废快照，失败写入的副作用不能留给缓存。
+                    InvalidateVcpSnapshot(monitor.Id, "profile-automation-write");
                     await _backend.WriteVcpAsync(monitor.Id, entry.Key, entry.Value);
                     var actual = await _backend.ReadVcpAsync(monitor.Id, entry.Key);
                     if (actual.Current != entry.Value) throw new InvalidOperationException($"读回值为 {actual.Current}，目标值为 {entry.Value}。");
@@ -243,7 +247,7 @@ public sealed partial class ControlViewModel : ObservableObject
                     _curveScheduler?.NotifyExternalVcpWrite(monitor.Id, entry.Key, actual.Current, verified: true);
                     applied++;
                 }
-                finally { _deviceGate.Release(); }
+                finally { gate.Release(); }
             }
             catch (Exception exception)
             {

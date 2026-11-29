@@ -24,7 +24,9 @@ public sealed partial class ControlViewModel : ObservableObject
         StatusText = $"正在写入 {control.Name}…";
         DiagnosticLog.Write("INFO", "control.vcp.apply.started", $"code=0x{control.Code:X2} target={value}");
         control.IsWriting = true;
-        await _deviceGate.WaitAsync();
+        // 只取这台显示器的锁：写+读回仍按显示器串行，不同显示器互不阻塞。
+        var gate = MonitorGate(monitor.Id);
+        await gate.WaitAsync();
         try
         {
             if (SelectedMonitor?.Id != monitor.Id) return;
@@ -32,6 +34,8 @@ public sealed partial class ControlViewModel : ObservableObject
             Exception? writeError = null;
             try
             {
+                // 写之前作废快照：失败的写入也可能已经改变硬件，缓存值不可再信。
+                InvalidateVcpSnapshot(monitor.Id, "manual-control-write");
                 await _backend.WriteVcpAsync(monitor.Id, control.Code, value);
             }
             catch (Exception exception)
@@ -100,7 +104,7 @@ public sealed partial class ControlViewModel : ObservableObject
         }
         finally
         {
-            _deviceGate.Release();
+            gate.Release();
             control.IsWriting = false;
         }
     }

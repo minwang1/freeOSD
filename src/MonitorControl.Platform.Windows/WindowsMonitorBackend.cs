@@ -24,6 +24,12 @@ public sealed class WindowsMonitorBackend : IMonitorBackend, IMonitorLayoutProvi
     private const int InvalidDdcciCommandError = unchecked((int)0xC0262589);
     private readonly object _sync = new();
     private Dictionary<MonitorId, MonitorRoute> _routes = new();
+    // 路由表版本：每次发现成功替换路由表时自增。读取开始时捕获，写回缓存前校验，
+    // 因此跨越一次扫描的旧读取不会把扫描前的能力写回缓存（见 TryStoreCapabilityCache）。
+    private long _routeEpoch;
+    // 成功且非空的能力响应缓存：切换显示器时同一台显示器不必再走一次 ~1.2s 的 DDC/CI 能力查询。
+    // 只在 _sync 内访问；发现流程成功替换路由表后整体清空（见 DiscoverMonitorsAsync）。
+    private readonly Dictionary<MonitorId, MonitorCapabilities> _capabilityCache = new();
     private readonly ConcurrentDictionary<MonitorId, SemaphoreSlim> _monitorGates = new();
 
     public async ValueTask<IReadOnlyList<MonitorDescriptor>> DiscoverMonitorsAsync(CancellationToken cancellationToken = default)
@@ -53,7 +59,16 @@ public sealed class WindowsMonitorBackend : IMonitorBackend, IMonitorLayoutProvi
                         Model: identity?.Model,
                         ConnectionDescription: item.DisplayName));
                 }
-                lock (_sync) _routes = routes;
+                lock (_sync)
+                {
+                    _routes = routes;
+                    // 路由替换、epoch 自增与缓存清空在同一个临界区内完成：并发的读取要么在替换前
+                    // 写入（随后被清空），要么在替换后写入（epoch 不匹配而被拒绝），不会残留旧能力。
+                    _routeEpoch++;
+                    var clearedEntries = _capabilityCache.Count;
+                    _capabilityCache.Clear();
+                    Trace.TraceInformation($"ddcci.capabilities.cache.invalidated reason=discovery-replaced-routes clearedEntries={clearedEntries} routeCount={routes.Count} routeEpoch={_routeEpoch}");
+                }
                 return descriptors;
             }
             finally
@@ -100,96 +115,291 @@ public sealed class WindowsMonitorBackend : IMonitorBackend, IMonitorLayoutProvi
         }, cancellationToken).ConfigureAwait(false);
     }
 
-    public ValueTask<MonitorCapabilities> GetCapabilitiesAsync(MonitorId monitorId, CancellationToken cancellationToken = default) =>
-        WithMonitorAsync(monitorId, cancellationToken, (handle, token) =>
+    /// <summary>
+    /// Serves a previously read capability string from the in-memory cache when one exists, so a
+    /// monitor switch does not pay for another native capability round-trip. Only successful,
+    /// non-empty responses are cached; the cache is dropped when discovery replaces the route map.
+    /// </summary>
+    public ValueTask<MonitorCapabilities> GetCapabilitiesAsync(MonitorId monitorId, CancellationToken cancellationToken = default)
+    {
+        lock (_sync)
         {
-            var raw = ReadCapabilities(handle);
-            var features = ParseCapabilities(raw);
-            Trace.TraceInformation($"ddcci.capabilities.completed featureCount={features.Count} responseReceived={!string.IsNullOrWhiteSpace(raw)}");
-            return ValueTask.FromResult(new MonitorCapabilities(features, raw, Limitations: string.IsNullOrWhiteSpace(raw) ? ["The monitor did not return a DDC/CI capability string."] : null));
+            if (_capabilityCache.TryGetValue(monitorId, out var cached))
+            {
+                Trace.TraceInformation($"ddcci.capabilities.cache.hit monitor={monitorId.Value} featureCount={cached.VcpFeatures.Count} responseLength={cached.RawCapabilities?.Length ?? 0}");
+                return ValueTask.FromResult(cached);
+            }
+        }
+
+        Trace.TraceInformation($"ddcci.capabilities.cache.miss monitor={monitorId.Value}");
+        return ReadCapabilitiesFromHardwareAsync(monitorId, cancellationToken);
+    }
+
+    /// <summary>
+    /// Writes a capability response into the cache only while the route epoch it was read under is
+    /// still current. Discovery bumps the epoch and clears the cache inside one critical section, so a
+    /// read that straddles a rescan is rejected instead of resurrecting pre-rescan capabilities.
+    /// </summary>
+    private bool TryStoreCapabilityCache(MonitorId id, long routeEpoch, MonitorCapabilities capabilities)
+    {
+        lock (_sync)
+        {
+            if (routeEpoch != _routeEpoch) return false;
+            _capabilityCache[id] = capabilities;
+            return true;
+        }
+    }
+
+    private async ValueTask<MonitorCapabilities> ReadCapabilitiesFromHardwareAsync(MonitorId monitorId, CancellationToken cancellationToken) =>
+        await WithMonitorAsync(monitorId, "capabilities", cancellationToken, (handle, routeEpoch, token) =>
+        {
+            var identity = $"monitor={monitorId.Value}";
+            var readClock = Stopwatch.StartNew();
+            var raw = ReadCapabilities(handle, identity);
+            var readMs = readClock.ElapsedMilliseconds;
+            var parseClock = Stopwatch.StartNew();
+            var features = ParseCapabilities(raw, identity);
+            // readMs 只含 GetCapabilitiesStringLength 与 CapabilitiesRequestAndCapabilitiesReply（含重试与退避），
+            // parseMs 只含字符串解析，elapsedMs 是回调总时长；三者相加即可定位 1.2s 落在哪一段。
+            Trace.TraceInformation($"ddcci.capabilities.completed {identity} featureCount={features.Count} responseReceived={!string.IsNullOrWhiteSpace(raw)} readMs={readMs} parseMs={parseClock.ElapsedMilliseconds} elapsedMs={readClock.ElapsedMilliseconds}");
+            var capabilities = new MonitorCapabilities(features, raw, Limitations: string.IsNullOrWhiteSpace(raw) ? ["The monitor did not return a DDC/CI capability string."] : null);
+            if (string.IsNullOrWhiteSpace(raw))
+            {
+                // 空响应不缓存：它只代表“这次没读到”，缓存下来会让后续加载误判为不支持。
+                Trace.TraceWarning($"ddcci.capabilities.cache.skip {identity} reason=empty-response");
+            }
+            else if (TryStoreCapabilityCache(monitorId, routeEpoch, capabilities))
+            {
+                Trace.TraceInformation($"ddcci.capabilities.cache.store {identity} featureCount={features.Count} responseLength={raw.Length} routeEpoch={routeEpoch}");
+            }
+            else
+            {
+                // 读取跨越了一次发现替换（MonitorId 可能不变）：这份能力属于旧路由，不写回缓存。
+                Trace.TraceWarning($"ddcci.capabilities.cache.skip {identity} reason=route-replaced routeEpoch={routeEpoch}");
+            }
+
+            return ValueTask.FromResult(capabilities);
         });
 
     public ValueTask<VcpValue> ReadVcpAsync(MonitorId monitorId, byte code, CancellationToken cancellationToken = default) =>
-        WithMonitorAsync(monitorId, cancellationToken, (handle, cancellation) =>
+        WithMonitorAsync(monitorId, "vcp.read", cancellationToken, (handle, _, cancellation) =>
         {
-            Trace.TraceInformation($"ddcci.vcp.read.started code=0x{code:X2}");
+            var identity = $"monitor={monitorId.Value}";
+            Trace.TraceInformation($"ddcci.vcp.read.started {identity} code=0x{code:X2}");
+            // 直接测量原生 GetVCPFeatureAndVCPFeatureReply：约 60ms/次的耗时全部落在这里。
+            var readClock = Stopwatch.StartNew();
             if (!Native.GetVCPFeatureAndVCPFeatureReply(handle, code, out var type, out var current, out var maximum))
             {
                 var errorCode = Marshal.GetLastPInvokeError();
-                Trace.TraceWarning($"ddcci.vcp.read.failed code=0x{code:X2} win32Error={errorCode}");
+                Trace.TraceWarning($"ddcci.vcp.read.failed {identity} code=0x{code:X2} elapsedMs={readClock.ElapsedMilliseconds} win32Error={errorCode}");
                 throw NativeError(BackendErrorKind.ReadFailure, $"Could not read VCP 0x{code:X2}.", monitorId, code, errorCode);
             }
-            Trace.TraceInformation($"ddcci.vcp.read.completed code=0x{code:X2} vcpType={type} current={current} maximum={maximum}");
+            Trace.TraceInformation($"ddcci.vcp.read.completed {identity} code=0x{code:X2} elapsedMs={readClock.ElapsedMilliseconds} vcpType={type} current={current} maximum={maximum}");
             return ValueTask.FromResult(new VcpValue(code, current, maximum));
         });
 
     public ValueTask WriteVcpAsync(MonitorId monitorId, byte code, uint value, CancellationToken cancellationToken = default) =>
-        WithMonitorAsync(monitorId, cancellationToken, (handle, _) =>
+        WithMonitorAsync(monitorId, "vcp.write", cancellationToken, (handle, _, _) =>
         {
-            Trace.TraceInformation($"ddcci.vcp.write.started code=0x{code:X2} target={value}");
+            var identity = $"monitor={monitorId.Value}";
+            Trace.TraceInformation($"ddcci.vcp.write.started {identity} code=0x{code:X2} target={value}");
+            var writeClock = Stopwatch.StartNew();
             if (!Native.SetVCPFeature(handle, code, value))
             {
                 var errorCode = Marshal.GetLastPInvokeError();
-                Trace.TraceWarning($"ddcci.vcp.write.failed code=0x{code:X2} target={value} win32Error={errorCode}");
+                Trace.TraceWarning($"ddcci.vcp.write.failed {identity} code=0x{code:X2} target={value} elapsedMs={writeClock.ElapsedMilliseconds} win32Error={errorCode}");
                 throw NativeError(BackendErrorKind.WriteFailure, $"Could not write VCP 0x{code:X2}.", monitorId, code, errorCode);
             }
-            Trace.TraceInformation($"ddcci.vcp.write.completed code=0x{code:X2} target={value}");
+            Trace.TraceInformation($"ddcci.vcp.write.completed {identity} code=0x{code:X2} target={value} elapsedMs={writeClock.ElapsedMilliseconds}");
             return ValueTask.CompletedTask;
         });
 
-    private async ValueTask<T> WithMonitorAsync<T>(MonitorId id, CancellationToken token, Func<IntPtr, CancellationToken, ValueTask<T>> action)
+    /// <summary>
+    /// Shared DDC/CI funnel: route lookup, per-monitor serialization gate, physical-monitor open and
+    /// the native callback. Every stage is timed and the total is written in the finally block, so a
+    /// throwing operation still reports where its time went. <paramref name="operation"/> labels the
+    /// caller (capabilities / vcp.read / vcp.write) and the identity carries monitor + display.
+    /// The callback also receives the route epoch captured with the route, so a caller that caches
+    /// results can refuse to store anything read under a route that discovery has since replaced.
+    /// </summary>
+    private async ValueTask<T> WithMonitorAsync<T>(MonitorId id, string operation, CancellationToken token, Func<IntPtr, long, CancellationToken, ValueTask<T>> action)
     {
+        var totalClock = Stopwatch.StartNew();
         EnsureWindows(); token.ThrowIfCancellationRequested();
+        var routeClock = Stopwatch.StartNew();
         MonitorRoute route;
+        long routeEpoch;
         lock (_sync)
+        {
             if (!_routes.TryGetValue(id, out route!))
+            {
+                Trace.TraceWarning($"ddcci.route.lookup.failed monitor={id.Value} operation={operation} elapsedMs={routeClock.ElapsedMilliseconds} reason=stale-monitor-id");
                 throw new BackendOperationException(BackendErrorKind.Disconnected, "Monitor ID is stale; rescan monitors.", id);
+            }
+
+            // 与路由查找同一临界区：epoch 一定属于这条路由，不会错配到替换后的路由表。
+            routeEpoch = _routeEpoch;
+        }
+
+        var routeLookupMs = routeClock.ElapsedMilliseconds;
+        var identity = $"monitor={id.Value} display={route.DisplayName} index={route.Index}";
+        Trace.TraceInformation($"ddcci.route.lookup {identity} operation={operation} elapsedMs={routeLookupMs}");
 
         var gate = _monitorGates.GetOrAdd(id, static _ => new SemaphoreSlim(1, 1));
-        await gate.WaitAsync(token).ConfigureAwait(false);
+        var gateClock = Stopwatch.StartNew();
+        try
+        {
+            await gate.WaitAsync(token).ConfigureAwait(false);
+        }
+        catch
+        {
+            // 等锁期间被取消/失败同样输出耗时，然后原样抛出。
+            Trace.TraceWarning($"ddcci.gate.wait.failed {identity} operation={operation} elapsedMs={gateClock.ElapsedMilliseconds}");
+            throw;
+        }
+        var gateWaitMs = gateClock.ElapsedMilliseconds;
+        Trace.TraceInformation($"ddcci.gate.wait {identity} operation={operation} elapsedMs={gateWaitMs}");
+
+        // 这两段在 Task.Run 内执行，但外层 finally 的总时长要能看到，所以在闭包外声明。
+        var openMs = -1L;
+        var callbackMs = -1L;
         try
         {
             return await Task.Run(async () =>
             {
-                using var safeHandle = OpenMonitor(route, token);
-                token.ThrowIfCancellationRequested();
-                return await action(safeHandle.DangerousGetHandle(), token).ConfigureAwait(false);
+                var openClock = Stopwatch.StartNew();
+                SafePhysicalMonitorHandle safeHandle;
+                try
+                {
+                    safeHandle = OpenMonitor(route, identity, operation, token);
+                }
+                finally
+                {
+                    // OpenMonitor 抛异常时该阶段同样跑过，耗时必须落盘，不能停在 -1。
+                    openMs = openClock.ElapsedMilliseconds;
+                }
+
+                using (safeHandle)
+                {
+                    token.ThrowIfCancellationRequested();
+                    var callbackClock = Stopwatch.StartNew();
+                    try
+                    {
+                        return await action(safeHandle.DangerousGetHandle(), routeEpoch, token).ConfigureAwait(false);
+                    }
+                    finally
+                    {
+                        callbackMs = callbackClock.ElapsedMilliseconds;
+                    }
+                }
             }, token).ConfigureAwait(false);
         }
         finally
         {
             gate.Release();
+            Trace.TraceInformation($"ddcci.backend.operation {identity} operation={operation} routeLookupMs={routeLookupMs} gateWaitMs={gateWaitMs} openMs={openMs} callbackMs={callbackMs} totalMs={totalClock.ElapsedMilliseconds}");
         }
     }
 
-    private async ValueTask WithMonitorAsync(MonitorId id, CancellationToken token, Func<IntPtr, CancellationToken, ValueTask> action)
+    private async ValueTask WithMonitorAsync(MonitorId id, string operation, CancellationToken token, Func<IntPtr, long, CancellationToken, ValueTask> action)
     {
+        var totalClock = Stopwatch.StartNew();
         EnsureWindows(); token.ThrowIfCancellationRequested();
+        var routeClock = Stopwatch.StartNew();
         MonitorRoute route;
+        long routeEpoch;
         lock (_sync)
+        {
             if (!_routes.TryGetValue(id, out route!))
+            {
+                Trace.TraceWarning($"ddcci.route.lookup.failed monitor={id.Value} operation={operation} elapsedMs={routeClock.ElapsedMilliseconds} reason=stale-monitor-id");
                 throw new BackendOperationException(BackendErrorKind.Disconnected, "Monitor ID is stale; rescan monitors.", id);
+            }
+
+            routeEpoch = _routeEpoch;
+        }
+
+        var routeLookupMs = routeClock.ElapsedMilliseconds;
+        var identity = $"monitor={id.Value} display={route.DisplayName} index={route.Index}";
+        Trace.TraceInformation($"ddcci.route.lookup {identity} operation={operation} elapsedMs={routeLookupMs}");
 
         var gate = _monitorGates.GetOrAdd(id, static _ => new SemaphoreSlim(1, 1));
-        await gate.WaitAsync(token).ConfigureAwait(false);
+        var gateClock = Stopwatch.StartNew();
+        try
+        {
+            await gate.WaitAsync(token).ConfigureAwait(false);
+        }
+        catch
+        {
+            // 等锁期间被取消/失败同样输出耗时，然后原样抛出。
+            Trace.TraceWarning($"ddcci.gate.wait.failed {identity} operation={operation} elapsedMs={gateClock.ElapsedMilliseconds}");
+            throw;
+        }
+        var gateWaitMs = gateClock.ElapsedMilliseconds;
+        Trace.TraceInformation($"ddcci.gate.wait {identity} operation={operation} elapsedMs={gateWaitMs}");
+
+        var openMs = -1L;
+        var callbackMs = -1L;
         try
         {
             await Task.Run(async () =>
             {
-                using var safeHandle = OpenMonitor(route, token);
-                token.ThrowIfCancellationRequested();
-                await action(safeHandle.DangerousGetHandle(), token).ConfigureAwait(false);
+                var openClock = Stopwatch.StartNew();
+                SafePhysicalMonitorHandle safeHandle;
+                try
+                {
+                    safeHandle = OpenMonitor(route, identity, operation, token);
+                }
+                finally
+                {
+                    // 与泛型重载一致：open 抛异常时也记录耗时，句柄释放与异常传播不变。
+                    openMs = openClock.ElapsedMilliseconds;
+                }
+
+                using (safeHandle)
+                {
+                    token.ThrowIfCancellationRequested();
+                    var callbackClock = Stopwatch.StartNew();
+                    try
+                    {
+                        await action(safeHandle.DangerousGetHandle(), routeEpoch, token).ConfigureAwait(false);
+                    }
+                    finally
+                    {
+                        callbackMs = callbackClock.ElapsedMilliseconds;
+                    }
+                }
             }, token).ConfigureAwait(false);
         }
         finally
         {
             gate.Release();
+            Trace.TraceInformation($"ddcci.backend.operation {identity} operation={operation} routeLookupMs={routeLookupMs} gateWaitMs={gateWaitMs} openMs={openMs} callbackMs={callbackMs} totalMs={totalClock.ElapsedMilliseconds}");
         }
     }
 
-    private static SafePhysicalMonitorHandle OpenMonitor(MonitorRoute route, CancellationToken token)
+    /// <summary>
+    /// Enumerates the physical monitors and opens the one matching the cached route. Both the
+    /// enumeration and the overall open are timed; a missing handle or a throwing enumeration
+    /// reports elapsed time before the exception propagates unchanged.
+    /// </summary>
+    private static SafePhysicalMonitorHandle OpenMonitor(MonitorRoute route, string identity, string operation, CancellationToken token)
     {
-        var discovered = EnumeratePhysicalMonitors(token);
+        var openClock = Stopwatch.StartNew();
+        var enumerateClock = Stopwatch.StartNew();
+        List<DiscoveredMonitor> discovered;
+        try
+        {
+            discovered = EnumeratePhysicalMonitors(token);
+        }
+        catch (Exception exception)
+        {
+            // 枚举本身失败（例如 DDC/CI 不可用）也要有耗时，然后原样抛出。
+            Trace.TraceWarning($"ddcci.monitor.enumerate.failed {identity} operation={operation} elapsedMs={enumerateClock.ElapsedMilliseconds} errorType={exception.GetType().Name} message={exception.Message}");
+            throw;
+        }
+        var enumerateMs = enumerateClock.ElapsedMilliseconds;
+        Trace.TraceInformation($"ddcci.monitor.enumerate {identity} operation={operation} count={discovered.Count} elapsedMs={enumerateMs}");
         SafePhysicalMonitorHandle? selected = null;
         try
         {
@@ -206,15 +416,22 @@ public sealed class WindowsMonitorBackend : IMonitorBackend, IMonitorLayoutProvi
                 }
             }
         }
-        catch
+        catch (Exception exception)
         {
             foreach (var item in discovered)
                 if (!ReferenceEquals(item.Handle, selected)) item.Handle.Dispose();
             selected?.Dispose();
+            Trace.TraceWarning($"ddcci.monitor.open.failed {identity} operation={operation} enumerateMs={enumerateMs} elapsedMs={openClock.ElapsedMilliseconds} errorType={exception.GetType().Name} message={exception.Message}");
             throw;
         }
 
-        if (selected is not null) return selected;
+        if (selected is not null)
+        {
+            Trace.TraceInformation($"ddcci.monitor.open.completed {identity} operation={operation} enumerateMs={enumerateMs} elapsedMs={openClock.ElapsedMilliseconds}");
+            return selected;
+        }
+
+        Trace.TraceWarning($"ddcci.monitor.open.failed {identity} operation={operation} enumerateMs={enumerateMs} elapsedMs={openClock.ElapsedMilliseconds} reason=physical-monitor-not-found");
         throw new BackendOperationException(BackendErrorKind.Disconnected, "The physical monitor is no longer available.");
     }
 
@@ -490,32 +707,41 @@ public sealed class WindowsMonitorBackend : IMonitorBackend, IMonitorLayoutProvi
         product = productCode;
     }
 
-    private static string ReadCapabilities(IntPtr handle)
+    /// <summary>
+    /// Reads the DDC/CI capability string with one retry. Each attempt times the length query and
+    /// the request/reply separately, including the failing attempts, so a slow or absent capability
+    /// string can be attributed to the native call rather than to the retry backoff.
+    /// </summary>
+    private static string ReadCapabilities(IntPtr handle, string identity)
     {
         const int maxAttempts = 2;
         for (var attempt = 1; attempt <= maxAttempts; attempt++)
         {
+            var lengthClock = Stopwatch.StartNew();
             if (!Native.GetCapabilitiesStringLength(handle, out var length))
             {
                 var error = Marshal.GetLastPInvokeError();
-                Trace.TraceWarning($"ddcci.capabilities.length.failed attempt={attempt} win32Error={error}");
+                Trace.TraceWarning($"ddcci.capabilities.length.failed {identity} attempt={attempt} elapsedMs={lengthClock.ElapsedMilliseconds} win32Error={error}");
             }
             else if (length == 0 || length > 65536)
             {
-                Trace.TraceWarning($"ddcci.capabilities.length.invalid attempt={attempt} length={length}");
+                Trace.TraceWarning($"ddcci.capabilities.length.invalid {identity} attempt={attempt} length={length} elapsedMs={lengthClock.ElapsedMilliseconds}");
             }
             else
             {
+                // 成功路径也要有耗时：用户日志里 ~1.2s 可能落在这次长度查询而不是请求/应答上。
+                Trace.TraceInformation($"ddcci.capabilities.length.completed {identity} attempt={attempt} length={length} elapsedMs={lengthClock.ElapsedMilliseconds}");
                 var buffer = new StringBuilder((int)length + 1);
+                var requestClock = Stopwatch.StartNew();
                 if (Native.CapabilitiesRequestAndCapabilitiesReply(handle, buffer, length))
                 {
                     var response = buffer.ToString();
-                    Trace.TraceInformation($"ddcci.capabilities.response.completed attempt={attempt} length={length} responseLength={response.Length} hasVcpSection={Regex.IsMatch(response, @"vcp\s*\(", RegexOptions.IgnoreCase)}");
+                    Trace.TraceInformation($"ddcci.capabilities.response.completed {identity} attempt={attempt} length={length} elapsedMs={requestClock.ElapsedMilliseconds} responseLength={response.Length} hasVcpSection={Regex.IsMatch(response, @"vcp\s*\(", RegexOptions.IgnoreCase)}");
                     return response;
                 }
 
                 var error = Marshal.GetLastPInvokeError();
-                Trace.TraceWarning($"ddcci.capabilities.response.failed attempt={attempt} length={length} win32Error={error}");
+                Trace.TraceWarning($"ddcci.capabilities.response.failed {identity} attempt={attempt} length={length} elapsedMs={requestClock.ElapsedMilliseconds} win32Error={error}");
             }
 
             if (attempt < maxAttempts) Thread.Sleep(150);
@@ -524,12 +750,13 @@ public sealed class WindowsMonitorBackend : IMonitorBackend, IMonitorLayoutProvi
         return string.Empty;
     }
 
-    private static IReadOnlyList<VcpFeature> ParseCapabilities(string capabilities)
+    private static IReadOnlyList<VcpFeature> ParseCapabilities(string capabilities, string identity)
     {
+        var parseClock = Stopwatch.StartNew();
         var start = Regex.Match(capabilities, @"vcp\s*\(", RegexOptions.IgnoreCase);
         if (!start.Success)
         {
-            Trace.TraceWarning($"ddcci.capabilities.parse.failed reason=vcp-section-not-found responseLength={capabilities.Length}");
+            Trace.TraceWarning($"ddcci.capabilities.parse.failed {identity} reason=vcp-section-not-found elapsedMs={parseClock.ElapsedMilliseconds} responseLength={capabilities.Length}");
             return [];
         }
         var open = capabilities.IndexOf('(', start.Index);
@@ -541,7 +768,7 @@ public sealed class WindowsMonitorBackend : IMonitorBackend, IMonitorLayoutProvi
         }
         if (depth != 0)
         {
-            Trace.TraceWarning("ddcci.capabilities.parse.failed reason=unbalanced-vcp-section");
+            Trace.TraceWarning($"ddcci.capabilities.parse.failed {identity} reason=unbalanced-vcp-section elapsedMs={parseClock.ElapsedMilliseconds}");
             return [];
         }
         var body = capabilities[(open + 1)..(end - 1)];
@@ -568,7 +795,7 @@ public sealed class WindowsMonitorBackend : IMonitorBackend, IMonitorLayoutProvi
             features.Add(new VcpFeature(code, FeatureNames.GetValueOrDefault(code), values.Count == 0 ? VcpFeatureKind.Continuous : VcpFeatureKind.NonContinuous,
                 EnumeratedValues: values.Count == 0 ? null : values, Discovery: VcpCapabilityDiscovery.Advertised, Availability: CapabilityAvailability.Unknown));
         }
-        Trace.TraceInformation($"ddcci.capabilities.parse.completed featureCount={features.Count}");
+        Trace.TraceInformation($"ddcci.capabilities.parse.completed {identity} featureCount={features.Count} elapsedMs={parseClock.ElapsedMilliseconds}");
         return features;
     }
 
