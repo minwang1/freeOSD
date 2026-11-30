@@ -83,4 +83,25 @@ internal static class Check
 
         throw new InvalidOperationException($"Expected <{typeof(TException).Name}> but nothing was thrown.");
     }
+
+    public static async Task ThrowsAsync<TException>(Func<Task> action)
+        where TException : Exception
+    {
+        try
+        {
+            await action();
+        }
+        catch (TException)
+        {
+            return;
+        }
+        catch (Exception exception)
+        {
+            throw new InvalidOperationException(
+                $"Expected <{typeof(TException).Name}> but got <{exception.GetType().Name}>: {exception.Message}",
+                exception);
+        }
+
+        throw new InvalidOperationException($"Expected <{typeof(TException).Name}> but nothing was thrown.");
+    }
 }

@@ -38,14 +38,18 @@ namespace MonitorControl.App.Services;
 /// cross-device guarantee. No broad change to the existing profiles schema is introduced by this
 /// store.
 ///
-/// Schema 3 adds <see cref="CurveDocument.AutoEnabled"/> (the automatic mode switch, which used to
-/// be inferred from anchor provenance and therefore silently reset to off on the next launch).
 /// Schema 2 adds the automatic recipe (<see cref="MonitorCurveSettings.Auto"/>) and per-curve
-/// provenance. Schemas 1 and 2 are still accepted: schema 2 documents load with
-/// <see cref="MonitorCurveSettings.AutoEnabled"/> set to false, and schema 1 documents load with a
-/// default recipe, a manual source and no generation date. A document with a <em>newer</em> schema
-/// version than this build understands is a failure, not a corruption: it belongs to a newer
-/// version of the app and must survive untouched.
+/// provenance. Schema 3 adds the legacy per-monitor <see cref="CurveDocument.AutoEnabled"/> field;
+/// schemas 1 and 2 do not have that field. Schema 4 adds the separate automatic slots
+/// (<see cref="CurveDocument.AutoBrightness"/> / <see cref="CurveDocument.AutoColorTemperature"/>).
+/// Schema 5 adds <see cref="CurveDocument.Channels"/> for channels beyond the two historical ones.
+///
+/// Schema 6 makes <see cref="CurveDocument.AutoEnabled"/> the authoritative <strong>per-monitor</strong>
+/// source mode. Documents written by schemas 1–5 are still accepted, but their mode is migrated to
+/// <c>false</c> (the old app-level switch is not inherited by any monitor); anchors, recipe and
+/// per-channel selections are preserved, and the caller persists the document back as schema 6. A
+/// document with a <em>newer</em> schema version than this build understands is a failure, not a
+/// corruption: it belongs to a newer version of the app and must survive untouched.
 ///
 /// Schema 4 keeps the manual and the automatic curve for each channel in separate slots
 /// (<see cref="CurveDocument.AutoBrightness"/> / <see cref="CurveDocument.AutoColorTemperature"/>),
@@ -58,18 +62,21 @@ namespace MonitorControl.App.Services;
 public sealed class CurveSettingsStore : ICurveSettingsStore
 {
     /// <summary>
-    /// Schema 5: the two original channels stay in their own required members, and every further
-    /// channel is carried in the generic <c>Channels</c> map. The bump is what makes that map safe —
-    /// an older build does not know the member, would drop those anchors on its next save, and now
-    /// refuses the document as a newer schema instead.
+    /// Schema 6: <see cref="CurveDocument.AutoEnabled"/> is the authoritative <strong>per-monitor</strong>
+    /// automatic/manual source mode. Schemas 1–5 are still readable but are migrated with
+    /// <c>AutoEnabled = false</c> (the old app-level switch is not inherited by any monitor); the
+    /// caller persists the migrated document back as schema 6.
     /// </summary>
-    public const int CurrentSchemaVersion = 5;
+    public const int CurrentSchemaVersion = 6;
 
     /// <summary>Schema written before the automatic curve existed; still readable.</summary>
     public const int LegacySchemaVersion = 1;
 
-    /// <summary>Schema that introduced the automatic recipe and the auto-mode switch.</summary>
+    /// <summary>Schema that introduced the automatic recipe and per-curve provenance (the switch field arrived in schema 3).</summary>
     public const int AutoSchemaVersion = 2;
+
+    /// <summary>Schema that introduced the legacy per-monitor switch field (schema 6 is authoritative).</summary>
+    public const int LegacyAutoEnabledSchemaVersion = 3;
 
     /// <summary>Schema that split the manual and automatic curves into separate per-channel slots.</summary>
     public const int AutoSlotSchemaVersion = 4;
@@ -305,10 +312,14 @@ public sealed class CurveSettingsStore : ICurveSettingsStore
             return CurveLoadResult.Failed("incomplete-document", CurveLoadFailure.Damaged);
         }
 
-        // Schema 1 predates both the automatic recipe and the auto-mode switch.
+        // Schema 6 is the authoritative per-monitor source mode. Schemas 1–5 are migrated to false:
+        // the old app-level switch must not be inherited by any monitor, while every anchor, recipe and
+        // per-channel selection is preserved. `migrated` tells the caller to persist the document back
+        // as schema 6; a failed migration write keeps the original file untouched and is logged.
         var hasAuto = document.SchemaVersion >= AutoSchemaVersion;
         var auto = hasAuto ? document.Auto : null;
-        var autoEnabled = hasAuto && document.AutoEnabled;
+        var migrated = document.SchemaVersion < CurrentSchemaVersion;
+        var autoEnabled = !migrated && document.AutoEnabled;
 
         // 自动曲线槽的可空性同样不参与 STJ 校验：槽在、曲线却是 null 时必须当作残缺文档，
         // 否则界面会拿一条空曲线去显示，并把这份残缺内容原样写回。
@@ -383,11 +394,10 @@ public sealed class CurveSettingsStore : ICurveSettingsStore
                 : new CurveChannelSlot(channel.Kind, CurveSettings.Create(false, 0)));
         }
 
-        return CurveLoadResult.Loaded(new MonitorCurveSettings(
-            document.MonitorIdentity,
-            slots,
-            auto,
-            autoEnabled));
+        return CurveLoadResult.Loaded(
+            new MonitorCurveSettings(document.MonitorIdentity, slots, auto, autoEnabled),
+            migrated,
+            document.SchemaVersion);
     }
 
     /// <summary>
@@ -539,7 +549,8 @@ public sealed class CurveSettingsStore : ICurveSettingsStore
     /// manual curves and adds one automatic slot per channel; the two extra members are optional so a
     /// schema 4 file written before a channel was ever generated still parses. Schema 5 adds
     /// <see cref="Channels"/>, which carries every channel beyond those two under its
-    /// <see cref="CurveControlKind"/> name, so a new channel needs no new member here.
+    /// <see cref="CurveControlKind"/> name, so a new channel needs no new member here. Schema 6 makes
+    /// <see cref="AutoEnabled"/> the authoritative per-monitor source mode.
     /// </summary>
     private sealed record CurveDocument(
         int SchemaVersion,

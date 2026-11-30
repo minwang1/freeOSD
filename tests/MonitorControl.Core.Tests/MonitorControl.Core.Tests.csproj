@@ -1,4 +1,4 @@
-﻿<Project Sdk="Microsoft.NET.Sdk">
+<Project Sdk="Microsoft.NET.Sdk">
 
   <PropertyGroup>
     <TargetFramework>net10.0</TargetFramework>
@@ -9,6 +9,10 @@
 
   <ItemGroup>
     <ProjectReference Include="..\..\src\MonitorControl.Core\MonitorControl.Core.csproj" />
+    <ProjectReference Include="..\..\src\MonitorControl.Platform.Windows\MonitorControl.Platform.Windows.csproj" />
+    <!-- CurveSettingsStore lives in the App project (it owns the per-user JSON store); the
+         migration checks exercise it directly with a temporary directory and no hardware. -->
+    <ProjectReference Include="..\..\src\MonitorControl.App\MonitorControl.App.csproj" />
   </ItemGroup>
 
 </Project>

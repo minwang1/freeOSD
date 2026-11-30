@@ -137,6 +137,10 @@ public sealed partial class ControlViewModel : ObservableObject
         _installedApplicationCatalog = installedApplicationCatalog;
         _automationRuleStore = automationRuleStore ?? new AutomationRuleStore();
         _ = LoadLoginStartupAsync();
+        // 订阅开关/配方事件：曲线页在还没有选中显示器时也可以操作开关，若等到第一次载入才订阅，
+        // 这次用户操作就不会落盘。HookCurveAuto 自身幂等，载入时再次调用是空操作。
+        // 自动模式是每台显示器自己的来源模式，载入显示器时从该显示器文档恢复（见 InitializeCurvesAsync）。
+        HookCurveAuto();
         if (_refreshRateTrialCoordinator is not null)
         {
             _refreshRateTrialCoordinator.StateChanged += OnRefreshRateTrialStateChanged;
@@ -173,7 +177,7 @@ public sealed partial class ControlViewModel : ObservableObject
 
         // 曲线调度器随应用生命周期启停，不由页面标签页拥有，因而窗口隐藏到托盘后
         // 调度仍继续，进程退出时随 ViewModel 一并释放。
-        _curveScheduler = new CurveScheduler(GetCurveScheduleSnapshot, WriteCurveOutputAsync,
+        _curveScheduler = new CurveScheduler(GetCurveScheduleSet, WriteCurveOutputAsync,
             OnCurveScheduleDiagnostic);
         _curveScheduler.Start();
     }
@@ -428,7 +432,24 @@ public sealed partial class ControlViewModel : ObservableObject
     }
     public string LoginStartupStatus { get => Localize(_loginStartupStatus); private set => SetField(ref _loginStartupStatus, value); }
 
-    public MonitorProfile? SelectedProfile { get => _selectedProfile; set { if (SetField(ref _selectedProfile, value)) { RaiseProfileCommands(); RaiseAutomationCommands(); OnPropertyChanged(nameof(CanAutomateSelectedProfileDisplayMode)); OnPropertyChanged(nameof(HasSelectedProfileDisplayMode)); OnPropertyChanged(nameof(HasSelectedProfile)); OnPropertyChanged(nameof(HasProfileDetail)); RebuildProfileSettingItems(value); if (EditProfileCommand is AsyncCommand edit) edit.RaiseCanExecuteChanged(); } } }
+    public MonitorProfile? SelectedProfile
+    {
+        get => _selectedProfile;
+        set
+        {
+            if (!SetField(ref _selectedProfile, value)) return;
+            RaiseProfileCommands();
+            RaiseAutomationCommands();
+            OnPropertyChanged(nameof(CanAutomateSelectedProfileDisplayMode));
+            OnPropertyChanged(nameof(HasSelectedProfileDisplayMode));
+            OnPropertyChanged(nameof(HasSelectedProfile));
+            OnPropertyChanged(nameof(SelectedProfileDisplayName));
+            OnPropertyChanged(nameof(HasProfileDetail));
+            RebuildProfileSettingItems(value);
+            if (EditProfileCommand is AsyncCommand edit) edit.RaiseCanExecuteChanged();
+        }
+    }
+    public string SelectedProfileDisplayName => SelectedProfile?.Name ?? string.Empty;
     public bool IsLoadingProfiles { get => _isLoadingProfiles; private set => SetField(ref _isLoadingProfiles, value); }
 
     public bool HasRefreshRateSection => _displaySettingsBackend is not null;
@@ -529,10 +550,9 @@ public sealed partial class ControlViewModel : ObservableObject
     public void Dispose()
     {
         DisposeCurveAuto();
-        // 防抖里排着的那一次保存会访问已释放的 VM 与曲线状态，必须在释放前取消掉。
-        _curveSaveDebounce?.Cancel();
-        _curveSaveDebounce?.Dispose();
-        _curveSaveDebounce = null;
+        // Effect 的串行队列里可能还有未落盘的保存：先取消防抖再排一次最终写入。
+        _curveEffects?.Dispose();
+        _curveDrafts.Clear();
         // 每个通道的手动曲线都要摘掉订阅：通道数量来自描述表，不能在这里逐个点名。
         foreach (var channel in _curveChannels)
         {
@@ -599,8 +619,9 @@ public sealed partial class ControlViewModel : ObservableObject
             // 采样切换前的 ID：SetField 之后 _selectedMonitor 已经是新值，旧 ID 只能提前取。
             var previousId = _selectedMonitor?.Id.Value;
             if (!SetField(ref _selectedMonitor, value)) return;
-            // 立即清空发布的调度快照，阻止后台 tick 在异步 flush/load 完成前读取旧显示器快照。
-            PublishSnapshot(null);
+            // 选择只改变界面展示/编辑哪一台：已发布的多显示器任务快照集合保持有效，
+            // 其他显示器的曲线继续被调度。这里只重新发布一次（选中任务会在载入后同步）。
+            RebuildAndPublishCurveSet();
             RaiseSelectionProperties();
             OnPropertyChanged(nameof(CanChangeMonitorSelection));
             RaiseProfileCommands();
@@ -763,6 +784,7 @@ public sealed partial class ControlViewModel : ObservableObject
         using var foreground = BeginForegroundDdcWork();
         ClearVcpSnapshots("rescan");
         var loadVersion = Interlocked.Increment(ref _loadVersion);
+        var scanStage = "discovery";
 
         try
         {
@@ -785,6 +807,7 @@ public sealed partial class ControlViewModel : ObservableObject
             // 放在 discovery 成功之后：失败扫描不会走到这里，已有列表与快照语义保持不变。
             ClearVcpSnapshots("rescan-routes-replaced");
 
+            scanStage = "display-numbering";
             await RefreshNumberingAsync();
 
             var previousId = SelectedMonitor?.Id;
@@ -805,6 +828,11 @@ public sealed partial class ControlViewModel : ObservableObject
             }
             OnPropertyChanged(nameof(HasNoMonitors));
 
+            // 为全部已发现显示器建立/保留曲线后台任务；只撤掉本次发现里已消失的显示器。
+            // 任务独立于当前选择：切换/清空只改变界面展示，不删除或暂停其他显示器的任务。
+            scanStage = "curve-page-sync";
+            await SyncCurvePagesAsync(discovered, loadVersion);
+
             // Preserve selection by stable ID even though the descriptor instance may be refreshed.
             var selected = Monitors.FirstOrDefault(monitor => monitor.Id == previousId)
                 ?? Monitors.FirstOrDefault();
@@ -813,6 +841,7 @@ public sealed partial class ControlViewModel : ObservableObject
             // 在 _settingSelectionInternally 模式下 setter 不启动异步 wrapper，此处必须自己处理。
             if (!Equals(selected?.Id, previousId))
             {
+                scanStage = "curve-page-flush";
                 await FlushCurvesThenClearCurvesAsync("显示器已更换，重新加载曲线。");
             }
 
@@ -833,13 +862,18 @@ public sealed partial class ControlViewModel : ObservableObject
             }
             else
             {
+                scanStage = "selected-monitor-load";
                 await LoadMonitorDataAsync(selected, loadVersion);
+                scanStage = "refresh-rate-load";
                 await LoadRefreshRateModesAsync(selected, loadVersion);
+                scanStage = "color-profile-load";
                 await LoadDisplayColorProfilesAsync();
             }
         }
         catch (Exception exception)
         {
+            DiagnosticLog.Write("ERROR", "control.rescan.failed",
+                $"stage={scanStage}; errorType={exception.GetType().Name}; message={exception.Message}");
             if (loadVersion == Volatile.Read(ref _loadVersion))
             {
                 HasScanError = true;
@@ -919,8 +953,10 @@ public sealed partial class ControlViewModel : ObservableObject
                 $"monitor={monitor.Id.Value}; elapsedMs={selectionClock.ElapsedMilliseconds}");
             return;
         }
-        // 旧曲线设置已落盘，disarm 旧 VM 并取消旧 monitor identity，避免旧面板在新显示器选定后继续显示/编辑。
-        ClearCurves("正在切换显示器，请稍候…");
+        // 旧曲线设置已落盘，并把旧页面的草稿收起来（切回来时恢复）。这里不清空界面：
+        // 目标显示器已在缓存里时直接换页（无中间态），只有未命中时才由 LoadCurvePageAsync
+        // 显示中性的"正在读取"，避免把上一台的曲线留在新显示器名下。
+        StashDraftsAll();
         await LoadSelectedMonitorAsync(monitor, selectionClock);
     }
 
@@ -934,7 +970,7 @@ public sealed partial class ControlViewModel : ObservableObject
         if (SelectedMonitor is not null || _loadVersion != generation) return;
         ClearControls();
         ClearRefreshRateModes();
-        ClearCurves("未选择显示器，曲线调度已暂停。");
+        ClearCurvePageView("未选择显示器，曲线页只显示当前配置；其他显示器的后台曲线任务继续运行。");
     }
 
     private async Task LoadMonitorDataAsync(MonitorDescriptor monitor, long loadVersion)
@@ -982,11 +1018,12 @@ public sealed partial class ControlViewModel : ObservableObject
                 }
                 catch (Exception exception)
                 {
-                    // 能力查询抛异常时先记下耗时再原样抛出：上层失败路径不变，但日志不再是 -1。
+                    // 能力查询失败仍可加载曲线文档，并把设备能力标记为未知；不要让一次瞬时 DDC 错误
+                    // 把整台显示器扫描变成通用错误。
                     capabilitiesMs = capabilitiesClock.ElapsedMilliseconds;
                     DiagnosticLog.Write("WARN", "control.capabilities.failed",
-                        $"monitor={monitor.Id.Value}; elapsedMs={capabilitiesMs}; errorType={exception.GetType().Name}; message={exception.Message}");
-                    throw;
+                        $"monitor={monitor.Id.Value}; stage=capabilities; elapsedMs={capabilitiesMs}; errorType={exception.GetType().Name}; message={exception.Message}");
+                    capabilities = new MonitorCapabilities([], Limitations: [$"Capability query failed: {exception.Message}"]);
                 }
                 capabilitiesMs = capabilitiesClock.ElapsedMilliseconds;
                 // 后端可能命中自己的能力缓存；具体来源由 ddcci.capabilities.cache.* 记录。
@@ -1016,7 +1053,7 @@ public sealed partial class ControlViewModel : ObservableObject
                         var readMs = readClock.ElapsedMilliseconds;
                         vcpReadAttempts++;
                         vcpReadsMs += readMs;
-                        DiagnosticLog.Write("WARN", "control.vcp.unreadable", $"code=0x{code:X2} errorType={exception.GetType().Name} message={exception.Message}; elapsedMs={readMs}");
+                        DiagnosticLog.Write("WARN", "control.vcp.unreadable", $"stage=initial-vcp-read; code=0x{code:X2}; errorType={exception.GetType().Name}; message={exception.Message}; elapsedMs={readMs}");
                         readErrors[code] = exception.Message;
                     }
                 }
@@ -1040,7 +1077,7 @@ public sealed partial class ControlViewModel : ObservableObject
                         var readMs = readClock.ElapsedMilliseconds;
                         vcpReadAttempts++;
                         vcpReadsMs += readMs;
-                        DiagnosticLog.Write("WARN", "control.vcp.unreadable", $"code=0x{code:X2} errorType={exception.GetType().Name} message={exception.Message}; elapsedMs={readMs}");
+                        DiagnosticLog.Write("WARN", "control.vcp.unreadable", $"stage=initial-vcp-read; code=0x{code:X2}; errorType={exception.GetType().Name}; message={exception.Message}; elapsedMs={readMs}");
                         readErrors[code] = exception.Message;
                     }
                 }
@@ -1051,6 +1088,7 @@ public sealed partial class ControlViewModel : ObservableObject
                 {
                     DiagnosticLog.Write("WARN", "control.vcp.snapshot.skip",
                         $"monitor={monitor.Id.Value}; reason=partial-read; failedCodeCount={readErrors.Count}; failedCodes={string.Join(",", readErrors.Keys.Select(code => $"0x{code:X2}"))}");
+                    StoreCurveVcpSnapshot(monitor.Id, snapshotGeneration, capabilities, values);
                 }
                 else if (values.Count > 0)
                 {
@@ -1060,6 +1098,11 @@ public sealed partial class ControlViewModel : ObservableObject
                         DiagnosticLog.Write("WARN", "control.vcp.snapshot.skip",
                             $"monitor={monitor.Id.Value}; reason=invalidated-during-read");
                     }
+                }
+                else
+                {
+                    // 有效能力列表但没有候选 VCP 值，也足以判定当前曲线通道的能力状态。
+                    StoreCurveVcpSnapshot(monitor.Id, snapshotGeneration, capabilities, values);
                 }
             }
         }
@@ -1094,12 +1137,14 @@ public sealed partial class ControlViewModel : ObservableObject
         foreach (var control in continuous) ContinuousControls.Add(control);
         foreach (var control in discrete) DiscreteControls.Add(control);
         NotifyControlSummaryChanged();
-        StatusText = $"已读取 {monitor.Name} 的显示器能力。";
+        StatusText = string.IsNullOrWhiteSpace(capabilities.RawCapabilities)
+            ? $"{monitor.Name} 本次未能读取 DDC/CI 能力列表，曲线保持暂停；请稍后重新扫描。"
+            : $"已读取 {monitor.Name} 的显示器能力。";
 
-        // 在控制列表填充后初始化曲线，使用本次 MonitorCapabilities 与当前 VCP 控件读值。
-        // capabilities 为空且无旧控件时，InitializeCurvesAsync 会将曲线范围标记为 unsupported。
+        // 在控制列表填充后载入曲线页，使用本次 MonitorCapabilities 与当前 VCP 控件读值。
+        // capabilities 为空且无旧控件时，曲线范围会被标记为 unsupported（能力未知）。
         var curvesClock = Stopwatch.StartNew();
-        await InitializeCurvesAsync(monitor, capabilities, loadVersion);
+        await LoadCurvePageAsync(monitor, capabilities, loadVersion);
         DiagnosticLog.Write("INFO", "control.curves.initialize.timing",
             $"monitor={monitor.Id.Value}; elapsedMs={curvesClock.ElapsedMilliseconds}");
 

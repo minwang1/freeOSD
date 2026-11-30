@@ -36,6 +36,7 @@ Use dependency direction `App -> Core <- Platform adapters`; App composes the se
 
 - Work from the repository root. Keep all active C# implementation independent of `python/`.
 - For each implementation task, state the files changed, user-visible behavior, platform limitations, and verification performed or not performed.
+- After each code modification, run an incremental solution build with the repository's default `bin/` and `obj/` directories. Use the command below unless the solution is unavailable; report the actual result and any blocker.
 - Do not claim builds, tests, physical-monitor checks, Linux checks, or package-size measurements unless actually run. Do not run tests unless requested by the user.
 - Keep hardware-independent tests isolated from physical monitor requirements. Use mocks/fakes for backend contracts and restoration flows.
 - Update `README.md`, `UI-DESIGN.md`, and `plan.md` when user-visible behavior, supported platforms, or migration scope changes.

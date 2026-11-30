@@ -43,6 +43,21 @@ internal static class Program
             (nameof(CurveEvaluatorTests.SuccessfulBuildCarriesNoWarning), Sync(CurveEvaluatorTests.SuccessfulBuildCarriesNoWarning)),
             (nameof(CurveEvaluatorTests.ColorTemperatureUsesTheResolverForBothEnds), Sync(CurveEvaluatorTests.ColorTemperatureUsesTheResolverForBothEnds)),
             (nameof(CurveEvaluatorTests.OnlyDamagedDocumentsMayBeRebuilt), Sync(CurveEvaluatorTests.OnlyDamagedDocumentsMayBeRebuilt)),
+            (nameof(CurveSettingsStoreTests.Schema1To5MigrateToFalseWhilePreservingCurvesAsync), CurveSettingsStoreTests.Schema1To5MigrateToFalseWhilePreservingCurvesAsync),
+            (nameof(CurveSettingsStoreTests.Schema6RestoresPerMonitorModeAsync), CurveSettingsStoreTests.Schema6RestoresPerMonitorModeAsync),
+            (nameof(CurveSettingsStoreTests.MissingDocumentIsMissingAndDefaultsToManualAsync), CurveSettingsStoreTests.MissingDocumentIsMissingAndDefaultsToManualAsync),
+            (nameof(CurveSettingsStoreTests.TwoMonitorsKeepIndependentModes), Sync(CurveSettingsStoreTests.TwoMonitorsKeepIndependentModes)),
+            (nameof(CurveSettingsStoreTests.PerChannelSelectionAndManualEnableGateAreIndependent), Sync(CurveSettingsStoreTests.PerChannelSelectionAndManualEnableGateAreIndependent)),
+            (nameof(CurvePageReduceTests.WrongIdentityAndStaleGenerationAreIgnored), Sync(CurvePageReduceTests.WrongIdentityAndStaleGenerationAreIgnored)),
+            (nameof(CurvePageReduceTests.EveryActionProducesItsTransition), Sync(CurvePageReduceTests.EveryActionProducesItsTransition)),
+            (nameof(CurvePageReduceTests.SwitchingMonitorsDoesNotLeakState), Sync(CurvePageReduceTests.SwitchingMonitorsDoesNotLeakState)),
+            (nameof(CurvePageReduceTests.ReducerOutputMatchesThePersistedDocument), Sync(CurvePageReduceTests.ReducerOutputMatchesThePersistedDocument)),
+            (nameof(CurvePageReduceTests.EvictionAndReinsertAllocateANewGeneration), Sync(CurvePageReduceTests.EvictionAndReinsertAllocateANewGeneration)),
+            (nameof(CurvePageReduceTests.CanToggleAutoFollowsLoadStatus), Sync(CurvePageReduceTests.CanToggleAutoFollowsLoadStatus)),
+            (nameof(CurvePageReduceTests.DuplicateLoadRequestsAreCoalesced), CurvePageReduceTests.DuplicateLoadRequestsAreCoalesced),
+            (nameof(CurvePageReduceTests.SaveFailureKeepsPageReadyAndDirtyThenRetryClears), CurvePageReduceTests.SaveFailureKeepsPageReadyAndDirtyThenRetryClears),
+            (nameof(CurvePageReduceTests.WritesAreSerializedPerMonitorAndOldWriteCannotOverwriteNewer), CurvePageReduceTests.WritesAreSerializedPerMonitorAndOldWriteCannotOverwriteNewer),
+            (nameof(CurvePageReduceTests.FlushFailureKeepsMemoryStateAndALaterRetrySavesTheLatestSnapshot), CurvePageReduceTests.FlushFailureKeepsMemoryStateAndALaterRetrySavesTheLatestSnapshot),
             (nameof(MonitorNumberingTests.NumbersRunLeftToRightThenTopToBottom), Sync(MonitorNumberingTests.NumbersRunLeftToRightThenTopToBottom)),
             (nameof(MonitorNumberingTests.TiesBreakOnDisplayNameThenPhysicalIndex), Sync(MonitorNumberingTests.TiesBreakOnDisplayNameThenPhysicalIndex)),
             (nameof(MonitorNumberingTests.NumberingIsIndependentOfInputOrder), Sync(MonitorNumberingTests.NumberingIsIndependentOfInputOrder)),
@@ -66,7 +81,14 @@ internal static class Program
             (nameof(MonitorCapabilityModelTests.MissingModelSectionYieldsNothing), Sync(MonitorCapabilityModelTests.MissingModelSectionYieldsNothing)),
             (nameof(MonitorCapabilityModelTests.NestedOrOversizedValuesAreRejected), Sync(MonitorCapabilityModelTests.NestedOrOversizedValuesAreRejected)),
             (nameof(MonitorCapabilityModelTests.TokenMustBeAWholeWord), Sync(MonitorCapabilityModelTests.TokenMustBeAWholeWord)),
-            (nameof(MonitorCapabilityModelTests.LaterValidSectionIsUsed), Sync(MonitorCapabilityModelTests.LaterValidSectionIsUsed))
+            (nameof(MonitorCapabilityModelTests.LaterValidSectionIsUsed), Sync(MonitorCapabilityModelTests.LaterValidSectionIsUsed)),
+            (nameof(RetryingMonitorBackendTests.TransientVcpFailureRetriesOnceThenSucceedsAsync), RetryingMonitorBackendTests.TransientVcpFailureRetriesOnceThenSucceedsAsync),
+            (nameof(RetryingMonitorBackendTests.NonRetryableVcpFailureIsNotRetriedAsync), RetryingMonitorBackendTests.NonRetryableVcpFailureIsNotRetriedAsync),
+            (nameof(RetryingMonitorBackendTests.TransientCapabilityFailureRetriesOnceAsync), RetryingMonitorBackendTests.TransientCapabilityFailureRetriesOnceAsync),
+            (nameof(RetryingMonitorBackendTests.PersistentTransientFailureStopsAfterOneRetryAsync), RetryingMonitorBackendTests.PersistentTransientFailureStopsAfterOneRetryAsync),
+            (nameof(RetryingMonitorBackendTests.PartialValuesCannotBecomeACompleteSnapshot), Sync(RetryingMonitorBackendTests.PartialValuesCannotBecomeACompleteSnapshot)),
+            (nameof(RetryingMonitorBackendTests.FailedChannelStaysUnknownAndCannotWrite), Sync(RetryingMonitorBackendTests.FailedChannelStaysUnknownAndCannotWrite)),
+            (nameof(RetryingMonitorBackendTests.CapabilityReadFailureRemainsUnknown), Sync(RetryingMonitorBackendTests.CapabilityReadFailureRemainsUnknown))
         };
 
         var failures = 0;

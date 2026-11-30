@@ -22,6 +22,8 @@ namespace MonitorControl.Platform.Windows;
 public sealed class WindowsMonitorBackend : IMonitorBackend, IMonitorLayoutProvider
 {
     private const int InvalidDdcciCommandError = unchecked((int)0xC0262589);
+    private const int I2cTransmissionError = unchecked((int)0xC0262582);
+    private const int InvalidDdcciChecksumError = unchecked((int)0xC026258B);
     private readonly object _sync = new();
     private Dictionary<MonitorId, MonitorRoute> _routes = new();
     // 路由表版本：每次发现成功替换路由表时自增。读取开始时捕获，写回缓存前校验，
@@ -155,7 +157,7 @@ public sealed class WindowsMonitorBackend : IMonitorBackend, IMonitorLayoutProvi
         {
             var identity = $"monitor={monitorId.Value}";
             var readClock = Stopwatch.StartNew();
-            var raw = ReadCapabilities(handle, identity);
+            var raw = ReadCapabilities(handle, identity, monitorId);
             var readMs = readClock.ElapsedMilliseconds;
             var parseClock = Stopwatch.StartNew();
             var features = ParseCapabilities(raw, identity);
@@ -707,48 +709,45 @@ public sealed class WindowsMonitorBackend : IMonitorBackend, IMonitorLayoutProvi
         product = productCode;
     }
 
-    /// <summary>
-    /// Reads the DDC/CI capability string with one retry. Each attempt times the length query and
-    /// the request/reply separately, including the failing attempts, so a slow or absent capability
-    /// string can be attributed to the native call rather than to the retry backoff.
-    /// </summary>
-    private static string ReadCapabilities(IntPtr handle, string identity)
+    /// <summary>Reads the capability string once; the app retry decorator handles known transient errors.</summary>
+    private static string ReadCapabilities(IntPtr handle, string identity, MonitorId monitorId)
     {
-        const int maxAttempts = 2;
-        for (var attempt = 1; attempt <= maxAttempts; attempt++)
+        var lengthClock = Stopwatch.StartNew();
+        if (!Native.GetCapabilitiesStringLength(handle, out var length))
         {
-            var lengthClock = Stopwatch.StartNew();
-            if (!Native.GetCapabilitiesStringLength(handle, out var length))
-            {
-                var error = Marshal.GetLastPInvokeError();
-                Trace.TraceWarning($"ddcci.capabilities.length.failed {identity} attempt={attempt} elapsedMs={lengthClock.ElapsedMilliseconds} win32Error={error}");
-            }
-            else if (length == 0 || length > 65536)
-            {
-                Trace.TraceWarning($"ddcci.capabilities.length.invalid {identity} attempt={attempt} length={length} elapsedMs={lengthClock.ElapsedMilliseconds}");
-            }
-            else
-            {
-                // 成功路径也要有耗时：用户日志里 ~1.2s 可能落在这次长度查询而不是请求/应答上。
-                Trace.TraceInformation($"ddcci.capabilities.length.completed {identity} attempt={attempt} length={length} elapsedMs={lengthClock.ElapsedMilliseconds}");
-                var buffer = new StringBuilder((int)length + 1);
-                var requestClock = Stopwatch.StartNew();
-                if (Native.CapabilitiesRequestAndCapabilitiesReply(handle, buffer, length))
-                {
-                    var response = buffer.ToString();
-                    Trace.TraceInformation($"ddcci.capabilities.response.completed {identity} attempt={attempt} length={length} elapsedMs={requestClock.ElapsedMilliseconds} responseLength={response.Length} hasVcpSection={Regex.IsMatch(response, @"vcp\s*\(", RegexOptions.IgnoreCase)}");
-                    return response;
-                }
-
-                var error = Marshal.GetLastPInvokeError();
-                Trace.TraceWarning($"ddcci.capabilities.response.failed {identity} attempt={attempt} length={length} elapsedMs={requestClock.ElapsedMilliseconds} win32Error={error}");
-            }
-
-            if (attempt < maxAttempts) Thread.Sleep(150);
+            var error = Marshal.GetLastPInvokeError();
+            Trace.TraceWarning($"ddcci.capabilities.length.failed {identity} elapsedMs={lengthClock.ElapsedMilliseconds} win32Error={error}");
+            if (IsRetryableDdcReadError(error))
+                throw NativeError(BackendErrorKind.ReadFailure, "Could not read the DDC/CI capability string length.", monitorId, nativeErrorCode: error);
+            return string.Empty;
         }
 
+        if (length == 0 || length > 65536)
+        {
+            Trace.TraceWarning($"ddcci.capabilities.length.invalid {identity} length={length} elapsedMs={lengthClock.ElapsedMilliseconds}");
+            return string.Empty;
+        }
+
+        // 成功路径也要有耗时：用户日志里 ~1.2s 可能落在这次长度查询而不是请求/应答上。
+        Trace.TraceInformation($"ddcci.capabilities.length.completed {identity} length={length} elapsedMs={lengthClock.ElapsedMilliseconds}");
+        var buffer = new StringBuilder((int)length + 1);
+        var requestClock = Stopwatch.StartNew();
+        if (Native.CapabilitiesRequestAndCapabilitiesReply(handle, buffer, length))
+        {
+            var response = buffer.ToString();
+            Trace.TraceInformation($"ddcci.capabilities.response.completed {identity} length={length} elapsedMs={requestClock.ElapsedMilliseconds} responseLength={response.Length} hasVcpSection={Regex.IsMatch(response, @"vcp\s*\(", RegexOptions.IgnoreCase)}");
+            return response;
+        }
+
+        var requestError = Marshal.GetLastPInvokeError();
+        Trace.TraceWarning($"ddcci.capabilities.response.failed {identity} length={length} elapsedMs={requestClock.ElapsedMilliseconds} win32Error={requestError}");
+        if (IsRetryableDdcReadError(requestError))
+            throw NativeError(BackendErrorKind.ReadFailure, "Could not read the DDC/CI capability string.", monitorId, nativeErrorCode: requestError);
         return string.Empty;
     }
+
+    private static bool IsRetryableDdcReadError(int errorCode) =>
+        errorCode is I2cTransmissionError or InvalidDdcciChecksumError;
 
     private static IReadOnlyList<VcpFeature> ParseCapabilities(string capabilities, string identity)
     {

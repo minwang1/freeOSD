@@ -66,6 +66,7 @@ public partial class MainWindow : Window
     public MainWindow()
     {
         InitializeComponent();
+        ConfigureCurveAutoSwitchDiagnostics();
         Icon = new WindowIcon(AssetLoader.Open(new Uri("avares://freeOSD/Assets/freeosd-logo.ico")));
         ConfigureArcPickerTextSelectors();
     }
@@ -77,6 +78,7 @@ public partial class MainWindow : Window
         UiLanguage language = UiLanguage.Chinese)
     {
         InitializeComponent();
+        ConfigureCurveAutoSwitchDiagnostics();
         Icon = new WindowIcon(AssetLoader.Open(new Uri("avares://freeOSD/Assets/freeosd-logo.ico")));
         _viewModel = viewModel ?? throw new ArgumentNullException(nameof(viewModel));
         ConfigureArcPickerTextSelectors();
@@ -91,6 +93,7 @@ public partial class MainWindow : Window
         _viewModel.ConfirmProfileDeletionAsync = ConfirmProfileDeletionAsync;
         _viewModel.ConfirmCurveFileResetAsync = ConfirmCurveFileResetAsync;
         _viewModel.ShowIdentifyOverlayAsync = ShowIdentifyOverlayAsync;
+        _viewModel.CurveAutoSwitchRefreshRequested += OnCurveAutoSwitchRefreshRequested;
         _viewModel.PropertyChanged += OnViewModelPropertyChanged;
         DataContext = _viewModel;
         ConfigureAppearancePickers(appearanceMode, accentColor, language);
@@ -109,6 +112,50 @@ public partial class MainWindow : Window
                 Hide();
             }
         };
+    }
+
+    // 诊断：在视图 IsChecked 的实际变化点记录一次，与 VM 侧的 curve.auto.switch.clicked /
+    // curve.auto.switch.state 对齐，用于区分“用户点击”“切换显示器时的程序化复位”和“草稿回滚”。
+    private void ConfigureCurveAutoSwitchDiagnostics()
+    {
+        if (this.FindControl<TKCode.Arc.Switch>("CurveAutoSwitch") is not { } curveAutoSwitch)
+            return;
+
+        curveAutoSwitch.PropertyChanged += (_, change) =>
+        {
+            if (change.Property.Name != "IsChecked")
+                return;
+
+            var viewModel = DataContext as ControlViewModel;
+            DiagnosticLog.Write("INFO", "curve.auto.switch.ischecked",
+                $"old={FormatIsChecked(change.OldValue)}; new={FormatIsChecked(change.NewValue)}; " +
+                $"monitor={viewModel?.CurveMonitorId?.Value ?? "<none>"}; " +
+                $"selectedMonitor={viewModel?.SelectedMonitor?.Id.Value ?? "<none>"}; " +
+                $"curveAutoEnabled={viewModel?.CurveAuto.IsEnabled.ToString() ?? "<none>"}; " +
+                $"canToggle={viewModel?.CanToggleCurveAuto.ToString() ?? "<none>"}; " +
+                $"hasDraft={viewModel?.HasCurveDraft.ToString() ?? "<none>"}");
+        };
+    }
+
+    private static string FormatIsChecked(object? value) =>
+        value switch
+        {
+            null => "<null>",
+            bool enabled => enabled ? "True" : "False",
+            _ => value.ToString() ?? "<null>"
+        };
+
+    private void OnCurveAutoSwitchRefreshRequested(object? sender, EventArgs e)
+    {
+        // Let the CanToggleCurveAuto binding apply first, then set the control target directly.
+        // The TwoWay binding writes the same value back to the VM, which is a no-op in SetField.
+        Dispatcher.UIThread.Post(() =>
+        {
+            if (_viewModel is null || this.FindControl<TKCode.Arc.Switch>("CurveAutoSwitch") is not { } curveAutoSwitch)
+                return;
+
+            curveAutoSwitch.IsChecked = _viewModel.CurveAuto.IsEnabled;
+        }, DispatcherPriority.Loaded);
     }
 
     private void ConfigureAppearancePickers(AppearanceMode appearanceMode, AccentColor accentColor, UiLanguage language)
@@ -545,6 +592,7 @@ public partial class MainWindow : Window
         _identifyOverlay.Close();
         if (_viewModel is not null)
         {
+            _viewModel.CurveAutoSwitchRefreshRequested -= OnCurveAutoSwitchRefreshRequested;
             _viewModel.ShowIdentifyOverlayAsync = null;
             _viewModel.ConfirmInputSourceAsync = null;
             _viewModel.ConfirmDisplayModeTrialAsync = null;

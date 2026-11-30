@@ -143,9 +143,9 @@ public sealed record CurveClock(TimeZoneInfo Zone, DateTimeOffset Instant)
 ///
 /// <see cref="HasCapabilityData"/> separates "the monitor was asked and does not offer this
 /// control" from "the capability query itself failed, so nothing is known". A transient DDC/CI
-/// capability read failure must never be reported as a permanently unsupported channel: callers
-/// keep the persisted curve visible and editable locally, while writes stay gated by
-/// <see cref="IsSupported"/>.
+/// capability or current-value read failure must never be reported as a permanently unsupported
+/// channel: callers keep the persisted curve visible and editable locally, while writes stay gated
+/// by <see cref="IsSupported"/>.
 /// </summary>
 public sealed record CurveDeviceRange(
     CurveControlKind Kind,
@@ -155,7 +155,8 @@ public sealed record CurveDeviceRange(
     double CurrentValue,
     IReadOnlyList<uint> DiscreteValues,
     string? UnsupportedReason = null,
-    bool HasCapabilityData = true)
+    bool HasCapabilityData = true,
+    bool HasCurrentValue = true)
 {
     public bool HasDiscreteValues => DiscreteValues.Count > 0;
 
@@ -163,7 +164,7 @@ public sealed record CurveDeviceRange(
     /// True when the channel is unavailable and the monitor's capability data could not be read,
     /// so "unsupported" is an unknown rather than a proven fact.
     /// </summary>
-    public bool IsCapabilityUnknown => !IsSupported && !HasCapabilityData;
+    public bool IsCapabilityUnknown => !IsSupported && (!HasCapabilityData || !HasCurrentValue);
 }
 
 /// <summary>
@@ -193,11 +194,13 @@ public sealed record CurveChannelSlot(CurveControlKind Kind, CurveSettings Manua
 /// carried in the document even while the automatic mode is off, so turning the mode back on later
 /// restores the user's location instead of the defaults.
 ///
-/// <see cref="AutoEnabled"/> is the automatic mode switch, persisted separately from
-/// <see cref="CurveSettings.Source"/>: a curve whose anchors came from the automatic mode is
-/// <see cref="CurveSource.AutoSolar"/>, but the user can turn the mode off and keep the anchors,
-/// or turn it on again without regenerating. Storing the switch itself is the only way a restart
-/// can restore "automatic mode is on" instead of silently reverting to manual.
+/// <see cref="AutoEnabled"/> is the <strong>per-monitor</strong> automatic/manual source mode and is
+/// authoritative for that monitor: loading a monitor restores its own value, toggling it changes only
+/// that monitor's document/runtime, and one monitor's mode never controls another. It stays separate
+/// from <see cref="CurveSettings.Source"/>: a curve whose anchors came from the automatic mode is
+/// <see cref="CurveSource.AutoSolar"/>, but the user can turn the mode off and keep the anchors, or
+/// turn it on again without regenerating. Schema 6 documents are authoritative; schemas 1–5 are
+/// migrated with <see cref="AutoEnabled"/> set to false (the old app-level switch is not inherited).
 ///
 /// <see cref="Channels"/> holds one <see cref="CurveChannelSlot"/> per channel, in
 /// <c>CurveChannels.All</c> order, and always holds the <strong>manual</strong> curves: a channel's
@@ -330,16 +333,31 @@ public enum CurveLoadFailure
 /// before telling the user their anchors were kept: a copy that was never written would make that
 /// promise a lie. False also covers "the file could not be read at all", where there is nothing to copy.
 /// </param>
+/// <param name="MigratedFromLegacySchema">
+/// True when a usable document written by schema 1–5 was loaded and its per-monitor mode was set to
+/// false by the schema 6 migration. The caller must persist the document back as schema 6; a failed
+/// migration write keeps the original file untouched and is logged.
+/// </param>
+/// <param name="SourceSchemaVersion">
+/// The schema version read from the document (0 when there was no document). Used for diagnostics.
+/// </param>
 public sealed record CurveLoadResult(
     CurveLoadStatus Status,
     MonitorCurveSettings? Settings,
     string? FailureReason,
     CurveLoadFailure Failure = CurveLoadFailure.None,
-    bool OriginalPreserved = false)
+    bool OriginalPreserved = false,
+    bool MigratedFromLegacySchema = false,
+    int SourceSchemaVersion = 0)
 {
     public static CurveLoadResult Missing() => new(CurveLoadStatus.Missing, null, null);
 
-    public static CurveLoadResult Loaded(MonitorCurveSettings settings) => new(CurveLoadStatus.Loaded, settings, null);
+    public static CurveLoadResult Loaded(
+        MonitorCurveSettings settings,
+        bool migratedFromLegacySchema = false,
+        int sourceSchemaVersion = 0) =>
+        new(CurveLoadStatus.Loaded, settings, null, CurveLoadFailure.None, false,
+            migratedFromLegacySchema, sourceSchemaVersion);
 
     /// <summary>
     /// A damaged or unusable document. <paramref name="failure"/> decides whether the app may offer to
@@ -434,12 +452,17 @@ public enum CurveScheduleDiagnosticKind
 /// <summary>
 /// Diagnostic reported by the curve scheduler for UI display.
 ///
+/// <see cref="MonitorId"/> is the display the diagnostic belongs to. The curve page only shows the
+/// selected monitor's lines, so the UI filters by this identity instead of letting a background
+/// monitor overwrite what the user is reading.
+///
 /// <see cref="Value"/> is the value that was actually applied to the device — the quantized
 /// <see cref="CurveTarget.WritableValue"/>, not the raw spline sample. For a discrete channel the two
 /// differ by up to half a step, so reporting the sample would make the status line name a preset the
 /// display is not on. It is null for diagnostics that describe no write at all.
 /// </summary>
 public sealed record CurveScheduleDiagnostic(
+    MonitorId MonitorId,
     CurveControlKind Kind,
     CurveScheduleDiagnosticKind Result,
     double TimeMinutes,
@@ -478,12 +501,18 @@ public sealed record CurveChannelSnapshot(CurveControlKind Kind, CurveDeviceRang
 /// the monitor runs an automatic curve, otherwise null, in which case the curves are the user's own
 /// hand-drawn wall clock and the host zone is the only meaningful domain. The scheduler converts the
 /// instant once per tick and every channel reads that same value.
+///
+/// <see cref="Generation"/> is the owning runtime's per-monitor generation. It changes only when the
+/// monitor is re-discovered (a rescan), never for an ordinary recipe/anchor publish, and lets the
+/// scheduler rebuild that monitor's dedupe baseline from this snapshot's confirmed values instead of
+/// trusting a value written before the rescan. The default keeps existing callers source-compatible.
 /// </summary>
 public sealed record CurveScheduleSnapshot(
     MonitorId MonitorId,
     MonitorCurveSettings Settings,
     IReadOnlyList<CurveChannelSnapshot> Channels,
-    string? TimeZoneId = null)
+    string? TimeZoneId = null,
+    long Generation = 0)
 {
     /// <summary>The channel entry for one kind; never null, because the snapshot is built from every channel.</summary>
     public CurveChannelSnapshot Channel(CurveControlKind kind)
@@ -495,4 +524,20 @@ public sealed record CurveScheduleSnapshot(
 
         throw new ArgumentOutOfRangeException(nameof(kind), kind, "快照里没有这个曲线通道。");
     }
+}
+
+/// <summary>
+/// Immutable set of per-monitor curve snapshots for one scheduler tick.
+///
+/// Every discovered monitor with a usable curve document contributes one entry, whether or not it is
+/// the display currently open in the UI: the automatic/manual curves are continuous background tasks,
+/// so the scheduler walks all entries and the UI selection only decides which configuration is shown
+/// and edited. Monitors whose document could not be loaded, or whose capabilities are not known yet,
+/// are simply absent — the scheduler never writes to them.
+/// </summary>
+/// <param name="Monitors">One snapshot per runnable monitor; empty when nothing can be scheduled.</param>
+public sealed record CurveScheduleSet(IReadOnlyList<CurveScheduleSnapshot> Monitors)
+{
+    /// <summary>An empty set: no monitor has a runnable curve configuration.</summary>
+    public static CurveScheduleSet Empty { get; } = new([]);
 }

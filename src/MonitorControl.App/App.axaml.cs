@@ -78,11 +78,12 @@ public partial class App : Application
             if (OperatingSystem.IsWindows())
             {
                 var monitorBackend = new WindowsMonitorBackend();
+                var retryingMonitorBackend = new WindowsRetryingMonitorBackend(monitorBackend);
                 var displaySettingsBackend = new WindowsDisplaySettingsBackend();
                 _refreshRateTrialCoordinator = new RefreshRateTrialCoordinator(displaySettingsBackend);
                 desktop.ShutdownRequested += OnShutdownRequested;
                 desktop.MainWindow = _mainWindow = new MainWindow(new ControlViewModel(
-                    monitorBackend,
+                    retryingMonitorBackend,
                     displaySettingsBackend,
                     _refreshRateTrialCoordinator,
                     loginStartupService: new WindowsLoginStartupService(),

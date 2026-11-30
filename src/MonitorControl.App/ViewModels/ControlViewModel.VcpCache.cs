@@ -23,11 +23,18 @@ public sealed partial class ControlViewModel
         IReadOnlyDictionary<byte, VcpValue> Values,
         long CompletedAtTicks);
 
+    /// <summary>Partial reads may inform per-channel curve support, but never rebuild control lists.</summary>
+    private sealed record CurveVcpSnapshot(
+        MonitorCapabilities Capabilities,
+        IReadOnlyDictionary<byte, VcpValue> Values,
+        long CompletedAtTicks);
+
     // 快照有效期：外部 OSD 改动能被这个 TTL 吸收，超过就重新读硬件。
     private const double VcpSnapshotTtlMilliseconds = 5000.0;
 
     private readonly object _vcpSnapshotLock = new();
     private readonly Dictionary<MonitorId, VcpSnapshot> _vcpSnapshots = new();
+    private readonly Dictionary<MonitorId, CurveVcpSnapshot> _curveVcpSnapshots = new();
     // 每台显示器一个单调递增的 generation：读取前捕获，提交时校验。
     // invalidate/clear 都会推进它，因此在途读取不会把已被作废的快照写回。
     private readonly Dictionary<MonitorId, long> _vcpSnapshotGenerations = new();
@@ -105,8 +112,17 @@ public sealed partial class ControlViewModel
     /// </summary>
     private bool StoreVcpSnapshot(MonitorId id, long generation, MonitorCapabilities capabilities, IReadOnlyDictionary<byte, VcpValue> values)
     {
-        if (values.Count == 0) return false;
-        var snapshot = new VcpSnapshot(capabilities, values, Stopwatch.GetTimestamp());
+        var advertisedCodes = GetAdvertisedFeatures(capabilities).Keys;
+        var requiredCodes = InitialVcpCodes.Where(advertisedCodes.Contains).ToArray();
+        if (!VcpSnapshotPolicy.HasAllRequiredValues(requiredCodes, values))
+        {
+            DiagnosticLog.Write("WARN", "control.vcp.snapshot.skip",
+                $"monitor={id.Value}; reason=incomplete-values; requiredCount={requiredCodes.Length}; valueCount={values.Count}");
+            return false;
+        }
+
+        var completedAtTicks = Stopwatch.GetTimestamp();
+        var snapshot = new VcpSnapshot(capabilities, values, completedAtTicks);
         lock (_vcpSnapshotLock)
         {
             if (!_vcpSnapshotGenerations.TryGetValue(id, out var current) || current != generation)
@@ -115,11 +131,92 @@ public sealed partial class ControlViewModel
             }
 
             _vcpSnapshots[id] = snapshot;
+            _curveVcpSnapshots[id] = new CurveVcpSnapshot(capabilities, values, completedAtTicks);
         }
 
         DiagnosticLog.Write("INFO", "control.vcp.snapshot.stored",
             $"monitor={id.Value}; valueCount={values.Count}; featureCount={capabilities.VcpFeatures.Count}");
+
+        // 曲线后台任务按显示器保留能力范围：快照刚可用时补一次运行时刷新（不改缓存语义）。
+        OnCurveRuntimeSnapshotStored(id);
         return true;
+    }
+
+    /// <summary>Stores capability reads for curve gating even when some VCP channels failed.</summary>
+    private bool StoreCurveVcpSnapshot(
+        MonitorId id,
+        long generation,
+        MonitorCapabilities capabilities,
+        IReadOnlyDictionary<byte, VcpValue> values)
+    {
+        lock (_vcpSnapshotLock)
+        {
+            if (!_vcpSnapshotGenerations.TryGetValue(id, out var current) || current != generation)
+            {
+                return false;
+            }
+
+            _curveVcpSnapshots[id] = new CurveVcpSnapshot(capabilities, values, Stopwatch.GetTimestamp());
+        }
+
+        OnCurveRuntimeSnapshotStored(id);
+        return true;
+    }
+
+    /// <summary>
+    /// 只读地查看一台显示器尚未过期的完整快照，不驱逐过期项也不写日志。曲线任务用它构造通道范围，
+    /// 因此不会干扰 <see cref="TryGetVcpSnapshot"/> 的 TTL/日志行为。
+    /// </summary>
+    private bool TryPeekVcpSnapshot(MonitorId id, out VcpSnapshot? snapshot)
+    {
+        lock (_vcpSnapshotLock)
+        {
+            if (_vcpSnapshots.TryGetValue(id, out snapshot) && snapshot is not null)
+            {
+                return VcpSnapshotAgeMilliseconds(snapshot) <= VcpSnapshotTtlMilliseconds;
+            }
+        }
+
+        snapshot = null;
+        return false;
+    }
+
+    /// <summary>Reads partial curve data without making it eligible for the full control snapshot path.</summary>
+    private bool TryPeekCurveVcpSnapshot(MonitorId id, out CurveVcpSnapshot? snapshot)
+    {
+        lock (_vcpSnapshotLock)
+        {
+            if (_curveVcpSnapshots.TryGetValue(id, out snapshot) && snapshot is not null)
+            {
+                return Stopwatch.GetTimestamp() - snapshot.CompletedAtTicks <=
+                    VcpSnapshotTtlMilliseconds * Stopwatch.Frequency / 1000.0;
+            }
+        }
+
+        snapshot = null;
+        return false;
+    }
+
+    /// <summary>
+    /// 只读地取一台显示器缓存的某个初始 VCP 值，用作调度去重的初始基准。
+    /// 与 <see cref="TryGetVcpSnapshot"/> 一样要求快照未过期：过期初始值不能证明设备当前值，
+    /// 否则外部 OSD 已改动时调度器可能错误地跳过写入。
+    /// </summary>
+    private bool TryPeekVcpValue(MonitorId id, byte code, out uint value)
+    {
+        value = 0;
+        lock (_vcpSnapshotLock)
+        {
+            if (_vcpSnapshots.TryGetValue(id, out var snapshot) && snapshot is not null
+                && VcpSnapshotAgeMilliseconds(snapshot) <= VcpSnapshotTtlMilliseconds
+                && snapshot.Values.TryGetValue(code, out var vcp))
+            {
+                value = vcp.Current;
+                return true;
+            }
+        }
+
+        return false;
     }
 
     /// <summary>
@@ -131,6 +228,7 @@ public sealed partial class ControlViewModel
         lock (_vcpSnapshotLock)
         {
             _vcpSnapshots.Remove(id);
+            _curveVcpSnapshots.Remove(id);
             // 推进 generation：读取尚未结束的在途快照在提交时会被拒绝。
             _vcpSnapshotGenerations[id] = ++_vcpSnapshotGenerationSeed;
         }
@@ -146,6 +244,7 @@ public sealed partial class ControlViewModel
         {
             cleared = _vcpSnapshots.Count;
             _vcpSnapshots.Clear();
+            _curveVcpSnapshots.Clear();
             // 清空 generation 表：所有在途读取的 generation 都不再匹配，提交会被拒绝。
             // 种子继续单调递增，因此之后新捕获的 generation 不可能与旧的碰撞。
             _vcpSnapshotGenerations.Clear();
@@ -340,7 +439,7 @@ public sealed partial class ControlViewModel
         catch (Exception exception)
         {
             DiagnosticLog.Write("WARN", "control.prefetch.capabilities_failed",
-                $"monitor={monitor.Id.Value}; errorType={exception.GetType().Name}; message={exception.Message}");
+                $"monitor={monitor.Id.Value}; stage=capabilities-prefetch; errorType={exception.GetType().Name}; message={exception.Message}");
             return;
         }
         finally
@@ -350,6 +449,7 @@ public sealed partial class ControlViewModel
 
         var features = GetAdvertisedFeatures(capabilities);
         var values = new Dictionary<byte, VcpValue>();
+        var readErrors = new Dictionary<byte, string>();
         foreach (var code in InitialVcpCodes.Where(features.ContainsKey).OrderBy(code => code))
         {
             if (token.IsCancellationRequested) return;
@@ -360,10 +460,10 @@ public sealed partial class ControlViewModel
             }
             catch (Exception exception)
             {
-                // 部分失败不缓存：快照必须完整才能替代硬件读取。
+                // 部分失败不进入完整 VCP 快照，但继续读取其他码，供曲线按通道独立判断能力。
                 DiagnosticLog.Write("WARN", "control.prefetch.vcp_failed",
-                    $"monitor={monitor.Id.Value}; code=0x{code:X2}; errorType={exception.GetType().Name}; message={exception.Message}");
-                return;
+                    $"monitor={monitor.Id.Value}; stage=vcp-prefetch; code=0x{code:X2}; errorType={exception.GetType().Name}; message={exception.Message}");
+                readErrors[code] = exception.Message;
             }
             finally
             {
@@ -371,8 +471,11 @@ public sealed partial class ControlViewModel
             }
         }
 
-        if (token.IsCancellationRequested || values.Count == 0) return;
-        if (!StoreVcpSnapshot(monitor.Id, generation, capabilities, values))
+        if (token.IsCancellationRequested) return;
+        var stored = readErrors.Count == 0 && values.Count > 0
+            ? StoreVcpSnapshot(monitor.Id, generation, capabilities, values)
+            : StoreCurveVcpSnapshot(monitor.Id, generation, capabilities, values);
+        if (!stored)
         {
             // 读取期间该显示器被 invalidate（写入）或 clear（扫描）：快照作废，不写回。
             DiagnosticLog.Write("INFO", "control.prefetch.skipped",
@@ -380,8 +483,8 @@ public sealed partial class ControlViewModel
             return;
         }
 
-        DiagnosticLog.Write("INFO", "control.prefetch.stored",
-            $"monitor={monitor.Id.Value}; valueCount={values.Count}; featureCount={features.Count}");
+        DiagnosticLog.Write(readErrors.Count == 0 ? "INFO" : "WARN", "control.prefetch.stored",
+            $"monitor={monitor.Id.Value}; valueCount={values.Count}; featureCount={features.Count}; fullSnapshot={readErrors.Count == 0 && values.Count > 0}; failedCodeCount={readErrors.Count}");
     }
 
     /// <summary>

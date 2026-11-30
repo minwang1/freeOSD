@@ -18,7 +18,7 @@ internal static class MonitorEdidTests
     {
         var edid = new byte[MonitorEdid.BlockLength];
         edid[0] = 0x00;
-        for (var index = 1; index < 8; index++) edid[index] = 0xFF;
+        for (var index = 1; index < 7; index++) edid[index] = 0xFF;
         edid[18] = 1;
         edid[19] = 4;
 
@@ -77,7 +77,8 @@ internal static class MonitorEdidTests
     /// </summary>
     public static void GenericPlaceholderIsNotAModel()
     {
-        var edid = CreateEdid("Generic PnP Monitor");
+        // EDID name descriptors hold 13 text bytes, so use a real placeholder that fits in the field.
+        var edid = CreateEdid("PnP Monitor");
         Check.True(MonitorEdid.TryReadMonitorName(edid, out var name));
         Check.True(MonitorModelName.IsPlaceholder(name));
         Check.Equal(null, MonitorModelName.Resolve(name));

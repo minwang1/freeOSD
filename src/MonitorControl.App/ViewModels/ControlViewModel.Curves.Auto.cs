@@ -5,6 +5,7 @@ using System.Linq;
 using System.Threading;
 using System.Windows.Input;
 using Avalonia.Threading;
+using MonitorControl.App.Diagnostics;
 using MonitorControl.App.Services;
 using MonitorControl.Core.Models;
 using MonitorControl.Core.Services;
@@ -30,6 +31,9 @@ namespace MonitorControl.App.ViewModels;
 /// </remarks>
 public sealed partial class ControlViewModel
 {
+    /// <summary>Requests a direct view refresh after programmatic per-monitor mode changes.</summary>
+    public event EventHandler? CurveAutoSwitchRefreshRequested;
+
     /// <summary>
     /// How long the recipe editor has to be idle before the curves are regenerated. Long enough that
     /// typing a new latitude does not rebuild the curve on every keystroke, short enough that the
@@ -45,6 +49,12 @@ public sealed partial class ControlViewModel
     private static readonly TimeSpan CurveAutoClockInterval = TimeSpan.FromMinutes(5);
 
     private DispatcherTimer? _curveClockTimer;
+
+    /// <summary>配方编辑的防抖：停止输入 700 ms 后才重建曲线。</summary>
+    private CancellationTokenSource? _autoRecipeDebounce;
+
+    /// <summary>自动曲线事件只订阅一次；载入显示器时再次调用是空操作。</summary>
+    private bool _autoHooked;
 
     /// <summary>
     /// The (date, latitude, longitude, zone) the location diagnostic was last computed from, or null
@@ -67,6 +77,15 @@ public sealed partial class ControlViewModel
     public bool HasCurveDraft => _curveChannels.Any(channel => channel.Chart.HasDraft);
 
     /// <summary>
+    /// Whether the automatic-mode switch may be used: the monitor's own document must be loaded
+    /// (<see cref="CurveMonitorState.CanToggleAuto"/>) and no draft may be open. The switch is per
+    /// monitor, so it is disabled while no monitor is selected rather than showing a stale value.
+    /// </summary>
+    public bool CanToggleCurveAuto => CurveMonitorId is { } id
+        && _curvePages.TryGet(id) is { CanToggleAuto: true }
+        && !HasCurveDraft;
+
+    /// <summary>
     /// True when the floating unsaved-draft bar should be on screen. The bar is drawn over the page so
     /// the layout never shifts, which means it must also disappear when the user leaves the curve page;
     /// a draft can otherwise stay open while another page is selected.
@@ -79,6 +98,10 @@ public sealed partial class ControlViewModel
         OnPropertyChanged(nameof(HasCurveDraft));
         OnPropertyChanged(nameof(HasCurveDraftVisible));
         OnPropertyChanged(nameof(CurveDraftHint));
+        OnPropertyChanged(nameof(CanToggleCurveAuto));
+        // 草稿开/关会改变开关是否可点击：记录一次，便于从禁用状态日志判断原因。
+        LogCurveAutoSwitchState("draft-state", CurveAuto.IsEnabled, CurveAuto.IsEnabled,
+            HasCurveDraft ? "draft-open" : "draft-cleared");
     }
 
     /// <summary>
@@ -131,6 +154,8 @@ public sealed partial class ControlViewModel
 
         foreach (var channel in _curveChannels)
         {
+            // 只订阅一次（_autoHooked 早退）；摘除与其余图表订阅一起在 ControlViewModel.Dispose 里做。
+            channel.Chart.SettingsChanged += OnCurveSettingsChanged;
             channel.Chart.DraftChanged -= OnCurveDraftChanged;
             channel.Chart.DraftChanged += OnCurveDraftChanged;
         }
@@ -176,7 +201,12 @@ public sealed partial class ControlViewModel
         _autoHooked = false;
     }
 
-    private void OnCurveAutoClockTick(object? sender, EventArgs e) => EnsureFreshCurves();
+    private void OnCurveAutoClockTick(object? sender, EventArgs e)
+    {
+        // 选中显示器走 UI 路径；其余显示器是持续后台任务，同样要在跨天时刷新自动曲线。
+        EnsureFreshCurves();
+        RefreshStalePageCurves();
+    }
 
     private void OnCurveDraftChanged(object? sender, EventArgs e)
     {
@@ -206,12 +236,51 @@ public sealed partial class ControlViewModel
     /// off shows the manual curve for both. Neither direction touches the anchors: the curves per
     /// channel are stored side by side, so switching back restores exactly what was there before.
     ///
+    /// The switch is the <strong>per-monitor</strong> automatic/manual source mode: loading a monitor
+    /// restores that monitor's own value, and toggling it changes only the current monitor's
+    /// document/runtime. Other monitors' background tasks keep their own mode.
+    ///
     /// A draft open at that moment is the one thing that must not be resolved silently in either
     /// direction, so the switch is put back and the user is told to save or discard first.
     /// </summary>
+    /// <summary>
+    /// 诊断：记录一次自动模式开关的状态变化（来源、monitor、old/new、可否切换、草稿）。
+    /// 不改变行为；只在状态变化/载入/清空/草稿变化时调用，不随 tick 重复。
+    /// </summary>
+    private void LogCurveAutoSwitchState(string source, bool oldEnabled, bool newEnabled, string? reason = null)
+    {
+        DiagnosticLog.Write("INFO", "curve.auto.switch.state",
+            $"source={source}; monitor={CurveMonitorId?.Value ?? "<none>"}; selectedMonitor={SelectedMonitor?.Id.Value ?? "<none>"}; " +
+            $"oldEnabled={oldEnabled}; newEnabled={newEnabled}; canToggle={CanToggleCurveAuto}; hasDraft={HasCurveDraft}; reason={reason ?? "<none>"}");
+    }
+
+    /// <summary>
+    /// 静默设置自动模式（不触发 AutoModeChanged）并记录状态来源。载入/清空/草稿回退走这里，
+    /// 与用户点击（IsEnabled setter → AutoModeChanged）区分开。
+    /// </summary>
+    private void SetCurveAutoEnabled(string source, bool value, string? reason = null)
+    {
+        var old = CurveAuto.IsEnabled;
+        CurveAuto.SetEnabled(value);
+        // Publish the enabled state before asking the view to refresh: during monitor loads the
+        // switch may still be disabled, and its queued TwoWay target update can be dropped there.
+        OnPropertyChanged(nameof(CanToggleCurveAuto));
+        CurveAutoSwitchRefreshRequested?.Invoke(this, EventArgs.Empty);
+        LogCurveAutoSwitchState(source, old, value, reason);
+    }
+
     private void OnCurveAutoModeChanged(object? sender, EventArgs e)
     {
         var enabled = CurveAuto.IsEnabled;
+        var monitorId = CurveMonitorId?.Value ?? "<none>";
+        var selectedId = SelectedMonitor?.Id.Value ?? "<none>";
+        // 用户点击入口：IsEnabled 的 TwoWay binding 只会在用户操作时写入，SetEnabled 是静默的。
+        // 若开关被禁用（无显示器/有草稿），点击不会到这里，原因见 curve.auto.switch.state 的 canToggle/reason。
+        DiagnosticLog.Write("INFO", "curve.auto.switch.clicked",
+            $"monitor={monitorId}; selectedMonitor={selectedId}; switchIsEnabled={CanToggleCurveAuto}; canToggle={CanToggleCurveAuto}; " +
+            $"curveAutoEnabled={enabled}; hasDraft={HasCurveDraft}");
+        DiagnosticLog.Write("INFO", "curve.auto.mode.changed",
+            $"monitor={monitorId}; selectedMonitor={selectedId}; expectedAutoEnabled={enabled}; draftBlocked={HasCurveDraft}");
         if (HasCurveDraft)
         {
             // The mode is put back where it was, so every message below says "not changed" — claiming
@@ -220,9 +289,21 @@ public sealed partial class ControlViewModel
             CurveAuto.SetStatus(enabled
                 ? new CanonicalText("曲线有未保存的修改，自动模式未开启。请先保存或取消该修改。")
                 : new CanonicalText("曲线有未保存的修改，自动模式仍为开启。请先保存或取消该修改。"));
-            CurveAuto.SetEnabled(!enabled);
+            SetCurveAutoEnabled("draft-revert", !enabled, "draft-blocked");
+            DiagnosticLog.Write("INFO", "curve.auto.mode.applied",
+                $"monitor={monitorId}; selectedMonitor={selectedId}; autoEnabled={!enabled}; applied=false; reason=draft-blocked");
             return;
         }
+
+        // 用户操作只改变当前显示器：来源模式进入状态树，由 Effect 落盘并发布。
+        if (CurveMonitorId is not { } id || _curvePages.TryGet(id) is not { IsReady: true } page)
+        {
+            // 没有可用文档时开关回到原位：这台显示器当前没有可改的来源模式。
+            SetCurveAutoEnabled("no-document", !enabled, "page-not-ready");
+            return;
+        }
+
+        DispatchCurveAction(new CurveAction.SetAutoEnabled(id, page.Generation, enabled));
 
         if (!enabled)
         {
@@ -233,13 +314,21 @@ public sealed partial class ControlViewModel
             // 关闭自动模式是曲线来源的切换，必须立刻重新发布快照：调度器只认快照里的自动槽，
             // 不重建的话后台还会按上一份自动锚点继续写硬件，直到下一次编辑为止。
             RebuildAndPublishSnapshot();
-            _ = SaveCurvesNowAsync();
+            LogCurveAutoSwitchState("user-toggle-applied", !enabled, enabled);
+            DiagnosticLog.Write("INFO", "curve.auto.mode.applied",
+                $"monitor={monitorId}; selectedMonitor={selectedId}; autoEnabled=false; applied=true; saved=dispatched; published=true");
             return;
         }
 
         // A channel that has no automatic curve yet, or only yesterday's, has to be generated before
         // it can be shown; the channels that are already current are left exactly as they are.
-        RegenerateCurves(announce: true, staleOnly: true);
+        // 生成没有写入任何曲线时（例如今天的曲线已经是最新的）RegenerateCurves 不会落盘，
+        // 这里补一次，保证该显示器自己的文档保存了新的来源模式。
+        var regenerated = RegenerateCurves(announce: true, staleOnly: true);
+        if (!regenerated)
+        {
+            _ = PersistCurvePageNowAsync();
+        }
 
         // 一个通道都没勾选是合法状态：此时开关开着但曲线仍走手动，必须说清楚，否则用户会以为
         // 自动曲线正在生效。
@@ -253,6 +342,12 @@ public sealed partial class ControlViewModel
         }
 
         ShowEffectiveCurves();
+        // 当前显示器的来源模式变化后必须发布一致的完整集合：只改变这一台的 AutoEnabled，
+        // 其他显示器的任务保持各自配置。
+        RebuildAndPublishCurveSet();
+        LogCurveAutoSwitchState("user-toggle-applied", !enabled, enabled);
+        DiagnosticLog.Write("INFO", "curve.auto.mode.applied",
+            $"monitor={monitorId}; selectedMonitor={selectedId}; autoEnabled=true; applied=true; regenerated={regenerated}; saved=dispatched; published=true");
     }
 
     /// <summary>
@@ -261,7 +356,17 @@ public sealed partial class ControlViewModel
     /// </summary>
     private void OnCurveAutoSelectionChanged(object? sender, EventArgs e)
     {
-        if (_isLoadingCurves) return;
+        if (_isUpdatingCurveCharts) return;
+        if (CurveMonitorId is not { } id || _curvePages.TryGet(id) is not { IsReady: true } page) return;
+
+        // 勾选状态只存在自动槽里；从未生成过自动曲线的通道按默认勾选处理，文档里没有可写的勾选位。
+        foreach (var definition in CurveChannels.All)
+        {
+            var channel = Channel(definition.Kind);
+            var selected = channel.IsSelected;
+            if (page.AutoSlot(definition.Kind) is not { } slot || slot.Selected == selected) continue;
+            DispatchCurveAction(new CurveAction.ToggleChannel(id, page.Generation, definition.Kind, selected));
+        }
 
         // 勾上的通道可能还没有自动曲线（首次开启就取消勾选再勾回来），按需补算一次。
         if (CurveAuto.IsEnabled)
@@ -286,7 +391,6 @@ public sealed partial class ControlViewModel
 
         // 勾选变化改变了哪些通道走自动曲线，调度器读的是快照，必须当场重发。
         RebuildAndPublishSnapshot();
-        _ = SaveCurvesNowAsync();
     }
 
     /// <summary>
@@ -306,15 +410,6 @@ public sealed partial class ControlViewModel
             CanonicalText.Join("、", selected.Select(definition => new CanonicalText(definition.TitleZh))));
     }
 
-    /// <summary>Points every channel chart at whichever of its two curves is live, draft permitting.</summary>
-    private void ShowEffectiveCurves()
-    {
-        foreach (var definition in CurveChannels.All)
-        {
-            RefreshDisplayedCurve(definition.Kind);
-        }
-    }
-
     /// <summary>
     /// Applies an edited recipe. The recipe is the only thing the automatic mode follows, so an edit
     /// must reach the owner's parsed copy even while the mode is off: the zone in it decides when the
@@ -330,6 +425,10 @@ public sealed partial class ControlViewModel
         // Stored immediately (no debounce): this is what the scheduler's zone and the rollover check
         // read, and it is cheap. Only the expensive solar rebuild waits.
         _autoRecipe = recipe;
+        if (CurveMonitorId is { } id && _curvePages.TryGet(id) is { IsReady: true } page)
+        {
+            DispatchCurveAction(new CurveAction.RecipeChanged(id, page.Generation, recipe));
+        }
 
         _autoRecipeDebounce?.Cancel();
         _autoRecipeDebounce?.Dispose();
@@ -352,7 +451,6 @@ public sealed partial class ControlViewModel
                 // note still has to describe the place the user just typed.
                 RebuildAndPublishSnapshot();
                 RefreshLocationWarning();
-                _ = SaveCurvesNowAsync();
                 return;
             }
 
@@ -388,15 +486,15 @@ public sealed partial class ControlViewModel
     /// today's, which is what a date rollover needs: one curve can be stale while the other is a manual
     /// shape the user saved under the same automatic mode, and a rollover must never rewrite the last.
     ///
-    /// An explicit generation that stores nothing turns the automatic mode off, because the switch
-    /// would otherwise advertise a mode that controls nothing. A rollover never does: it is not a user
-    /// decision, and a capability read that failed for one tick must not silently discard a mode the
-    /// user configured. <paramref name="staleOnly"/> is what makes that distinction unnecessary to
-    /// undo afterwards — nothing stale means nothing is written and nothing is disabled.
+    /// An explicit generation that stores nothing does <strong>not</strong> turn the switch off: the
+    /// switch is this monitor's own source mode, so a display that cannot write an automatic curve
+    /// must not change any other monitor's mode. The reason is reported instead, and the switch stays
+    /// where the user put it. A rollover is silent for the same reason.
+    /// <paramref name="staleOnly"/> keeps a background tick from rewriting anything that is not stale.
     /// </summary>
     private bool RegenerateCurves(bool announce, bool staleOnly)
     {
-        if (CurveMonitorId is null)
+        if (CurveMonitorId is not { } id || _curvePages.TryGet(id) is not { IsReady: true } page)
         {
             if (announce)
                 CurveAuto.SetStatus(new CanonicalText("请先选择显示器，再生成曲线。"));
@@ -446,7 +544,14 @@ public sealed partial class ControlViewModel
         // Diagnostic only: the curve is still generated, saved and applied for exactly what was typed.
         SetLocationWarning(solar);
 
-        var generation = ApplyGeneratedCurves(solar, generatedDate, staleOnly);
+        var built = ApplyGeneratedCurves(page, solar, generatedDate, staleOnly);
+        var generation = built.Generation;
+
+        // 已提交的文档变化只有一条出口：整体替换该显示器的文档（自动生成只写自动槽）。
+        if (generation.Applied.Count > 0)
+        {
+            DispatchCurveAction(new CurveAction.DocumentEdited(id, page.Generation, built.Settings));
+        }
 
         // 槽位字段本身没有变更通知，所以生成/跳过/失败之后都必须显式把生效曲线画出来：否则"重新生成"
         // 之后图表还停在旧锚点上，而调度器已经在写新曲线。没有草稿时才会走到这里（上面已提前返回）。
@@ -467,21 +572,12 @@ public sealed partial class ControlViewModel
                 return false;
             }
 
-            // An explicit generation that wrote nothing must not leave the switch on: the mode would
-            // advertise "automatic" while controlling nothing, and every later tick would report
-            // success for a curve that never changes. SetEnabled is silent on purpose, so turning the
-            // switch back off cannot re-enter the handler that caused this.
+            // 自动模式是每台显示器自己的来源模式：这台显示器写不出曲线只说明它当前没有可写的自动曲线，
+            // 只说明原因并保持该显示器的开关原位，不影响其他显示器。
             object? reason = generation.Warnings.Count > 0
                 ? CanonicalText.Join("；", generation.Warnings)
                 : DescribeAutoGenerationProblems() ?? new CanonicalText("当前显示器没有可写入的自动曲线。");
-            CurveAuto.SetEnabled(false);
-            // The reason is an argument of the sentence, so the pack owns the word order and the
-            // sentence is re-rendered in the active language rather than concatenated.
-            CurveAuto.SetStatus(new CanonicalText("自动模式已关闭：{0}", reason));
-            // 这次"关闭"是用户点出来的结论，必须马上落盘：AutoEnabled 是持久化字段，
-            // 不写回去的话重启后开关会莫名重新打开。SaveCurvesNowAsync 写的是 CurvePageStatus，
-            // 所以不会覆盖刚设置的 StatusText。
-            _ = SaveCurvesNowAsync();
+            CurveAuto.SetStatus(new CanonicalText("未生成自动曲线：{0}", reason));
             return false;
         }
 
@@ -504,7 +600,8 @@ public sealed partial class ControlViewModel
         }
 
         // Persist and republish so the scheduler samples the new anchors on its next tick.
-        _ = SaveCurvesNowAsync();
+        // 文档变化已经由 Effect 排队保存；这里再显式 Flush 一次，保持"用户显式操作立刻落盘"的手感。
+        _ = PersistCurvePageNowAsync();
         RebuildAndPublishSnapshot();
         RaiseCurveDraftStateChanged();
         return true;
@@ -524,21 +621,26 @@ public sealed partial class ControlViewModel
     /// without a color-temperature control still gets its brightness curve, but the skipped channel
     /// must be reported rather than silently looking generated.
     /// </summary>
-    private CurveGeneration ApplyGeneratedCurves(SolarDay solar, string generatedDate, bool staleOnly)
+    private (MonitorCurveSettings Settings, CurveGeneration Generation) ApplyGeneratedCurves(
+        CurveMonitorState page,
+        SolarDay solar,
+        string generatedDate,
+        bool staleOnly)
     {
         var applied = new List<CurveControlKind>(CurveChannels.All.Count);
         var warnings = new List<CanonicalText>(CurveChannels.All.Count);
+        var settings = page.Settings;
 
         // The Kelvin resolver is only consulted by channels that declare they need one; passing it to
         // the others is harmless and keeps the call site free of per-channel branches.
-        var resolver = CreateKelvinResolver();
+        var resolver = CreateKelvinResolver(page.KelvinCodes);
         foreach (var channel in _curveChannels)
         {
             TryStore(channel.Kind, CurveAutoBuilder.Build(
                 _autoRecipe, channel.Definition, channel.Chart.Range, solar, resolver));
         }
 
-        return new CurveGeneration(applied, warnings);
+        return (settings, new CurveGeneration(applied, warnings));
 
         void TryStore(CurveControlKind kind, CurveAutoBuildResult built)
         {
@@ -550,7 +652,7 @@ public sealed partial class ControlViewModel
             // A stale-only write may not touch this channel: its curve is either already current or has
             // never been generated in a way that matters, and a rollover has no business replacing a
             // shape the user saved by hand in the manual slot (which this path cannot reach anyway).
-            if (staleOnly && !NeedsFreshCurve(kind, generatedDate))
+            if (staleOnly && !NeedsFreshCurve(page, kind, generatedDate))
             {
                 // Nothing to write; stay silent because the curve is correct as it stands.
                 return;
@@ -563,14 +665,21 @@ public sealed partial class ControlViewModel
             }
 
             // The stored flag copies the channel's own switch, purely so the document is readable on its
-            // own. Nothing reads it back: EffectiveSlot always takes the flag from the manual slot, so
-            // generating a curve can never re-enable a channel the user switched off.
-            SetAutoSlot(kind, new CurveSettings(
-                ManualSlot(kind).IsEnabled,
-                built.Points.Count > 0 ? built.Points[0].Value : 0,
-                built.Points,
-                CurveSource.AutoSolar,
-                generatedDate));
+            // own. Nothing reads it back: the effective curve always takes the flag from the manual slot,
+            // so generating a curve can never re-enable a channel the user switched off.
+            settings = settings.WithChannel(
+                kind,
+                new CurveChannelSlot(
+                    kind,
+                    settings.ManualCurve(kind),
+                    new CurveAutoSlot(
+                        true,
+                        new CurveSettings(
+                            settings.ManualCurve(kind).IsEnabled,
+                            built.Points.Count > 0 ? built.Points[0].Value : 0,
+                            built.Points,
+                            CurveSource.AutoSolar,
+                            generatedDate))));
             applied.Add(kind);
         }
     }
@@ -600,10 +709,10 @@ public sealed partial class ControlViewModel
     /// A draft is never "stale": its baseline is what the user is looking at, and regenerating under it
     /// would change what saving that draft means.
     /// </summary>
-    private bool NeedsFreshCurve(CurveControlKind kind, string generatedDate)
+    private bool NeedsFreshCurve(CurveMonitorState page, CurveControlKind kind, string generatedDate)
     {
         if (Chart(kind).HasDraft) return false;
-        return AutoSlot(kind) is not { Source: CurveSource.AutoSolar, AutoGeneratedDate: var date }
+        return page.AutoSlot(kind)?.Curve is not { Source: CurveSource.AutoSolar, AutoGeneratedDate: var date }
             || !string.Equals(date, generatedDate, StringComparison.Ordinal);
     }
 
@@ -622,13 +731,13 @@ public sealed partial class ControlViewModel
     /// </summary>
     private bool EnsureFreshCurves()
     {
-        if (CurveMonitorId is null || !CurveAuto.IsEnabled)
-            return false;
+        if (CurveMonitorId is not { } id || !CurveAuto.IsEnabled) return false;
+        if (_curvePages.TryGet(id) is not { IsReady: true } page) return false;
 
         if (CurveTimeZone.TryResolve(_autoRecipe.TimeZoneId, out var zone))
         {
             var today = CurveLocalDateValue(_autoRecipe, zone);
-            var anyStale = CurveChannels.All.Any(definition => NeedsFreshCurve(definition.Kind, today));
+            var anyStale = CurveChannels.All.Any(definition => NeedsFreshCurve(page, definition.Kind, today));
             if (!anyStale)
             {
                 // The curves are already for today, so nothing has to be regenerated — but the location
@@ -731,13 +840,27 @@ public sealed partial class ControlViewModel
     }
 
     /// <summary>
-    /// A resolver that picks the reported code closest to a requested Kelvin temperature. Null when the
-    /// monitor reports no nameable code at all, which is the builder's "color temperature unavailable"
-    /// signal.
+    /// 从显示器能力字符串里的 0x14 枚举档位构建 Kelvin 码表。后台显示器没有绑定控件，
+    /// 但它的能力快照里有同一份枚举与描述，因此使用与选中显示器相同的标签规则。
     /// </summary>
-    private Func<double, uint>? CreateKelvinResolver()
+    private static Dictionary<uint, double> ReadKelvinCodes(VcpFeature feature)
     {
-        var codes = ReadKelvinCodes();
+        var codes = new Dictionary<uint, double>();
+        foreach (var option in BuildDiscreteOptions(feature))
+        {
+            if (!CurveDisplayLabels.TryGetKelvin(option.Value, out var kelvin) &&
+                !CurveDisplayLabels.TryParseKelvin(option.Label, out kelvin))
+                continue;
+
+            if (kelvin > 0) codes[option.Value] = kelvin;
+        }
+
+        return codes;
+    }
+
+    /// <summary>Same resolver over an explicit code table, used by background monitor tasks.</summary>
+    private static Func<double, uint>? CreateKelvinResolver(IReadOnlyDictionary<uint, double> codes)
+    {
         if (codes.Count == 0) return null;
 
         return kelvin =>
@@ -762,21 +885,37 @@ public sealed partial class ControlViewModel
     internal void CommitCurveDraft()
     {
         if (!HasCurveDraft) return;
+        if (CurveMonitorId is not { } id || _curvePages.TryGet(id) is not { IsReady: true } page) return;
 
         var kept = new List<CurveControlKind>(CurveChannels.All.Count);
-        foreach (var channel in _curveChannels)
+        var settings = page.Settings;
+        _isUpdatingCurveCharts = true;
+        try
         {
-            var chart = channel.Chart;
-            if (!chart.HasDraft) continue;
+            foreach (var channel in _curveChannels)
+            {
+                var chart = channel.Chart;
+                if (!chart.HasDraft) continue;
 
-            chart.CommitDraft();
-            // Capture() after the commit returns the anchors the user just shaped, labelled manual —
-            // reading it while the draft was open would have returned the pre-edit baseline instead.
-            SetManualSlot(channel.Kind, chart.Capture());
-            // Untick only this channel: curves are saved separately, so saving one must never change
-            // what the other one follows. LoadSelection stays silent because the owner already knows.
-            channel.LoadSelection(false);
-            kept.Add(channel.Kind);
+                chart.CommitDraft();
+                // Capture() after the commit returns the anchors the user just shaped, labelled manual —
+                // reading it while the draft was open would have returned the pre-edit baseline instead.
+                var captured = chart.Capture();
+                // Untick only this channel: curves are saved separately, so saving one must never change
+                // what the other one follows. LoadSelection stays silent because the owner already knows.
+                settings = settings.WithChannel(
+                    channel.Kind,
+                    new CurveChannelSlot(
+                        channel.Kind,
+                        captured,
+                        settings.AutoSlot(channel.Kind) is { } auto ? auto with { Selected = false } : null));
+                channel.LoadSelection(false);
+                kept.Add(channel.Kind);
+            }
+        }
+        finally
+        {
+            _isUpdatingCurveCharts = false;
         }
 
         if (kept.Count == 0) return;
@@ -788,7 +927,7 @@ public sealed partial class ControlViewModel
 
         CurveAuto.SetStatus(DescribeSavedDrafts(kept, stillAutomatic));
 
-        _ = SaveCurvesNowAsync();
+        DispatchCurveAction(new CurveAction.DocumentEdited(id, page.Generation, settings));
         RebuildAndPublishSnapshot();
         RaiseCurveDraftStateChanged();
     }
@@ -833,12 +972,21 @@ public sealed partial class ControlViewModel
     {
         if (!HasCurveDraft) return;
 
-        foreach (var channel in _curveChannels) channel.Chart.CancelDraft();
+        _isUpdatingCurveCharts = true;
+        try
+        {
+            foreach (var channel in _curveChannels) channel.Chart.CancelDraft();
+        }
+        finally
+        {
+            _isUpdatingCurveCharts = false;
+        }
+
         CurveAuto.SetStatus(CurveAuto.IsEnabled
             ? new CanonicalText("已放弃未保存的修改，仍使用自动曲线。")
             : new CanonicalText("已放弃未保存的修改。"));
 
-        _ = SaveCurvesNowAsync();
+        // 草稿没有改动已提交文档，因此不产生保存：状态树里的文档本来就是这份。
         RebuildAndPublishSnapshot();
         RaiseCurveDraftStateChanged();
     }

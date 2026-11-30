@@ -92,8 +92,8 @@ public sealed class CurveChartViewModel : ObservableObject
     public bool HasCapabilityData => _range.HasCapabilityData;
 
     /// <summary>
-    /// True when the channel is unavailable *and* the capability query failed, so the UI must say
-    /// "unknown" instead of claiming the monitor cannot do it.
+    /// True when capability data or the current VCP value is missing, so the UI must say "unknown"
+    /// instead of claiming the monitor cannot do it.
     /// </summary>
     public bool IsCapabilityUnknown => IsReady && _range.IsCapabilityUnknown;
 
@@ -321,6 +321,35 @@ public sealed class CurveChartViewModel : ObservableObject
 
     /// <summary>True when the curve has uncommitted anchor edits.</summary>
     public bool HasDraft => _isDirty;
+
+    /// <summary>
+    /// The anchors currently on screen, including an open draft. The owner uses this to stash one
+    /// monitor's unsaved edit while another display is open; <see cref="RestoreDraft"/> puts it back.
+    /// </summary>
+    public IReadOnlyList<CurvePoint> DraftPoints => _points;
+
+    /// <summary>
+    /// Restores a stashed draft: <paramref name="committed"/> is the monitor's committed curve (the
+    /// baseline the draft started from) and <paramref name="draftPoints"/> are the unsaved anchors.
+    /// Nothing outside this view model ever saw the draft, so the baseline is enough to cancel it later.
+    /// </summary>
+    public void RestoreDraft(CurveSettings committed, CurveDeviceRange range, IReadOnlyList<CurvePoint> draftPoints)
+    {
+        ArgumentNullException.ThrowIfNull(committed);
+        ArgumentNullException.ThrowIfNull(range);
+        ArgumentNullException.ThrowIfNull(draftPoints);
+
+        Load(committed, range);
+        _points.Clear();
+        _points.AddRange(draftPoints);
+        _draftBaseline = new List<CurvePoint>(committed.Points);
+        _isDirty = true;
+        RebuildAnchorRows();
+        OnPropertyChanged(nameof(SelectedPointIndex));
+        RaiseSourceChanged();
+        RaiseCurveChanged();
+        SetSchedule(new CanonicalText("已恢复未保存的修改。"));
+    }
 
     /// <summary>
     /// Accepts the draft as the persisted curve. A curve the user shaped is a manual curve: the
@@ -639,12 +668,12 @@ public sealed class CurveChartViewModel : ObservableObject
 
         if (!_range.IsSupported)
         {
-            // A failed capability read is reported as unknown, not as a missing feature: the
-            // persisted anchors stay visible and deletable, and no hardware write happens.
-            if (!_range.HasCapabilityData)
+            // A failed capability or current-value read is unknown, not proof the monitor lacks
+            // the feature: persisted anchors stay visible, and this channel cannot write.
+            if (_range.IsCapabilityUnknown)
             {
                 return LocalizationService.LocalizeFormat(
-                    "无法读取显示器的 DDC/CI 能力列表（可能暂时失败），{0}可写{1}未知。已保存的锚点仍然显示，但曲线不会写入硬件；请重新扫描显示器后再试。",
+                    "无法读取显示器的 DDC/CI 能力或当前 VCP 值（可能暂时失败），{0}可写{1}未知。已保存的锚点仍然显示，但曲线不会写入硬件；请重新扫描显示器后再试。",
                     subject,
                     rangeWord);
             }

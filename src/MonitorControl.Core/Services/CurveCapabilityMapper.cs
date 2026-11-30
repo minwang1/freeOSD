@@ -50,8 +50,13 @@ public static class CurveCapabilityMapper
                 hasCapabilityData);
         }
 
+        if (currentValue is null)
+        {
+            return CurrentValueUnreadable(CurveControlKind.Brightness, 0, maximum, Array.Empty<uint>());
+        }
+
         // DDC/CI brightness has no reported minimum: the protocol defines 0 as the floor.
-        return new CurveDeviceRange(CurveControlKind.Brightness, true, 0, maximum, currentValue ?? 0,
+        return new CurveDeviceRange(CurveControlKind.Brightness, true, 0, maximum, currentValue.Value,
             Array.Empty<uint>(), null, true);
     }
 
@@ -79,8 +84,13 @@ public static class CurveCapabilityMapper
                 hasCapabilityData);
         }
 
+        if (currentValue is null)
+        {
+            return CurrentValueUnreadable(CurveControlKind.Contrast, 0, maximum, Array.Empty<uint>());
+        }
+
         // DDC/CI contrast has no reported minimum: the protocol defines 0 as the floor.
-        return new CurveDeviceRange(CurveControlKind.Contrast, true, 0, maximum, currentValue ?? 0,
+        return new CurveDeviceRange(CurveControlKind.Contrast, true, 0, maximum, currentValue.Value,
             Array.Empty<uint>(), null, true);
     }
 
@@ -113,11 +123,16 @@ public static class CurveCapabilityMapper
                 true);
         }
 
+        if (currentValue is null)
+        {
+            return CurrentValueUnreadable(CurveControlKind.ColorTemperature, options[0], options[^1], options);
+        }
+
         // Only reported options are legal writes; a current value outside the option list snaps
         // to the closest reported option so the curve starts on a writable position.
-        var current = currentValue is { } observed && options.Contains(observed)
-            ? observed
-            : (uint)CurveEvaluator.NearestOption(options, currentValue ?? options[0]);
+        var current = options.Contains(currentValue.Value)
+            ? currentValue.Value
+            : (uint)CurveEvaluator.NearestOption(options, currentValue.Value);
 
         return new CurveDeviceRange(CurveControlKind.ColorTemperature, true,
             options[0], options[^1], current, options, null, true);
@@ -138,4 +153,20 @@ public static class CurveCapabilityMapper
             .Where(feature => feature.Discovery == VcpCapabilityDiscovery.Advertised)
             .OrderByDescending(feature => feature.Availability == CapabilityAvailability.Supported)
             .FirstOrDefault();
+
+    private static CurveDeviceRange CurrentValueUnreadable(
+        CurveControlKind kind,
+        double minimum,
+        double maximum,
+        IReadOnlyList<uint> discreteValues) =>
+        new(
+            kind,
+            false,
+            minimum,
+            maximum,
+            0,
+            discreteValues,
+            "The current VCP value could not be read; this curve channel is temporarily unavailable.",
+            true,
+            false);
 }

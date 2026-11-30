@@ -316,7 +316,7 @@
                                 <Border Grid.Column="1" Padding="14" CornerRadius="8" Background="{arc:ArcDesignTokenResource Surface}" IsVisible="{Binding HasProfileDetail}">
                                     <StackPanel Spacing="10">
                                         <Grid ColumnDefinitions="*,Auto,Auto,Auto" ColumnSpacing="8">
-                                            <TextBlock Text="{Binding SelectedProfile.Name}" FontSize="18" FontWeight="SemiBold" IsVisible="{Binding IsNotEditingProfile}" VerticalAlignment="Center" />
+                                            <TextBlock Text="{Binding SelectedProfileDisplayName}" FontSize="18" FontWeight="SemiBold" IsVisible="{Binding IsNotEditingProfile}" VerticalAlignment="Center" />
                                             <arc:Input Text="{Binding DraftProfileName, Mode=TwoWay}" IsVisible="{Binding IsEditingProfile}" Placeholder="{loc:Loc '预设名称'}" />
                                             <arc:Button Grid.Column="1" Classes="field-action" Content="{loc:Loc '应用预设'}" Command="{Binding ApplyProfileCommand}" IsVisible="{Binding IsNotEditingProfile}" Variant="Primary" />
                                             <arc:Button Grid.Column="2" Classes="field-action" Content="{loc:Loc '修改预设'}" Command="{Binding EditProfileCommand}" IsVisible="{Binding IsNotEditingProfile}" />
@@ -490,8 +490,8 @@
                                     <TextBlock Text="{loc:Loc '按所在位置的经纬度、时区和当天的日出日落时间生成曲线；勾选某个通道即让它使用自动曲线，日期变化时会自动重算。'}"
                                                Foreground="{arc:ArcDesignTokenResource TextSecondary}" TextWrapping="Wrap" />
                                 </StackPanel>
-                                <arc:Switch Grid.Column="1" Content="{loc:Loc '启用'}" IsChecked="{Binding CurveAuto.IsEnabled, Mode=TwoWay}"
-                                            IsEnabled="{Binding !HasCurveDraft}" VerticalAlignment="Center" />
+                                <arc:Switch x:Name="CurveAutoSwitch" Grid.Column="1" Content="{loc:Loc '启用'}" IsChecked="{Binding CurveAuto.IsEnabled, Mode=TwoWay}"
+                                            IsEnabled="{Binding CanToggleCurveAuto}" VerticalAlignment="Center" />
                             </Grid>
 
                             <!-- 参数默认折叠：标题/说明/开关常驻卡片顶部，其余 7 行收进 Accordion。 -->

@@ -84,7 +84,11 @@ public sealed partial class CurveAutoViewModel : ObservableObject
     /// <summary>The per-channel view models, in display order. The view renders this list twice.</summary>
     public IReadOnlyList<CurveChannelViewModel> Channels => _channels;
 
-    /// <summary>Global automatic-mode switch. Turning it on regenerates, turning it off keeps the anchors.</summary>
+    /// <summary>
+    /// Per-monitor automatic/manual source mode. Loading a monitor restores that monitor's own value;
+    /// toggling it changes only the current monitor's document/runtime. The owner persists it in the
+    /// monitor's curve document and never changes it while switching to another display.
+    /// </summary>
     public bool IsEnabled
     {
         get => _isEnabled;
