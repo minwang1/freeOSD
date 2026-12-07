@@ -261,6 +261,8 @@ public sealed partial class ControlViewModel
     private void SetCurveAutoEnabled(string source, bool value, string? reason = null)
     {
         var old = CurveAuto.IsEnabled;
+        // 此开关只切换自动曲线/手动曲线的来源；关闭后手动曲线仍继续调度，
+        // 候选只在任务暂停、不可用或具体通道被禁用时撤销。
         CurveAuto.SetEnabled(value);
         // Publish the enabled state before asking the view to refresh: during monitor loads the
         // switch may still be disabled, and its queued TwoWay target update can be dropped there.

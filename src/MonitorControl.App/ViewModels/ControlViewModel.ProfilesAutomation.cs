@@ -14,6 +14,7 @@ using MonitorControl.Core.Models;
 using MonitorControl.Core.Services;
 using MonitorControl.App.Diagnostics;
 using MonitorControl.App.Services;
+using MonitorControl.Core.Settings;
 
 namespace MonitorControl.App.ViewModels;
 
@@ -166,23 +167,71 @@ public sealed partial class ControlViewModel : ObservableObject
         await ApplyProfileValuesAsync(monitor, profile, skipInputSource: false);
     }
 
+    /// <summary>
+    /// 应用一份预设。两种触发方式语义完全不同：
+    /// <paramref name="skipInputSource"/> 为 true 时是<strong>前台应用自动化</strong>（优先级 1），
+    /// 值作为候选交给仲裁器；为 false 时是用户在预设页点击<strong>显式应用</strong>，整组设置
+    /// 走一次性手动命令，不登记候选、不参与仲裁、不撤销任何字段。
+    /// </summary>
     private async Task ApplyProfileValuesAsync(MonitorDescriptor monitor, MonitorProfile profile, bool skipInputSource)
     {
+        // 只有前台应用自动化能登记候选；显式应用预设是手动一次性写入。
+        var automated = skipInputSource;
+        var source = SettingSource.ApplicationAutomation;
         var controls = ContinuousControls.Concat(DiscreteControls).ToDictionary(control => control.Code);
         var issues = new List<string>();
         var applied = 0;
+
+        // 显示模式单独提交：试用/确认最长 15 秒，不能和 DDC 写入挤在同一个门禁批次里。
+        // 自动化来源只有试用确认成功后才会留下候选；取消、超时回滚、试用失败都由运行器删除候选。
+        // 手动来源只下发一次，不会留下任何候选。
+        SettingCandidate? displayModeCandidate = null;
         if (profile.DisplayMode is { } displayMode)
         {
             if (!string.Equals(profile.MonitorIdentity, monitor.Id.Value, StringComparison.OrdinalIgnoreCase))
                 issues.Add("显示模式预设属于另一台显示器，已跳过以避免误应用。");
-            else if (skipInputSource && !profile.ApplyDisplayModeAutomatically)
+            else if (automated && !profile.ApplyDisplayModeAutomatically)
                 DiagnosticLog.Write("INFO", "profile.display-mode.apply.skipped", $"profile={profile.Name}; reason=automatic-display-mode-switching-disabled");
             else
             {
-                var modeResult = await ApplyProfileDisplayModeAsync(monitor, displayMode, autoConfirm: skipInputSource);
-                if (modeResult is null) applied++;
-                else issues.Add($"显示模式：{modeResult}");
+                var modeResult = automated
+                    ? await SubmitAutomatedDisplayModeAsync(monitor, source, displayMode).ConfigureAwait(true)
+                    : await SubmitManualDisplayModeAsync(monitor, displayMode).ConfigureAwait(true);
+                if (modeResult.Succeeded)
+                {
+                    applied++;
+                    // 只有自动化候选需要回填到下面的“来源替换”列表；手动命令没有候选。
+                    if (automated)
+                        displayModeCandidate = new SettingCandidate(
+                            new SettingKey(monitor.Id, SettingId.DisplayMode),
+                            SettingValue.DisplayMode(displayMode));
+                }
+                else
+                {
+                    issues.Add($"显示模式：{modeResult.Message}");
+                    if (automated)
+                    {
+                        var modeKey = new SettingKey(monitor.Id, SettingId.DisplayMode);
+                        // 试用失败会恢复该来源此前已确认的值；把它带回下面的来源替换，
+                        // 避免被当成“本次省略的字段”而撤销。
+                        if (_settings.TryGetCandidate(modeKey, source, out var restoredMode))
+                            displayModeCandidate = new SettingCandidate(modeKey, restoredMode);
+                    }
+                }
             }
+        }
+
+        // 自动化来源：HDR / VCP / ICC / RGB 合并成一次“来源替换”，列表中没有的旧字段会被撤销，
+        // 因此前台应用切换不会把上一份设置留在设备上。
+        // 手动来源：整组逐条一次性下发，不撤销、不登记、不缓存“已应用”。
+        var candidates = new List<SettingCandidate>();
+        var labels = new Dictionary<SettingKey, string>();
+        SettingKey? rgbKey = null;
+        if (displayModeCandidate is not null)
+        {
+            // 已确认成功的显示模式候选要保留，否则下面的替换会把它当成旧字段撤销。
+            candidates.Add(displayModeCandidate);
+            labels[displayModeCandidate.Key] = "显示模式";
         }
         if (profile.HdrEnabled is { } hdrEnabled)
         {
@@ -200,22 +249,10 @@ public sealed partial class ControlViewModel : ObservableObject
             }
             else
             {
-                try
-                {
-                    DiagnosticLog.Write("INFO", "profile.hdr.apply.started", $"profile={profile.Name}; hdr={hdrEnabled}");
-                    await _displaySettingsBackend.SetHdrStateAsync(monitor.Id, hdrEnabled);
-                    var actual = await _displaySettingsBackend.GetHdrStateAsync(monitor.Id);
-                    if (actual.IsSupported && actual.IsEnabled != hdrEnabled)
-                        throw new InvalidOperationException($"HDR 读回不匹配：期望 {hdrEnabled}，实际 {actual.IsEnabled}。");
-                    IsHdrEnabled = actual.IsEnabled;
-                    applied++;
-                    DiagnosticLog.Write("INFO", "profile.hdr.apply.completed", $"profile={profile.Name}; hdr={IsHdrEnabled}");
-                }
-                catch (Exception exception)
-                {
-                    DiagnosticLog.Write("ERROR", "profile.hdr.apply.failed", $"profile={profile.Name}; error={exception}");
-                    issues.Add($"HDR：{Localize("HDR 设置失败：")}{exception.Message}");
-                }
+                var key = new SettingKey(monitor.Id, SettingId.Hdr);
+                candidates.Add(new SettingCandidate(key, SettingValue.Toggle(hdrEnabled)));
+                labels[key] = "HDR";
+                DiagnosticLog.Write("INFO", "profile.hdr.apply.started", $"profile={profile.Name}; hdr={hdrEnabled}; automation={skipInputSource}");
             }
         }
         foreach (var entry in profile.VcpValues.OrderBy(pair => pair.Key))
@@ -231,29 +268,11 @@ public sealed partial class ControlViewModel : ObservableObject
                 issues.Add($"VCP 0x{entry.Key:X2}: 当前显示器没有该控件。");
                 continue;
             }
-            try
-            {
-                // 只取这台显示器的锁：写+读回按显示器串行，不同显示器互不阻塞。
-                var gate = MonitorGate(monitor.Id);
-                await gate.WaitAsync();
-                try
-                {
-                    // 预设自动化写入同样先作废快照，失败写入的副作用不能留给缓存。
-                    InvalidateVcpSnapshot(monitor.Id, "profile-automation-write");
-                    await _backend.WriteVcpAsync(monitor.Id, entry.Key, entry.Value);
-                    var actual = await _backend.ReadVcpAsync(monitor.Id, entry.Key);
-                    if (actual.Current != entry.Value) throw new InvalidOperationException($"读回值为 {actual.Current}，目标值为 {entry.Value}。");
-                    control.SetReadValue(actual.Current);
-                    _curveScheduler?.NotifyExternalVcpWrite(monitor.Id, entry.Key, actual.Current, verified: true);
-                    applied++;
-                }
-                finally { gate.Release(); }
-            }
-            catch (Exception exception)
-            {
-                issues.Add($"{control.Name} (0x{entry.Key:X2}): {exception.Message}");
-                _curveScheduler?.NotifyExternalVcpWrite(monitor.Id, entry.Key, null, verified: false);
-            }
+
+            // 候选交给协调器：写+读回、快照作废与曲线联动都在写入器里完成。
+            var key = new SettingKey(monitor.Id, SettingId.Vcp(entry.Key));
+            candidates.Add(new SettingCandidate(key, SettingValue.Raw(entry.Value)));
+            labels[key] = $"{control.Name} (0x{entry.Key:X2})";
         }
 
         if (profile.ColorProfilePath is { } colorProfilePath && profile.RgbGainAdjustment is null && profile.ColorProfileEnabled)
@@ -268,25 +287,19 @@ public sealed partial class ControlViewModel : ObservableObject
                 issues.Add("当前平台不支持 ICC 配置文件应用。");
                 DiagnosticLog.Write("WARN", "profile.icc.apply.skipped", $"profile={profile.Name}; monitor={monitor.Id.Value}; colorProfile={colorProfilePath}; reason=platform-unsupported; automation={skipInputSource}");
             }
+            else if (GetSelectedDisplayName(monitor) is null)
+            {
+                // 名称无法确定：仍然登记候选，由写入器返回同一条错误文案。
+                var key = new SettingKey(monitor.Id, SettingId.IccProfile);
+                candidates.Add(new SettingCandidate(key, SettingValue.ProfilePath(colorProfilePath)));
+                labels[key] = "ICC 配置文件";
+            }
             else
             {
-                try
-                {
-                    var displayName = GetSelectedDisplayName(monitor)
-                        ?? throw new InvalidOperationException("无法确定显示器名称。");
-                    DiagnosticLog.Write("INFO", "profile.icc.apply.started", $"profile={profile.Name}; display={displayName}; colorProfile={colorProfilePath}; automation={skipInputSource}");
-                    await _displayColorProfileService.ApplyProfileAsync(displayName, colorProfilePath);
-                    var activeProfilePath = await _displayColorProfileService.GetActiveProfilePathAsync(displayName);
-                    if (!string.Equals(Path.GetFullPath(activeProfilePath ?? ""), Path.GetFullPath(colorProfilePath), StringComparison.OrdinalIgnoreCase))
-                        throw new InvalidOperationException($"Windows 活动 ICC profile 读回不匹配：期望 {colorProfilePath}，实际 {activeProfilePath ?? "<none>"}。");
-                    DiagnosticLog.Write("INFO", "profile.icc.apply.completed", $"profile={profile.Name}; display={displayName}; activeProfile={activeProfilePath}; automation={skipInputSource}");
-                    applied++;
-                }
-                catch (Exception exception)
-                {
-                    DiagnosticLog.Write("ERROR", "profile.icc.apply.failed", $"profile={profile.Name}; monitor={monitor.Id.Value}; colorProfile={colorProfilePath}; automation={skipInputSource}; error={exception}");
-                    issues.Add($"ICC 配置文件：{exception.Message}");
-                }
+                var key = new SettingKey(monitor.Id, SettingId.IccProfile);
+                candidates.Add(new SettingCandidate(key, SettingValue.ProfilePath(colorProfilePath)));
+                labels[key] = "ICC 配置文件";
+                DiagnosticLog.Write("INFO", "profile.icc.apply.started", $"profile={profile.Name}; display={GetSelectedDisplayName(monitor)}; colorProfile={colorProfilePath}; automation={skipInputSource}");
             }
         }
         else if (profile.ColorProfilePath is not null && profile.RgbGainAdjustment is not null)
@@ -310,13 +323,16 @@ public sealed partial class ControlViewModel : ObservableObject
             }
             else
             {
-                try
+                var displayName = GetSelectedDisplayName(monitor);
+                if (displayName is null)
                 {
-                    var displayName = GetSelectedDisplayName(monitor)
-                        ?? throw new InvalidOperationException("无法确定显示器名称。");
+                    issues.Add("RGB 校准：无法确定显示器名称。");
+                }
+                else
+                {
                     var hdrState = _displaySettingsBackend is null
                         ? null
-                        : await _displaySettingsBackend.GetHdrStateAsync(monitor.Id);
+                        : await _displaySettingsBackend.GetHdrStateAsync(monitor.Id).ConfigureAwait(true);
                     if (hdrState?.IsEnabled == true)
                     {
                         DiagnosticLog.Write("WARN", "profile.rgb.apply.skipped", $"profile={profile.Name}; display={displayName}; reason=hdr-enabled");
@@ -324,26 +340,127 @@ public sealed partial class ControlViewModel : ObservableObject
                     }
                     else
                     {
-                        DiagnosticLog.Write("INFO", "profile.rgb.apply.started", $"profile={profile.Name}; display={displayName}; red={rgb.RedPercent}; green={rgb.GreenPercent}; blue={rgb.BluePercent}; automation={skipInputSource}");
-                        var activeProfilePath = await _displayColorProfileService.ApplyRgbAdjustmentAsync(displayName, rgb);
-                        _appliedRedRgbGainPercent = rgb.RedPercent;
-                        _appliedGreenRgbGainPercent = rgb.GreenPercent;
-                        _appliedBlueRgbGainPercent = rgb.BluePercent;
-                        _hasKnownAppliedRgbGains = true;
-                        RedRgbGainPercent = rgb.RedPercent;
-                        GreenRgbGainPercent = rgb.GreenPercent;
-                        BlueRgbGainPercent = rgb.BluePercent;
-                        OnPropertyChanged(nameof(IsRgbAdjustmentPending));
-                        OnPropertyChanged(nameof(RgbGainPendingStatus));
-                        RgbGainStatus = $"已通过预设应用 RGB 校准：R {rgb.RedPercent}% / G {rgb.GreenPercent}% / B {rgb.BluePercent}%。";
-                        DiagnosticLog.Write("INFO", "profile.rgb.apply.completed", $"profile={profile.Name}; display={displayName}; activeProfile={activeProfilePath}; red={rgb.RedPercent}; green={rgb.GreenPercent}; blue={rgb.BluePercent}; automation={skipInputSource}");
-                        applied++;
+                        // RGB 增益是一个原子设置：三通道合成一个候选，绝不拆成三次设备写入。
+                        var key = new SettingKey(monitor.Id, SettingId.RgbGain);
+                        candidates.Add(new SettingCandidate(
+                            key,
+                            SettingValue.Rgb(rgb.RedPercent, rgb.GreenPercent, rgb.BluePercent)));
+                        labels[key] = "RGB 校准";
+                        rgbKey = key;
                     }
                 }
-                catch (Exception exception)
+            }
+        }
+
+        // 自动化来源一次替换整组候选：撤销旧字段与写入新字段在同一次仲裁里完成；
+        // 候选列表为空也必须调用，空列表会把该来源在这台显示器上的旧字段全部撤销。
+        // 手动来源逐条一次性下发：空列表什么也不做，绝不撤销任何字段。
+        IReadOnlyDictionary<SettingKey, SettingWriteResult> results;
+        try
+        {
+            results = automated
+                ? await ReplaceSourceCandidatesAsync(monitor.Id, source, candidates).ConfigureAwait(true)
+                : await SubmitManualCandidatesAsync(monitor.Id, candidates).ConfigureAwait(true);
+        }
+        catch (OperationCanceledException)
+        {
+            // 自动化替换途中被取消：已确认成功的显示模式候选必须一并撤销，
+            // 否则会留下一个没有来源兜底的残留候选继续压制手动设置。
+            if (automated && displayModeCandidate is { } canceledMode)
+                await RemoveCandidateAsync(canceledMode.Key, source, CancellationToken.None).ConfigureAwait(true);
+            throw;
+        }
+        catch (Exception exception)
+        {
+            DiagnosticLog.Write("ERROR", "profile.candidates.replace_failed", $"profile={profile.Name}; display={monitor.Id.Value}; automated={automated}; error={exception}");
+            if (automated && displayModeCandidate is { } failedMode)
+                await RemoveCandidateAsync(failedMode.Key, source, CancellationToken.None).ConfigureAwait(true);
+            throw;
+        }
+
+        if (results is not null)
+        {
+            foreach (var candidate in candidates)
+            {
+                // RGB 增益单独汇报（它是一个原子设置）。
+                if (candidate.Key.SettingId.Kind is SettingKind.RgbGain) continue;
+                if (!results.TryGetValue(candidate.Key, out var result)) continue;
+
+                var candidateKey = candidate.Key;
+                var label = labels.TryGetValue(candidateKey, out var text) ? text : candidateKey.SettingId.ToString();
+                if (result.Succeeded)
                 {
-                    DiagnosticLog.Write("ERROR", "profile.rgb.apply.failed", $"profile={profile.Name}; monitor={monitor.Id.Value}; automation={skipInputSource}; error={exception}");
-                    issues.Add($"RGB 校准：{exception.Message}");
+                    applied++;
+                    if (candidateKey.SettingId.Kind is SettingKind.Hdr)
+                    {
+                        if (result.AppliedValue is { } appliedHdr && appliedHdr.TryGetToggle(out var isEnabled))
+                            IsHdrEnabled = isEnabled;
+                        DiagnosticLog.Write("INFO", "profile.hdr.apply.completed", $"profile={profile.Name}; hdr={IsHdrEnabled}; automation={skipInputSource}");
+                    }
+                    else if (candidateKey.SettingId.Kind is SettingKind.Vcp)
+                    {
+                        if (result.AppliedValue is { } appliedVcp && appliedVcp.TryGetRaw(out var raw)
+                            && controls.TryGetValue(candidateKey.SettingId.VcpCode, out var control))
+                        {
+                            control.SetReadValue(raw);
+                            _curveScheduler?.NotifyExternalVcpWrite(monitor.Id, candidateKey.SettingId.VcpCode, raw, true);
+                        }
+                    }
+                    else if (candidateKey.SettingId.Kind is SettingKind.IccProfile)
+                    {
+                        DiagnosticLog.Write("INFO", "profile.icc.apply.completed", $"profile={profile.Name}; activeProfile={result.AppliedValue}; automation={skipInputSource}");
+                    }
+
+                    continue;
+                }
+
+                // 被压住 / 失败 / 无候选：一律如实汇报，不能当成成功。
+                issues.Add($"{label}: {result.Message}");
+                if (candidateKey.SettingId.Kind is SettingKind.Hdr)
+                {
+                    if (result.Outcome == SettingWriteOutcome.Failed)
+                        DiagnosticLog.Write("ERROR", "profile.hdr.apply.failed", $"profile={profile.Name}; error={result.Message}");
+                    else
+                        DiagnosticLog.Write("INFO", "profile.hdr.apply.skipped", $"profile={profile.Name}; reason={result.Outcome}; message={result.Message}");
+                }
+                else if (candidateKey.SettingId.Kind is SettingKind.Vcp)
+                {
+                    DiagnosticLog.Write("WARN", "profile.vcp.apply.skipped", $"profile={profile.Name}; code=0x{candidateKey.SettingId.VcpCode:X2}; outcome={result.Outcome}; message={result.Message}");
+                    _curveScheduler?.NotifyExternalVcpWrite(monitor.Id, candidateKey.SettingId.VcpCode, null, false);
+                }
+                else if (candidateKey.SettingId.Kind is SettingKind.IccProfile)
+                {
+                    if (result.Outcome == SettingWriteOutcome.Failed)
+                        DiagnosticLog.Write("ERROR", "profile.icc.apply.failed", $"profile={profile.Name}; monitor={monitor.Id.Value}; automation={skipInputSource}; error={result.Message}");
+                    else
+                        DiagnosticLog.Write("INFO", "profile.icc.apply.skipped", $"profile={profile.Name}; monitor={monitor.Id.Value}; reason={result.Outcome}; automation={skipInputSource}");
+                }
+            }
+
+            if (rgbKey is { } key)
+            {
+                var result = results.TryGetValue(key, out var found)
+                    ? found
+                    : SettingWriteResult.Failed("没有生成候选。");
+                if (!result.Succeeded)
+                {
+                    issues.Add($"RGB 校准：{result.Message}");
+                    DiagnosticLog.Write("ERROR", "profile.rgb.apply.failed", $"profile={profile.Name}; monitor={monitor.Id.Value}; automation={skipInputSource}; error={result.Message}");
+                }
+                else if (profile.RgbGainAdjustment is { } gains)
+                {
+                    _appliedRedRgbGainPercent = gains.RedPercent;
+                    _appliedGreenRgbGainPercent = gains.GreenPercent;
+                    _appliedBlueRgbGainPercent = gains.BluePercent;
+                    _hasKnownAppliedRgbGains = true;
+                    RedRgbGainPercent = gains.RedPercent;
+                    GreenRgbGainPercent = gains.GreenPercent;
+                    BlueRgbGainPercent = gains.BluePercent;
+                    OnPropertyChanged(nameof(IsRgbAdjustmentPending));
+                    OnPropertyChanged(nameof(RgbGainPendingStatus));
+                    RgbGainStatus = $"已通过预设应用 RGB 校准：R {gains.RedPercent}% / G {gains.GreenPercent}% / B {gains.BluePercent}%。";
+                    DiagnosticLog.Write("INFO", "profile.rgb.apply.completed", $"profile={profile.Name}; red={gains.RedPercent}; green={gains.GreenPercent}; blue={gains.BluePercent}; automation={skipInputSource}");
+                    applied++;
                 }
             }
         }
@@ -730,164 +847,200 @@ public sealed partial class ControlViewModel : ObservableObject
         catch (Exception exception) { AutomationStatus = $"无法监听前台程序：{exception.Message}"; }
     }
 
-    private Task SetAutomationEnabledAsync(bool enabled)
+    private async Task SetAutomationEnabledAsync(bool enabled)
     {
         if (_foregroundApplicationMonitor is null)
         {
             AutomationStatus = "此平台暂不支持前台应用监控。";
             _isAutomationEnabled = false;
             OnPropertyChanged(nameof(IsAutomationEnabled));
-            return Task.CompletedTask;
+            await RevokeAutomationCandidatesAsync("platform-unsupported");
+            return;
         }
         if (enabled)
-            AutomationStatus = "前台应用自动切换已启用；优先使用应用规则，未命中时应用默认预设。";
-        else
         {
-            _lastAutomationKey = null;
-            AutomationStatus = "前台应用自动切换已关闭。";
+            AutomationStatus = "前台应用自动切换已启用；优先使用应用规则，未命中时应用默认预设。";
+            // 打开开关后不能等到下一次前台切换：立即按当前前台程序应用一次，
+            // 复用前台切换的同一处理路径（规则/默认预设、去重、撤销与日志都一致）。
+            await ApplyCurrentForegroundAutomationAsync();
+            return;
         }
-        return Task.CompletedTask;
+        _lastAutomationKey = null;
+        AutomationStatus = "前台应用自动切换已关闭。";
+        // 关闭自动化必须撤销它在这台/这些显示器上的候选，否则它会继续压住手动设置与曲线。
+        // 与打开时的立即刷新共用应用门：等待正在进行的应用结束后再撤销，避免撤销先发生、
+        // 随后旧应用又把候选写回来；若期间又被重新打开，则保留新启用流程的结果。
+        await _automationApplyGate.WaitAsync();
+        try
+        {
+            if (!IsAutomationEnabled)
+                await RevokeAutomationCandidatesAsync("automation-disabled");
+        }
+        finally { _automationApplyGate.Release(); }
+    }
+
+    /// <summary>
+    /// Reads the current foreground executable and feeds it through the same automation path as a
+    /// real foreground switch. The apply gate serializes this with pending switch events, and the
+    /// shared key check makes the second of two identical requests a no-op.
+    /// </summary>
+    private async Task ApplyCurrentForegroundAutomationAsync()
+    {
+        // Read the foreground inside the gate: a switch event that is already applying must
+        // finish first, otherwise this refresh could apply a stale app after a newer one.
+        await _automationApplyGate.WaitAsync();
+        try
+        {
+            string? executablePath;
+            try
+            {
+                executablePath = await _foregroundApplicationMonitor!.GetCurrentForegroundExecutablePathAsync();
+            }
+            catch (Exception exception)
+            {
+                DiagnosticLog.Write("ERROR", "automation.foreground.current.failed", $"error={exception.Message}");
+                return;
+            }
+            if (string.IsNullOrWhiteSpace(executablePath))
+            {
+                DiagnosticLog.Write("INFO", "automation.foreground.current-ignored", "reason=no-foreground-window");
+                return;
+            }
+            await ApplyForegroundAutomationCoreAsync(executablePath);
+        }
+        finally { _automationApplyGate.Release(); }
+    }
+
+    /// <summary>
+    /// 撤销前台应用自动化在全部显示器上的候选，并让每个键重新仲裁到下一个有效来源。
+    /// 关闭自动化、规则不再命中且没有默认预设、目标预设不存在时都必须调用。
+    /// </summary>
+    private async Task RevokeAutomationCandidatesAsync(string reason)
+    {
+        // 逐台显示器取门禁并在完成回退后立即释放；不跨显示器同时持锁，
+        // 且按 MonitorId 排序，避免与其它批量操作形成相反锁序。
+        var monitorIds = Monitors.Select(monitor => monitor.Id)
+            .Concat(_monitorGates.Keys)
+            .Concat(_settings.ResolvedSnapshot.Keys.Select(key => key.MonitorId))
+            .Distinct()
+            .OrderBy(id => id.Value, StringComparer.Ordinal)
+            .ToArray();
+        var removedCount = 0;
+        foreach (var monitorId in monitorIds)
+        {
+            var gate = MonitorGate(monitorId);
+            await gate.WaitAsync(CancellationToken.None).ConfigureAwait(true);
+            try
+            {
+                var removed = await _settings
+                    .RemoveSourceCandidatesAsync(monitorId, SettingSource.ApplicationAutomation, CancellationToken.None)
+                    .ConfigureAwait(true);
+                removedCount += removed.Count;
+            }
+            catch (Exception exception)
+            {
+                DiagnosticLog.Write("ERROR", "automation.candidates.revoked.failed",
+                    $"reason={reason}; monitor={monitorId.Value}; error={exception.Message}");
+            }
+            finally
+            {
+                gate.Release();
+            }
+        }
+
+        if (removedCount > 0)
+        {
+            AutomationStatus = $"已撤销前台自动化设置（{removedCount} 项），恢复下一有效来源。";
+            DiagnosticLog.Write("INFO", "automation.candidates.revoked", $"reason={reason}; keys={removedCount}");
+        }
     }
 
     private void OnForegroundApplicationChanged(object? sender, ForegroundApplicationChangedEventArgs eventArgs)
     {
-        Dispatcher.UIThread.Post(async () =>
-        {
-            await _automationApplyGate.WaitAsync();
-            try
-            {
-            if (!IsAutomationEnabled) return;
-            var rule = AutomationRules.FirstOrDefault(candidate => candidate.IsEnabled &&
-                string.Equals(candidate.ExecutablePath, eventArgs.ExecutablePath, StringComparison.OrdinalIgnoreCase));
-            if (SelectedMonitor is not { } monitor)
-            {
-                DiagnosticLog.Write("WARN", "automation.foreground.ignored", $"executable={eventArgs.ExecutablePath}; reason=no-selected-monitor");
-                return;
-            }
-            var profileName = rule?.ProfileName ?? DefaultAutomationProfile?.Name;
-            if (profileName is null)
-            {
-                DiagnosticLog.Write("INFO", "automation.foreground.ignored", $"executable={eventArgs.ExecutablePath}; matchedRule={rule is not null}; reason=no-fallback-profile");
-                return;
-            }
-            var profile = Profiles.FirstOrDefault(candidate => string.Equals(candidate.Name, profileName, StringComparison.OrdinalIgnoreCase));
-            if (profile is null)
-            {
-                AutomationStatus = $"自动化预设“{profileName}”不存在。";
-                DiagnosticLog.Write("ERROR", "automation.foreground.profile-missing", $"executable={eventArgs.ExecutablePath}; matchedRule={rule is not null}; profile={profileName}");
-                return;
-            }
-            // Unmatched apps share the same fallback rule; changing between them must not reapply it.
-            var ruleIdentity = rule?.ExecutablePath ?? $"default:{profile.Name}";
-            var key = $"{ruleIdentity}|{profile.Name}|{monitor.Id.Value}";
-            DiagnosticLog.Write("INFO", "automation.foreground.profile-selected", $"executable={eventArgs.ExecutablePath}; matchedRule={rule is not null}; source={(rule is null ? "default" : "application-rule")}; profile={profile.Name}; monitor={monitor.Id.Value}; rgb={profile.RgbGainAdjustment}; colorProfile={profile.ColorProfilePath}");
-            if (string.Equals(_lastAutomationKey, key, StringComparison.OrdinalIgnoreCase))
-            {
-                DiagnosticLog.Write("INFO", "automation.foreground.apply-skipped", $"executable={eventArgs.ExecutablePath}; source={(rule is null ? "default" : "application-rule")}; profile={profile.Name}; reason=selection-unchanged");
-                return;
-            }
-            // A different target is about to change monitor state. Invalidate the prior
-            // success before starting so a partial failure cannot leave a stale key that
-            // causes a later return to that prior preset to be skipped.
-            _lastAutomationKey = null;
-            AutomationStatus = $"检测到 {Path.GetFileName(eventArgs.ExecutablePath)}，正在应用“{profile.Name}”…";
-            try
-            {
-                await ApplyProfileValuesAsync(monitor, profile, skipInputSource: true);
-                // Only suppress repeated foreground notifications after a complete apply.
-                // A partial failure must remain retryable the next time this app is activated.
-                if (_automationStatus.StartsWith("已应用预设", StringComparison.Ordinal) ||
-                    _automationStatus.StartsWith("预设部分应用：成功", StringComparison.Ordinal) &&
-                    _automationStatus.EndsWith("失败 0 项。", StringComparison.Ordinal))
-                    _lastAutomationKey = key;
-                DiagnosticLog.Write(_automationStatus.EndsWith("失败 0 项。", StringComparison.Ordinal) || _automationStatus.StartsWith("已应用预设", StringComparison.Ordinal) ? "INFO" : "WARN",
-                    "automation.foreground.apply.completed", $"executable={eventArgs.ExecutablePath}; source={(rule is null ? "default" : "application-rule")}; profile={profile.Name}; result={_automationStatus}");
-            }
-            catch (Exception exception)
-            {
-                AutomationStatus = $"自动应用预设“{profile.Name}”失败：{exception.Message}";
-                DiagnosticLog.Write("ERROR", "automation.profile.apply.failed", $"profile={profile.Name}; monitor={monitor.Id.Value}; error={exception}");
-            }
-            }
-            finally { _automationApplyGate.Release(); }
-        });
+        Dispatcher.UIThread.Post(() => _ = ApplyForegroundAutomationAsync(eventArgs.ExecutablePath));
     }
 
-    private async Task<string?> ApplyProfileDisplayModeAsync(MonitorDescriptor monitor, DisplayModePreference preference, bool autoConfirm)
+    /// <summary>
+    /// Applies the automation settings for one foreground executable. Real foreground switches and
+    /// the immediate refresh after enabling automation share this path, so rule matching, default
+    /// fallback, dedupe, candidate revocation and logging stay identical. The gate serializes both
+    /// callers, and the key check turns a duplicate request into a no-op.
+    /// </summary>
+    private async Task ApplyForegroundAutomationAsync(string executablePath)
     {
-        if (_displaySettingsBackend is null || _refreshRateTrialCoordinator is null || !CanSetResolution || !CanSetRefreshRate)
-            return "当前平台不支持自动设置分辨率和刷新率。";
-        await _displayModeApplyGate.WaitAsync();
-        if (_activeRefreshRateTrialId is not null)
+        await _automationApplyGate.WaitAsync();
+        try { await ApplyForegroundAutomationCoreAsync(executablePath); }
+        finally { _automationApplyGate.Release(); }
+    }
+
+    /// <summary>
+    /// Applies one foreground executable. Callers must hold <see cref="_automationApplyGate"/>;
+    /// both the switch event and the enable-time refresh go through that gate, and the key check
+    /// turns a duplicate request into a no-op.
+    /// </summary>
+    private async Task ApplyForegroundAutomationCoreAsync(string executablePath)
+    {
+        if (!IsAutomationEnabled)
         {
-            _displayModeApplyGate.Release();
-            return "已有显示模式试用正在进行，请完成或等待回滚后再应用预设。";
+            // 自动化已关闭：不能留下任何自动化候选继续压住其它来源。
+            await RevokeAutomationCandidatesAsync("automation-disabled").ConfigureAwait(true);
+            return;
         }
-        if (_restoreFailureTrialId is not null)
+        var rule = AutomationRules.FirstOrDefault(candidate => candidate.IsEnabled &&
+            string.Equals(candidate.ExecutablePath, executablePath, StringComparison.OrdinalIgnoreCase));
+        if (SelectedMonitor is not { } monitor)
         {
-            _displayModeApplyGate.Release();
-            return "原显示模式尚未恢复，请先在控制页重试恢复。";
+            DiagnosticLog.Write("WARN", "automation.foreground.ignored", $"executable={executablePath}; reason=no-selected-monitor");
+            await RevokeAutomationCandidatesAsync("no-selected-monitor").ConfigureAwait(true);
+            return;
         }
+        var profileName = rule?.ProfileName ?? DefaultAutomationProfile?.Name;
+        if (profileName is null)
+        {
+            // 规则不再命中且没有默认预设：撤销旧候选，恢复下一有效来源。
+            DiagnosticLog.Write("INFO", "automation.foreground.ignored", $"executable={executablePath}; matchedRule={rule is not null}; reason=no-fallback-profile");
+            await RevokeAutomationCandidatesAsync("no-fallback-profile").ConfigureAwait(true);
+            return;
+        }
+        var profile = Profiles.FirstOrDefault(candidate => string.Equals(candidate.Name, profileName, StringComparison.OrdinalIgnoreCase));
+        if (profile is null)
+        {
+            // 目标预设不存在：同样不能保留上一条自动化候选。
+            AutomationStatus = $"自动化预设“{profileName}”不存在。";
+            DiagnosticLog.Write("ERROR", "automation.foreground.profile-missing", $"executable={executablePath}; matchedRule={rule is not null}; profile={profileName}");
+            await RevokeAutomationCandidatesAsync("profile-missing").ConfigureAwait(true);
+            return;
+        }
+        // Unmatched apps share the same fallback rule; changing between them must not reapply it.
+        var ruleIdentity = rule?.ExecutablePath ?? $"default:{profile.Name}";
+        var key = $"{ruleIdentity}|{profile.Name}|{monitor.Id.Value}";
+        DiagnosticLog.Write("INFO", "automation.foreground.profile-selected", $"executable={executablePath}; matchedRule={rule is not null}; source={(rule is null ? "default" : "application-rule")}; profile={profile.Name}; monitor={monitor.Id.Value}; rgb={profile.RgbGainAdjustment}; colorProfile={profile.ColorProfilePath}");
+        if (string.Equals(_lastAutomationKey, key, StringComparison.OrdinalIgnoreCase))
+        {
+            DiagnosticLog.Write("INFO", "automation.foreground.apply-skipped", $"executable={executablePath}; source={(rule is null ? "default" : "application-rule")}; profile={profile.Name}; reason=selection-unchanged");
+            return;
+        }
+        // A different target is about to change monitor state. Invalidate the prior
+        // success before starting so a partial failure cannot leave a stale key that
+        // causes a later return to that prior preset to be skipped.
+        _lastAutomationKey = null;
+        AutomationStatus = $"检测到 {Path.GetFileName(executablePath)}，正在应用“{profile.Name}”…";
         try
         {
-            var supportedModes = await _displaySettingsBackend.GetAvailableModesAsync(monitor.Id);
-            var currentMode = supportedModes.FirstOrDefault(mode => mode.IsCurrent);
-            var target = supportedModes.FirstOrDefault(mode => mode.Width == preference.Width && mode.Height == preference.Height &&
-                mode.BitsPerPixel == preference.BitsPerPixel && mode.RefreshRateNumerator == preference.RefreshRateNumerator &&
-                mode.RefreshRateDenominator == preference.RefreshRateDenominator && mode.ScanLineOrdering == preference.ScanLineOrdering &&
-                mode.Orientation == preference.Orientation);
-            if (target is null) return $"当前显示器不支持 {preference.Width}×{preference.Height} @ {preference.RefreshRateNumerator / (double)preference.RefreshRateDenominator:0.##} Hz。";
-            if (target.IsCurrent) return null;
-
-            var changeKind = currentMode is null || target.Width != currentMode.Width || target.Height != currentMode.Height
-                ? DisplayModeChangeKind.Resolution
-                : DisplayModeChangeKind.RefreshRate;
-            var trial = await _refreshRateTrialCoordinator.StartTrialAsync(monitor.Id, target, TimeSpan.FromSeconds(15), changeKind);
-            _activeRefreshRateTrialId = trial.Trial.TrialId;
-            RaiseRefreshRateCommandState();
-            RefreshRateTrialState result;
-            if (autoConfirm)
-            {
-                var readbackModes = await _displaySettingsBackend.GetAvailableModesAsync(monitor.Id);
-                var targetIsActive = readbackModes.Any(mode => mode.IsCurrent && mode.Width == preference.Width && mode.Height == preference.Height &&
-                    mode.BitsPerPixel == preference.BitsPerPixel && mode.RefreshRateNumerator == preference.RefreshRateNumerator &&
-                    mode.RefreshRateDenominator == preference.RefreshRateDenominator && mode.ScanLineOrdering == preference.ScanLineOrdering &&
-                    mode.Orientation == preference.Orientation);
-                result = targetIsActive
-                    ? await _refreshRateTrialCoordinator.ConfirmAsync(trial.Trial.TrialId)
-                    : await _refreshRateTrialCoordinator.CancelAsync(trial.Trial.TrialId);
-            }
-            else
-            {
-                var keep = ConfirmDisplayModeTrialAsync is not null && await ConfirmDisplayModeTrialAsync(trial);
-                result = keep
-                    ? await _refreshRateTrialCoordinator.ConfirmAsync(trial.Trial.TrialId)
-                    : await _refreshRateTrialCoordinator.CancelAsync(trial.Trial.TrialId);
-            }
-
-            if (result.Status == RefreshRateTrialStatus.RestoreFailed)
-            {
-                _restoreFailureTrialId = result.Trial.TrialId;
-                OnPropertyChanged(nameof(HasRefreshRateRestoreFailure));
-                return result.LastError ?? "恢复原显示模式失败，可在控制页重试恢复。";
-            }
-            if (autoConfirm && result.Status == RefreshRateTrialStatus.Restored)
-                return "模式切换后读回不匹配，已恢复原模式。";
-            if (!autoConfirm && result.Status == RefreshRateTrialStatus.Restored)
-                return "已取消显示模式更改，恢复原模式。";
-            if (result.Status != RefreshRateTrialStatus.Confirmed) return "显示模式试用未能确认，已恢复原模式。";
-            await ReloadCurrentDisplayModesAsync(monitor);
-            return null;
+            await ApplyProfileValuesAsync(monitor, profile, skipInputSource: true);
+            // Only suppress repeated foreground notifications after a complete apply.
+            // A partial failure must remain retryable the next time this app is activated.
+            if (_automationStatus.StartsWith("已应用预设", StringComparison.Ordinal) ||
+                _automationStatus.StartsWith("预设部分应用：成功", StringComparison.Ordinal) &&
+                _automationStatus.EndsWith("失败 0 项。", StringComparison.Ordinal))
+                _lastAutomationKey = key;
+            DiagnosticLog.Write(_automationStatus.EndsWith("失败 0 项。", StringComparison.Ordinal) || _automationStatus.StartsWith("已应用预设", StringComparison.Ordinal) ? "INFO" : "WARN",
+                "automation.foreground.apply.completed", $"executable={executablePath}; source={(rule is null ? "default" : "application-rule")}; profile={profile.Name}; result={_automationStatus}");
         }
         catch (Exception exception)
         {
-            return exception.Message;
-        }
-        finally
-        {
-            _activeRefreshRateTrialId = null;
-            RaiseRefreshRateCommandState();
-            _displayModeApplyGate.Release();
+            AutomationStatus = $"自动应用预设“{profile.Name}”失败：{exception.Message}";
+            DiagnosticLog.Write("ERROR", "automation.profile.apply.failed", $"profile={profile.Name}; monitor={monitor.Id.Value}; error={exception}");
         }
     }
 

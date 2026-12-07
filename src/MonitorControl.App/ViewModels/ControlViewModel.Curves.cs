@@ -12,6 +12,7 @@ using MonitorControl.App.ViewModels.Curve;
 using MonitorControl.Core.Abstractions;
 using MonitorControl.Core.Models;
 using MonitorControl.Core.Services;
+using MonitorControl.Core.Settings;
 using CurvePageStatusEnum = MonitorControl.Core.Models.CurvePageStatus;
 
 namespace MonitorControl.App.ViewModels;
@@ -555,6 +556,27 @@ public sealed partial class ControlViewModel : ObservableObject
             return;
         }
 
+        // 曲线关闭/暂停/任务失效：该显示器的曲线不再调度，必须撤销它的 Curve 候选，
+        // 否则旧曲线的值会继续留在仲裁里压住手动设置。撤销会触发回退写入，因此交给门禁串行执行。
+        var paused = before.Pause != after.Pause && after.Pause != CurveTaskPause.None;
+        var unusable = before.LoadStatus != after.LoadStatus && after.LoadStatus != CurvePageStatusEnum.Ready;
+        if (paused || unusable)
+        {
+            var reason = paused ? $"curve-paused:{after.Pause}" : $"curve-not-ready:{after.LoadStatus}";
+            _ = RevokeCurveCandidatesAsync(after.MonitorId, reason);
+        }
+
+        // 自动模式关闭时调度器会继续使用手动曲线；只有手动通道自身被关闭，
+        // 对应 VCP 曲线候选才应撤销并回退到下一来源。
+        foreach (var definition in CurveChannels.All)
+        {
+            if (before.IsChannelEnabled(definition.Kind) && !after.IsChannelEnabled(definition.Kind) &&
+                definition.VcpCode is { } code)
+            {
+                _ = RevokeCurveCandidateAsync(after.MonitorId, code, $"channel-disabled:{definition.Kind}");
+            }
+        }
+
         if (before.LoadStatus == after.LoadStatus) return;
 
         // 载入完成/失败：换页只改界面，不读盘。选中显示器已经切到这一台时才换，
@@ -832,7 +854,7 @@ public sealed partial class ControlViewModel : ObservableObject
         uint value,
         CancellationToken cancellationToken)
     {
-        // 一次性取出暂停原因与 generation：后台线程不在锁外读复合状态。
+        // 一次性取出暂停原因、generation 与候选代次：后台线程不在锁外读复合状态。
         if (!TryGetPageRuntimeState(monitorId, out var pause, out var generation))
         {
             return CurveWriteResult.Failed("该显示器已不在曲线任务中。");
@@ -843,39 +865,35 @@ public sealed partial class ControlViewModel : ObservableObject
             return CurveWriteResult.Failed("该显示器的曲线任务已暂停。");
         }
 
+        // 代次在撤销候选时前进：等锁期间曲线被关闭/暂停/换屏，这次写入必须作废，
+        // 不能在撤销之后重新留下候选或覆盖新来源的值。
+        var epoch = CurveCandidateEpoch(monitorId);
+
         if (CurveChannels.Get(kind).VcpCode is not { } code)
         {
             return CurveWriteResult.Failed("当前显示器没有该控件。");
         }
 
-        var applied = false;
+        SettingWriteResult result;
         try
         {
-            // 只取这台显示器的锁：不同显示器之间不互相阻塞。
-            var gate = MonitorGate(monitorId);
-            await gate.WaitAsync(cancellationToken);
-            try
-            {
-                // 等锁期间可能发生了重新扫描或显示器被移除：generation/身份不匹配只跳过写入，
-                // 绝不会把旧值写到现在的屏幕上。
-                if (!TryGetPageRuntimeState(monitorId, out var currentPause, out var currentGeneration) ||
-                    currentGeneration != generation ||
-                    currentPause != CurveTaskPause.None)
-                {
-                    return CurveWriteResult.Failed("显示器曲线任务已变化，已跳过本次写入。");
-                }
-
-                // 曲线调度写入前作废快照：写失败同样可能有副作用。
-                InvalidateVcpSnapshot(monitorId, "curve-scheduler-write");
-                await _backend.WriteVcpAsync(monitorId, code, value, cancellationToken);
-                applied = true;
-                DiagnosticLog.Write("INFO", "curve.vcp.write.completed",
-                    $"monitor={monitorId.Value}; kind={kind}; code=0x{code:X2}; value={value}");
-            }
-            finally
-            {
-                gate.Release();
-            }
+            // 曲线与前台应用自动化在同一个仲裁器里竞争：这里只登记 Curve 候选，
+            // 是否真的写设备由仲裁结果决定。等锁期间发生重新扫描、暂停、关闭或显示器被移除时，
+            // 门禁内的 generation/暂停/代次复核会拦下写入，绝不会把旧值写到现在的屏幕上。
+            result = await SubmitSettingAsync(
+                monitorId,
+                SettingId.Vcp(code),
+                SettingSource.Curve,
+                SettingValue.Raw(value),
+                cancellationToken,
+                validateUnderGate: () =>
+                    TryGetPageRuntimeState(monitorId, out var currentPause, out var currentGeneration) &&
+                    currentGeneration == generation &&
+                    currentPause == CurveTaskPause.None &&
+                    _curvePages.TryGet(monitorId) is { } currentPage &&
+                    currentPage.IsChannelEnabled(kind) &&
+                    CurveCandidateEpoch(monitorId) == epoch,
+                staleMessage: "显示器曲线任务已变化，已跳过本次写入。").ConfigureAwait(true);
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
@@ -890,10 +908,17 @@ public sealed partial class ControlViewModel : ObservableObject
             return CurveWriteResult.Failed("显示器没有响应。");
         }
 
-        if (!applied)
+        if (!result.Succeeded)
         {
-            return CurveWriteResult.Failed("显示器曲线任务已变化，已跳过本次写入。");
+            // 被更高优先级来源压住同样不是成功：调度器必须看到失败，而不是误以为曲线已经生效。
+            // 压住是预期行为（手动/前台应用优先级更高），所以只记 INFO，避免诊断里出现假告警。
+            DiagnosticLog.Write("INFO", "curve.vcp.write.skipped",
+                $"monitor={monitorId.Value}; kind={kind}; code=0x{code:X2}; value={value}; outcome={result.Outcome}; message={result.Message}");
+            return CurveWriteResult.Failed(result.Message ?? "显示器曲线任务已变化，已跳过本次写入。");
         }
+
+        DiagnosticLog.Write("INFO", "curve.vcp.write.completed",
+            $"monitor={monitorId.Value}; kind={kind}; code=0x{code:X2}; value={value}");
 
         // Keep the control page readback in sync when the written monitor is still the selected one.
         // The row is a bound view model, so this runs on the UI thread — after the gate is released,

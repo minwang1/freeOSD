@@ -14,6 +14,7 @@ using Avalonia.Threading;
 using MonitorControl.Core.Abstractions;
 using MonitorControl.Core.Models;
 using MonitorControl.Core.Services;
+using MonitorControl.Core.Settings;
 using MonitorControl.App.Diagnostics;
 using MonitorControl.App.Services;
 
@@ -40,6 +41,8 @@ public sealed partial class ControlViewModel : ObservableObject
     private readonly ConcurrentDictionary<MonitorId, SemaphoreSlim> _monitorGates = new();
     private readonly SemaphoreSlim _automationApplyGate = new(1, 1);
     private readonly SemaphoreSlim _displayModeApplyGate = new(1, 1);
+    // 设置来源仲裁的唯一协调器：手动 / 曲线 / 预设 / 前台应用自动化都在这里竞争。
+    private readonly SettingCoordinator _settings;
     private MonitorDescriptor? _selectedMonitor;
     // The picker label callback runs for every item and on every render, so only the first
     // occurrence of a label state is logged; the cap keeps a long session from growing the
@@ -136,6 +139,7 @@ public sealed partial class ControlViewModel : ObservableObject
         _foregroundApplicationMonitor = foregroundApplicationMonitor;
         _installedApplicationCatalog = installedApplicationCatalog;
         _automationRuleStore = automationRuleStore ?? new AutomationRuleStore();
+        _settings = CreateSettingCoordinator();
         _ = LoadLoginStartupAsync();
         // 订阅开关/配方事件：曲线页在还没有选中显示器时也可以操作开关，若等到第一次载入才订阅，
         // 这次用户操作就不会落盘。HookCurveAuto 自身幂等，载入时再次调用是空操作。

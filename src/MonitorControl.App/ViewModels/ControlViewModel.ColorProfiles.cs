@@ -15,6 +15,7 @@ using MonitorControl.Core.Models;
 using MonitorControl.Core.Services;
 using MonitorControl.App.Diagnostics;
 using MonitorControl.App.Services;
+using MonitorControl.Core.Settings;
 
 namespace MonitorControl.App.ViewModels;
 
@@ -166,6 +167,9 @@ public sealed partial class ControlViewModel : ObservableObject
         }
     }
 
+    /// <summary>
+    /// 手动应用 ICC：一次性手动命令，直接下发并报告本次结果，不登记候选、不参与仲裁。
+    /// </summary>
     private async Task ApplyDisplayColorProfileAsync()
     {
         if (_displayColorProfileService is null || SelectedMonitor is not { } monitor || SelectedDisplayColorProfile is not { } profile || GetSelectedDisplayName(monitor) is not { } displayName) return;
@@ -174,7 +178,17 @@ public sealed partial class ControlViewModel : ObservableObject
             CancelRgbPreviewDebounce();
             await RestorePendingRgbPreviewAsync();
             DisplayColorProfileStatus = $"正在应用“{profile.Name}”…";
-            await _displayColorProfileService.ApplyProfileAsync(displayName, profile.Path);
+            var result = await SubmitManualSettingAsync(
+                monitor.Id,
+                SettingId.IccProfile,
+                SettingValue.ProfilePath(profile.Path)).ConfigureAwait(true);
+            if (!result.Succeeded)
+            {
+                DisplayColorProfileStatus = $"应用 ICC 配置文件失败：{result.Message}";
+                DiagnosticLog.Write("WARN", "display.icc.apply.failed", $"display={displayName}; profile={profile.Path}; outcome={result.Outcome}; message={result.Message}");
+                return;
+            }
+
             HasOriginalDisplayColorProfile = await _displayColorProfileService.HasOriginalProfileAsync(displayName);
             await LoadDisplayColorProfilesAsync();
             DisplayColorProfileStatus = $"已应用“{profile.Name}”。画面效果取决于 Windows 颜色管线和应用支持。";
@@ -235,6 +249,13 @@ public sealed partial class ControlViewModel : ObservableObject
             gains.Validate();
             if (_rgbPreviewDisplayName is not null && !string.Equals(_rgbPreviewDisplayName, displayName, StringComparison.OrdinalIgnoreCase))
                 await RestoreRgbPreviewForDisplayAsync(_rgbPreviewDisplayName);
+            // 服从来源状态：RGB 增益已由自动化来源（前台自动化/曲线）生效时，
+            // 临时预览不得在仲裁输出之外继续覆盖设备。
+            if (IsRgbOwnedByAutomation(monitor.Id))
+            {
+                RgbGainStatus = "RGB 增益由更高优先级来源生效，已跳过临时预览。";
+                return;
+            }
             RgbGainStatus = "正在预览 RGB 调整（临时 Gamma Ramp）…";
             DiagnosticLog.Write("INFO", "display.icc.rgb.preview.started", $"display={displayName}; red={gains.RedPercent}; green={gains.GreenPercent}; blue={gains.BluePercent}");
             await _displayColorProfileService.PreviewRgbAdjustmentAsync(displayName, gains, debounce.Token);
@@ -292,6 +313,34 @@ public sealed partial class ControlViewModel : ObservableObject
         }
     }
 
+    /// <summary>
+    /// RGB 增益当前是否由某个自动化来源（前台应用自动化 / 曲线）持有。
+    /// 没有胜出者时同样允许预览：没有任何自动化来源在生效，预览不会覆盖别人的仲裁输出。
+    /// </summary>
+    private bool IsRgbOwnedByAutomation(MonitorId monitorId)
+    {
+        var key = new SettingKey(monitorId, SettingId.RgbGain);
+        if (!_settings.TryGetResolved(key, out var resolved)) return false;
+        return resolved.WinnerSource is { } source && SettingPriority.IsArbitrationSource(source);
+    }
+
+    /// <summary>
+    /// 仲裁结果变化时的 RGB 预览收敛：一旦 RGB 增益的获胜来源变成自动化来源
+    /// （前台自动化或曲线接管），临时预览必须立即恢复，不能继续凌驾于仲裁输出之上。
+    /// 事件可能来自后台线程，因此恢复动作投递到 UI 线程执行。
+    /// </summary>
+    private void OnSettingResolved(object? sender, ResolvedSetting resolved)
+    {
+        if (resolved.Key.SettingId.Kind is not (SettingKind.RgbGain or SettingKind.IccProfile)) return;
+        if (resolved.WinnerSource is not { } source || !SettingPriority.IsArbitrationSource(source)) return;
+        if (_rgbPreviewDisplayName is not { } displayName) return;
+        Dispatcher.UIThread.Post(() =>
+        {
+            if (_rgbPreviewDisplayName is null) return;
+            _ = RestoreRgbPreviewForDisplayAsync(displayName);
+        });
+    }
+
     private void ResetRgbAdjustment()
     {
         RedRgbGainPercent = 100;
@@ -299,6 +348,10 @@ public sealed partial class ControlViewModel : ObservableObject
         BlueRgbGainPercent = 100;
     }
 
+    /// <summary>
+    /// 手动应用 RGB 校准：三通道是一个原子设置（SettingId.RgbGain），
+    /// 只下发一次整组手动写入，绝不按 R/G/B 三次调用写入器。
+    /// </summary>
     private async Task ApplyRgbAdjustmentAsync()
     {
         if (_displayColorProfileService is null || SelectedMonitor is not { } monitor ||
@@ -331,7 +384,23 @@ public sealed partial class ControlViewModel : ObservableObject
             await RestorePendingRgbPreviewAsync();
             RgbGainStatus = "正在生成并应用 SDR RGB 校准 profile…";
             DiagnosticLog.Write("INFO", "display.icc.rgb.apply.started", $"display={displayName}; fileName={profileFileName}; red={gains.RedPercent}; green={gains.GreenPercent}; blue={gains.BluePercent}");
-            var profilePath = await _displayColorProfileService.ApplyRgbAdjustmentAsync(displayName, gains, profileFileName);
+            var result = await SubmitManualSettingAsync(
+                monitor.Id,
+                SettingId.RgbGain,
+                SettingValue.Rgb(
+                    RedRgbGainPercent,
+                    GreenRgbGainPercent,
+                    BlueRgbGainPercent,
+                    profileFileName)).ConfigureAwait(true);
+            if (!result.Succeeded)
+            {
+                RgbGainStatus = $"RGB 校准应用失败：{result.Message}";
+                DiagnosticLog.Write("WARN", "display.icc.rgb.apply.failed", $"display={displayName}; outcome={result.Outcome}; message={result.Message}; error=not-succeeded");
+                // 失败时恢复临时预览，但必须服从仲裁：自动化来源生效时不得再覆盖设备。
+                if (!IsRgbOwnedByAutomation(monitor.Id)) await RestoreRgbPreviewForDisplayAsync(displayName);
+                return;
+            }
+
             _appliedRedRgbGainPercent = gains.RedPercent;
             _appliedGreenRgbGainPercent = gains.GreenPercent;
             _appliedBlueRgbGainPercent = gains.BluePercent;
@@ -341,25 +410,12 @@ public sealed partial class ControlViewModel : ObservableObject
             RgbGainStatus = $"已应用 RGB 校准：R {gains.RedPercent}% / G {gains.GreenPercent}% / B {gains.BluePercent}%。Windows 已读回活动 profile；画面效果需实机确认。";
             HasOriginalDisplayColorProfile = await _displayColorProfileService.HasOriginalProfileAsync(displayName);
             await LoadDisplayColorProfilesAsync();
-            DiagnosticLog.Write("INFO", "display.icc.rgb.apply.readback", $"display={displayName}; profile={profilePath}; red={gains.RedPercent}; green={gains.GreenPercent}; blue={gains.BluePercent}");
+            DiagnosticLog.Write("INFO", "display.icc.rgb.apply.readback", $"display={displayName}; red={gains.RedPercent}; green={gains.GreenPercent}; blue={gains.BluePercent}");
         }
         catch (Exception exception)
         {
             RgbGainStatus = $"RGB 校准应用失败：{exception.Message}";
             DiagnosticLog.Write("ERROR", "display.icc.rgb.apply.failed", $"display={displayName}; error={exception}");
-            if (_displayColorProfileService is not null)
-            {
-                try
-                {
-                    await _displayColorProfileService.PreviewRgbAdjustmentAsync(displayName,
-                        new RgbGainAdjustment(RedRgbGainPercent, GreenRgbGainPercent, BlueRgbGainPercent));
-                    _rgbPreviewDisplayName = displayName;
-                }
-                catch (Exception previewException)
-                {
-                    DiagnosticLog.Write("WARN", "display.icc.rgb.preview.restore_after_apply_failure", $"display={displayName}; error={previewException}");
-                }
-            }
         }
     }
 
@@ -417,6 +473,12 @@ public sealed partial class ControlViewModel : ObservableObject
             await RestorePendingRgbPreviewAsync();
             DisplayColorProfileStatus = "正在恢复原 ICC 配置文件…";
             await _displayColorProfileService.RestoreOriginalProfileAsync(displayName);
+
+            // 恢复原配置文件是一次手动改设置：它绕过协调器直接改变设备，因此必须作废该键的
+            // “已应用值”缓存。否则重复应用同一配置文件会被判为 Unchanged 而跳过写入；
+            // 若存在自动化来源候选，下一次仲裁刷新会重新把它压上。
+            await InvalidateAppliedValueAsync(new SettingKey(monitor.Id, SettingId.IccProfile));
+
             HasOriginalDisplayColorProfile = false;
             await LoadDisplayColorProfilesAsync();
             DisplayColorProfileStatus = "已恢复并验证原 ICC 配置文件。";

@@ -12,6 +12,7 @@ using Avalonia.Threading;
 using MonitorControl.Core.Abstractions;
 using MonitorControl.Core.Models;
 using MonitorControl.Core.Services;
+using MonitorControl.Core.Settings;
 using MonitorControl.App.Diagnostics;
 using MonitorControl.App.Services;
 
@@ -24,71 +25,47 @@ public sealed partial class ControlViewModel : ObservableObject
         StatusText = $"正在写入 {control.Name}…";
         DiagnosticLog.Write("INFO", "control.vcp.apply.started", $"code=0x{control.Code:X2} target={value}");
         control.IsWriting = true;
-        // 只取这台显示器的锁：写+读回仍按显示器串行，不同显示器互不阻塞。
-        var gate = MonitorGate(monitor.Id);
-        await gate.WaitAsync();
         try
         {
             if (SelectedMonitor?.Id != monitor.Id) return;
 
-            Exception? writeError = null;
-            try
-            {
-                // 写之前作废快照：失败的写入也可能已经改变硬件，缓存值不可再信。
-                InvalidateVcpSnapshot(monitor.Id, "manual-control-write");
-                await _backend.WriteVcpAsync(monitor.Id, control.Code, value);
-            }
-            catch (Exception exception)
-            {
-                // Some monitor drivers can report a failed command even when the
-                // monitor applied it. Read back before deciding what the UI should say.
-                writeError = exception;
-            }
+            // 手动控件是一次性命令：直接写设备，不登记候选、不参与仲裁。
+            var result = await SubmitVcpAsync(
+                monitor,
+                control,
+                control.Code,
+                value).ConfigureAwait(true);
 
-            try
+            if (SelectedMonitor?.Id != monitor.Id) return;
+
+            switch (result.Outcome)
             {
-                var readback = await ReadVcpForVerificationAsync(monitor.Id, control.Code, value);
-                DiagnosticLog.Write("INFO", "control.vcp.apply.readback", $"code=0x{control.Code:X2} target={value} actual={readback.Current} matches={readback.Current == value}");
-                if (SelectedMonitor?.Id == monitor.Id)
-                {
-                    if (!control.IsSelectionCurrent(value))
-                    {
-                        StatusText = $"{control.Name} 的先前写入已完成；当前新选择尚未应用。";
-                    }
-                    else
-                    {
-                        control.SetReadValue(readback.Current);
-                        _curveScheduler?.NotifyExternalVcpWrite(monitor.Id, control.Code, readback.Current, verified: true);
-                        if (readback.Current == value)
-                        {
-                            StatusText = writeError is null
-                                ? $"{control.Name} 已写入并读回确认。"
-                                : $"{control.Name} 的写入调用报告错误，但显示器读回目标值。";
-                            control.ErrorText = writeError?.Message;
-                        }
-                        else
-                        {
-                            StatusText = $"{control.Name} 写入后读回为 {readback.Current}，目标值为 {value}。";
-                            control.ErrorText = writeError is null
-                                ? $"显示器返回 {readback.Current}（目标 {value}）。"
-                                : $"写入错误：{writeError.Message}；显示器返回 {readback.Current}（目标 {value}）。";
-                        }
-                    }
-                }
-            }
-            catch (Exception readError)
-            {
-                DiagnosticLog.Write("WARN", "control.vcp.apply.readback_failed", $"code=0x{control.Code:X2} target={value} errorType={readError.GetType().Name} message={readError.Message}");
-                if (SelectedMonitor?.Id == monitor.Id && control.IsSelectionCurrent(value))
-                {
-                    control.MarkValueUnknown();
-                    _curveScheduler?.NotifyExternalVcpWrite(monitor.Id, control.Code, null, verified: false);
-                    var detail = writeError is null
-                        ? readError.Message
-                        : $"写入错误：{writeError.Message}；读回错误：{readError.Message}";
-                    control.ErrorText = detail;
-                    StatusText = $"{control.Name} 的写入状态未确认（已重试读回）；请重新扫描确认实际值：{detail}";
-                }
+                case SettingWriteOutcome.Applied:
+                    DiagnosticLog.Write("INFO", "control.vcp.apply.completed", $"code=0x{control.Code:X2} target={value}");
+                    control.ErrorText = null;
+                    StatusText = $"{control.Name} 已写入并读回确认。";
+                    break;
+                case SettingWriteOutcome.Unchanged:
+                    control.ErrorText = null;
+                    StatusText = $"{control.Name} 已是目标值，未重复写入。";
+                    break;
+                case SettingWriteOutcome.Masked:
+                    // 被更高优先级来源压住：界面回到确认值，并说明当前是谁在生效。
+                    DiagnosticLog.Write("INFO", "control.vcp.apply.masked",
+                        $"code=0x{control.Code:X2} target={value} message={result.Message}");
+                    control.ErrorText = null;
+                    StatusText = result.Message ?? $"{control.Name} 已被更高优先级的设置来源接管。";
+                    break;
+                case SettingWriteOutcome.NoCandidate:
+                    control.ErrorText = null;
+                    StatusText = result.Message ?? $"{control.Name} 没有可用的设置候选。";
+                    break;
+                default:
+                    DiagnosticLog.Write("WARN", "control.vcp.apply.failed",
+                        $"code=0x{control.Code:X2} target={value} message={result.Message}");
+                    control.ErrorText = result.Message;
+                    StatusText = $"写入 {control.Name} 失败：{result.Message}";
+                    break;
             }
         }
         catch (Exception exception)
@@ -104,38 +81,8 @@ public sealed partial class ControlViewModel : ObservableObject
         }
         finally
         {
-            gate.Release();
             control.IsWriting = false;
         }
-    }
-
-    private async Task<VcpValue> ReadVcpForVerificationAsync(MonitorId monitorId, byte code, uint target)
-    {
-        Exception? lastError = null;
-        for (var attempt = 0; attempt < VcpReadbackRetryDelays.Length; attempt++)
-        {
-            await Task.Delay(VcpReadbackRetryDelays[attempt]);
-            try
-            {
-                var value = await _backend.ReadVcpAsync(monitorId, code);
-                if (attempt > 0)
-                {
-                    DiagnosticLog.Write("INFO", "control.vcp.readback.retry_succeeded", $"code=0x{code:X2} target={target} actual={value.Current} attempt={attempt + 1}");
-                }
-                return value;
-            }
-            catch (BackendOperationException exception) when (exception.IsTransient)
-            {
-                lastError = exception;
-                DiagnosticLog.Write("WARN", "control.vcp.readback.retry", $"code=0x{code:X2} target={target} attempt={attempt + 1} platformCode={exception.PlatformCode}");
-            }
-        }
-
-        throw lastError ?? new BackendOperationException(
-            BackendErrorKind.ReadFailure,
-            $"Could not verify VCP 0x{code:X2} after transient read failures.",
-            monitorId,
-            code);
     }
 
     private void ClearControls()
@@ -190,12 +137,6 @@ public sealed partial class ControlViewModel : ObservableObject
         _ = WriteContinuousAfterDelayAsync(control, value);
 
     private static readonly TimeSpan SliderWriteDelay = TimeSpan.FromMilliseconds(350);
-    private static readonly TimeSpan[] VcpReadbackRetryDelays =
-    [
-        TimeSpan.FromMilliseconds(100),
-        TimeSpan.FromMilliseconds(250),
-        TimeSpan.FromMilliseconds(500)
-    ];
 
     private async Task WriteContinuousAfterDelayAsync(VcpControlViewModel control, double value)
     {

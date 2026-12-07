@@ -12,6 +12,7 @@ using Avalonia.Threading;
 using MonitorControl.Core.Abstractions;
 using MonitorControl.Core.Models;
 using MonitorControl.Core.Services;
+using MonitorControl.Core.Settings;
 using MonitorControl.App.Diagnostics;
 using MonitorControl.App.Services;
 
@@ -22,7 +23,9 @@ public sealed partial class ControlViewModel : ObservableObject
     private async Task ApplyRefreshRateAsync()
     {
         var mode = SelectedRefreshRateMode;
-        if (mode is not null) await ApplyDisplayModeTrialAsync(mode, isResolution: false);
+        var monitor = SelectedMonitor;
+        if (mode is null || monitor is null) return;
+        await SubmitManualDisplayModeAsync(monitor, ToPreference(mode)).ConfigureAwait(true);
     }
 
     private async Task ToggleHdrAsync()
@@ -32,20 +35,25 @@ public sealed partial class ControlViewModel : ObservableObject
         var requested = !IsHdrEnabled;
         HdrStatus = requested ? "正在开启 HDR…" : "正在关闭 HDR…";
         DiagnosticLog.Write("INFO", "display.hdr.change.started", $"enabled={requested}");
-        try
+
+        // HDR 同样是一次性手动命令：直接下发，不登记候选、不参与仲裁。
+        var result = await SubmitManualSettingAsync(
+            monitor.Id,
+            SettingId.Hdr,
+            SettingValue.Toggle(requested)).ConfigureAwait(true);
+
+        if (result.AppliedValue is { } applied && applied.TryGetToggle(out var actual))
         {
-            await _displaySettingsBackend.SetHdrStateAsync(monitor.Id, requested);
-            var actual = await _displaySettingsBackend.GetHdrStateAsync(monitor.Id);
-            IsHdrSupported = actual.IsSupported;
-            IsHdrEnabled = actual.IsEnabled;
-            HdrStatus = actual.IsEnabled == requested ? (requested ? "HDR 已开启。" : "HDR 已关闭。") : "Windows 返回成功，但 HDR 状态读回不匹配。";
-            DiagnosticLog.Write(actual.IsEnabled == requested ? "INFO" : "WARN", "display.hdr.change.readback", $"requested={requested} actual={actual.IsEnabled} supported={actual.IsSupported}");
+            IsHdrEnabled = actual;
+            HdrStatus = actual == requested ? (requested ? "HDR 已开启。" : "HDR 已关闭。") : "Windows 返回成功，但 HDR 状态读回不匹配。";
+            DiagnosticLog.Write(actual == requested ? "INFO" : "WARN", "display.hdr.change.readback", $"requested={requested} actual={actual}");
+            return;
         }
-        catch (Exception exception)
-        {
-            HdrStatus = $"HDR 设置失败：{exception.Message}";
-            DiagnosticLog.Write("ERROR", "display.hdr.change.failed", $"requested={requested} errorType={exception.GetType().Name} message={exception.Message}");
-        }
+
+        HdrStatus = result.Outcome == SettingWriteOutcome.Masked
+            ? $"HDR 未写入：{result.Message}"
+            : $"HDR 设置失败：{result.Message}";
+        DiagnosticLog.Write("WARN", "display.hdr.change.failed", $"requested={requested} outcome={result.Outcome} message={result.Message}");
     }
 
     private void PopulateRefreshRatesForResolution(DisplayMode? resolution)
@@ -83,7 +91,8 @@ public sealed partial class ControlViewModel : ObservableObject
     private async Task ApplyResolutionAsync()
     {
         var selected = SelectedResolutionMode;
-        if (selected is null) return;
+        var monitor = SelectedMonitor;
+        if (selected is null || monitor is null) return;
         var current = _availableDisplayModes.FirstOrDefault(mode => mode.IsCurrent);
         var preferredRefreshRate = SelectedRefreshRateMode ?? current;
         var mode = current is null
@@ -97,18 +106,21 @@ public sealed partial class ControlViewModel : ObservableObject
             SetDisplayModeError(isResolution: true, "系统未报告该分辨率在当前刷新率下可用；请先选择一个该分辨率支持的刷新率。");
             return;
         }
-        await ApplyDisplayModeTrialAsync(mode, isResolution: true, preferredRefreshRate);
+        if (preferredRefreshRate is not null)
+            await SubmitManualDisplayModeAsync(monitor, ToPreference(mode)).ConfigureAwait(true);
     }
 
-    private async Task ApplyDisplayModeTrialAsync(
+    private async Task<SettingWriteResult> ApplyDisplayModeTrialAsync(
         DisplayMode mode,
         bool isResolution,
-        DisplayMode? preferredRefreshRate = null)
+        DisplayMode? preferredRefreshRate = null,
+        bool autoConfirm = false)
     {
         var monitor = SelectedMonitor;
-        if (_refreshRateTrialCoordinator is null || monitor is null ||
-            (isResolution ? !CanSetResolution : !CanSetRefreshRate) || mode.IsCurrent)
-            return;
+        if (_refreshRateTrialCoordinator is null || monitor is null)
+            return SettingWriteResult.Failed("当前平台不支持自动设置分辨率和刷新率。");
+        if ((isResolution ? !CanSetResolution : !CanSetRefreshRate) || mode.IsCurrent)
+            return SettingWriteResult.Unchanged();
 
         await _displayModeApplyGate.WaitAsync();
         var changeKindForLog = isResolution ? DisplayModeChangeKind.Resolution : DisplayModeChangeKind.RefreshRate;
@@ -126,7 +138,10 @@ public sealed partial class ControlViewModel : ObservableObject
             _activeRefreshRateTrialId = trial.Trial.TrialId;
             RaiseRefreshRateCommandState();
 
-            var keep = ConfirmDisplayModeTrialAsync is not null && await ConfirmDisplayModeTrialAsync(trial);
+            // 自动来源（应用自动化）不做人工确认，改为读回校验目标模式是否真的生效。
+            var keep = autoConfirm
+                ? await IsModeActiveAsync(monitor.Id, mode).ConfigureAwait(true)
+                : ConfirmDisplayModeTrialAsync is not null && await ConfirmDisplayModeTrialAsync(trial);
             var state = keep
                 ? await _refreshRateTrialCoordinator.ConfirmAsync(trial.Trial.TrialId)
                 : await _refreshRateTrialCoordinator.CancelAsync(trial.Trial.TrialId);
@@ -139,8 +154,9 @@ public sealed partial class ControlViewModel : ObservableObject
                     ? $"已切换到 {DescribeResolution(state.Trial.RequestedMode)}。"
                     : $"已切换到 {DescribeRefreshRate(state.Trial.RequestedMode)}。");
                 await ReloadCurrentDisplayModesAsync(monitor, preferredRefreshRate);
+                return SettingWriteResult.Applied(SettingValue.DisplayMode(ToPreference(state.Trial.RequestedMode)));
             }
-            else if (state.Status == RefreshRateTrialStatus.RestoreFailed)
+            if (state.Status == RefreshRateTrialStatus.RestoreFailed)
             {
                 DiagnosticLog.Write("ERROR", "display.mode.trial.restore_failed", $"kind={changeKind} message={state.LastError ?? "unknown"}");
                 _restoreFailureTrialId = state.Trial.TrialId;
@@ -148,16 +164,18 @@ public sealed partial class ControlViewModel : ObservableObject
                 SetDisplayModeStatus(isResolution, isResolution
                     ? "恢复原分辨率失败；可重试恢复。"
                     : "恢复原刷新率失败；可重试恢复。");
+                return SettingWriteResult.Failed(state.LastError ?? "恢复显示模式失败，可在控制页重试恢复。");
             }
-            else
-            {
-                DiagnosticLog.Write("INFO", "display.mode.trial.restored", $"kind={changeKind} mode={state.Trial.PreviousMode.Width}x{state.Trial.PreviousMode.Height}@{state.Trial.PreviousMode.RefreshRateHz}");
-                _restoreFailureTrialId = null;
-                SetDisplayModeStatus(isResolution, isResolution
-                    ? $"已恢复原分辨率 {DescribeResolution(state.Trial.PreviousMode)}。"
-                    : $"已恢复原刷新率 {DescribeRefreshRate(state.Trial.PreviousMode)}。");
-                await ReloadCurrentDisplayModesAsync(monitor);
-            }
+
+            DiagnosticLog.Write("INFO", "display.mode.trial.restored", $"kind={changeKind} mode={state.Trial.PreviousMode.Width}x{state.Trial.PreviousMode.Height}@{state.Trial.PreviousMode.RefreshRateHz}");
+            _restoreFailureTrialId = null;
+            SetDisplayModeStatus(isResolution, isResolution
+                ? $"已恢复原分辨率 {DescribeResolution(state.Trial.PreviousMode)}。"
+                : $"已恢复原刷新率 {DescribeRefreshRate(state.Trial.PreviousMode)}。");
+            await ReloadCurrentDisplayModesAsync(monitor);
+            return autoConfirm
+                ? SettingWriteResult.Failed("模式切换后读回不匹配，已恢复原模式。")
+                : SettingWriteResult.Failed("已取消显示模式更改，恢复原模式。");
         }
         catch (Exception exception)
         {
@@ -167,6 +185,7 @@ public sealed partial class ControlViewModel : ObservableObject
             SetDisplayModeStatus(isResolution, isResolution
                 ? "分辨率试用失败；若模式已更改，超时回滚仍会继续。"
                 : "刷新率试用失败；若模式已更改，超时回滚仍会继续。");
+            return SettingWriteResult.Failed(exception.Message);
         }
         finally
         {
@@ -176,6 +195,28 @@ public sealed partial class ControlViewModel : ObservableObject
             _displayModeApplyGate.Release();
         }
     }
+
+    private async Task<bool> IsModeActiveAsync(MonitorId monitorId, DisplayMode mode)
+    {
+        if (_displaySettingsBackend is null) return false;
+        var readbackModes = await _displaySettingsBackend.GetAvailableModesAsync(monitorId);
+        return readbackModes.Any(candidate => candidate.IsCurrent &&
+            candidate.Width == mode.Width && candidate.Height == mode.Height &&
+            candidate.BitsPerPixel == mode.BitsPerPixel &&
+            candidate.RefreshRateNumerator == mode.RefreshRateNumerator &&
+            candidate.RefreshRateDenominator == mode.RefreshRateDenominator &&
+            candidate.ScanLineOrdering == mode.ScanLineOrdering &&
+            candidate.Orientation == mode.Orientation);
+    }
+
+    private static DisplayModePreference ToPreference(DisplayMode mode) => new(
+        mode.Width,
+        mode.Height,
+        mode.BitsPerPixel,
+        mode.RefreshRateNumerator,
+        mode.RefreshRateDenominator,
+        mode.ScanLineOrdering,
+        mode.Orientation);
 
     private async Task ReloadCurrentDisplayModesAsync(
         MonitorDescriptor monitor,

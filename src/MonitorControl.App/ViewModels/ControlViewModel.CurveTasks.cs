@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Globalization;
 using System.Linq;
@@ -10,6 +11,7 @@ using MonitorControl.App.Services;
 using MonitorControl.App.ViewModels.Curve;
 using MonitorControl.Core.Models;
 using MonitorControl.Core.Services;
+using MonitorControl.Core.Settings;
 using CurvePageStatusEnum = MonitorControl.Core.Models.CurvePageStatus;
 
 namespace MonitorControl.App.ViewModels;
@@ -21,6 +23,81 @@ public sealed partial class ControlViewModel
 
     /// <summary>由 UI 线程发布的不可变任务快照集合；后台调度器只读此引用。</summary>
     private CurveScheduleSet _publishedCurveSet = CurveScheduleSet.Empty;
+
+    /// <summary>
+    /// 每台显示器的 Curve 候选代次。曲线停止/暂停/任务失效/显示器移除时先让代次前进，
+    /// 再撤销候选：等锁期间已经通过 generation/暂停复核的旧写入会因此作废，
+    /// 不会在撤销之后重新登记候选或覆盖新值。
+    /// </summary>
+    private readonly ConcurrentDictionary<MonitorId, long> _curveCandidateEpochs = new();
+
+    private long CurveCandidateEpoch(MonitorId id) =>
+        _curveCandidateEpochs.TryGetValue(id, out var epoch) ? epoch : 0;
+
+    /// <summary>
+    /// 撤销该显示器上的全部 Curve 候选，让仲裁器回退到下一个有效来源。
+    /// 必须在显示器门禁内执行：撤销会触发回退写入（真实 DDC/CI），
+    /// 同一显示器上的其它操作不得与它并发。
+    /// </summary>
+    private async Task RevokeCurveCandidatesAsync(MonitorId monitorId, string reason)
+    {
+        // 先让代次前进再等锁：等锁期间通过的复核会因为代次变化而拦下旧曲线写入。
+        _curveCandidateEpochs.AddOrUpdate(monitorId, 1, static (_, epoch) => epoch + 1);
+
+        var gate = MonitorGate(monitorId);
+        await gate.WaitAsync(CancellationToken.None).ConfigureAwait(false);
+        try
+        {
+            var removed = await _settings
+                .RemoveSourceCandidatesAsync(monitorId, SettingSource.Curve, CancellationToken.None)
+                .ConfigureAwait(false);
+            if (removed.Count > 0)
+            {
+                DiagnosticLog.Write("INFO", "curve.candidates.revoked",
+                    $"monitor={monitorId.Value}; reason={reason}; keys={removed.Count}");
+            }
+        }
+        catch (Exception exception)
+        {
+            // 撤销失败不能拖垮调用方（曲线关闭、重新扫描、页面切换）：记录后由下一轮仲裁继续。
+            DiagnosticLog.Write("ERROR", "curve.candidates.revoked.failed",
+                $"monitor={monitorId.Value}; reason={reason}; errorType={exception.GetType().Name}; message={exception.Message}");
+        }
+        finally
+        {
+            gate.Release();
+        }
+    }
+
+    /// <summary>撤销该显示器单个 VCP 项的 Curve 候选（例如用户关闭该曲线通道）。</summary>
+    private async Task RevokeCurveCandidateAsync(MonitorId monitorId, byte code, string reason)
+    {
+        _curveCandidateEpochs.AddOrUpdate(monitorId, 1, static (_, epoch) => epoch + 1);
+
+        var gate = MonitorGate(monitorId);
+        await gate.WaitAsync(CancellationToken.None).ConfigureAwait(false);
+        try
+        {
+            var removed = await _settings.RemoveCandidateAsync(
+                new SettingKey(monitorId, SettingId.Vcp(code)),
+                SettingSource.Curve,
+                CancellationToken.None).ConfigureAwait(false);
+            if (removed.Outcome != MonitorControl.Core.Abstractions.SettingWriteOutcome.NoCandidate)
+            {
+                DiagnosticLog.Write("INFO", "curve.candidate.revoked",
+                    $"monitor={monitorId.Value}; code=0x{code:X2}; reason={reason}; outcome={removed.Outcome}");
+            }
+        }
+        catch (Exception exception)
+        {
+            DiagnosticLog.Write("ERROR", "curve.candidate.revoked.failed",
+                $"monitor={monitorId.Value}; code=0x{code:X2}; reason={reason}; errorType={exception.GetType().Name}; message={exception.Message}");
+        }
+        finally
+        {
+            gate.Release();
+        }
+    }
 
     /// <summary>调度器每 tick 读取全部已发现显示器的曲线快照。</summary>
     public CurveScheduleSet GetCurveScheduleSet() => _publishedCurveSet;
@@ -51,37 +128,44 @@ public sealed partial class ControlViewModel
     private async Task SyncCurvePagesAsync(IReadOnlyList<MonitorDescriptor> discovered, long loadVersion)
     {
         var ids = discovered.Select(monitor => monitor.Id).ToHashSet();
-        var removed = new List<string>();
+        var removed = new List<MonitorId>();
         foreach (var page in _curvePages.All())
         {
             if (ids.Contains(page.MonitorId)) continue;
 
             CurveEffects.Evict(page.MonitorId);
-            removed.Add(page.MonitorId.Value);
+            removed.Add(page.MonitorId);
         }
 
         // 同一 MonitorId 但身份字符串变了：旧文档属于另一台显示器，必须淘汰并分配新 Generation，
         // 否则重插后的页面会沿用旧文档，迟到的加载结果也会写进新页面。
-        var identityChanged = new List<string>();
+        var identityChanged = new List<MonitorId>();
         foreach (var monitor in discovered)
         {
             if (_curvePages.TryGet(monitor.Id) is not { } page) continue;
             if (string.Equals(page.MonitorIdentity, monitor.Id.Value, StringComparison.Ordinal)) continue;
 
             CurveEffects.Evict(monitor.Id);
-            identityChanged.Add(monitor.Id.Value);
+            identityChanged.Add(monitor.Id);
         }
+
+        // 显示器消失或身份变化 = 该显示器的曲线任务已失效：撤销它的 Curve 候选，
+        // 让仲裁器回退到下一个有效来源，而不是把旧曲线的值继续留在设备上。
+        foreach (var id in removed)
+            await RevokeCurveCandidatesAsync(id, "monitor-removed").ConfigureAwait(true);
+        foreach (var id in identityChanged)
+            await RevokeCurveCandidatesAsync(id, "monitor-identity-changed").ConfigureAwait(true);
 
         if (removed.Count > 0)
         {
             DiagnosticLog.Write("INFO", "curve.page.removed",
-                $"monitors={string.Join(",", removed)}; reason=not-discovered");
+                $"monitors={string.Join(",", removed.Select(id => id.Value))}; reason=not-discovered");
         }
 
         if (identityChanged.Count > 0)
         {
             DiagnosticLog.Write("INFO", "curve.page.identity-changed",
-                $"monitors={string.Join(",", identityChanged)}; reason=identity-mismatch");
+                $"monitors={string.Join(",", identityChanged.Select(id => id.Value))}; reason=identity-mismatch");
         }
 
         foreach (var monitor in discovered)

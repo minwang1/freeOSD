@@ -28,6 +28,17 @@ public sealed class WindowsForegroundApplicationMonitor : IForegroundApplication
         lock (_sync) return ValueTask.FromResult(_previousPath);
     }
 
+    public ValueTask<string?> GetCurrentForegroundExecutablePathAsync(CancellationToken cancellationToken = default)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        lock (_sync) ObjectDisposedException.ThrowIf(_disposed, this);
+        // Query the live window instead of the last hook payload: the hook may not have
+        // reported yet (or automation may have just been enabled), and callers need the
+        // app that is in the foreground at this instant.
+        var foregroundWindow = Native.GetForegroundWindow();
+        return ValueTask.FromResult(foregroundWindow == IntPtr.Zero ? null : GetExecutablePath(foregroundWindow));
+    }
+
     public ValueTask StartAsync(CancellationToken cancellationToken = default)
     {
         cancellationToken.ThrowIfCancellationRequested();

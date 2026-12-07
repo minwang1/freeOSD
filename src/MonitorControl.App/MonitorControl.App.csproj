@@ -1,4 +1,4 @@
-﻿<Project Sdk="Microsoft.NET.Sdk">
+<Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
     <OutputType>WinExe</OutputType>
     <AssemblyName>freeOSD</AssemblyName>
@@ -30,5 +30,12 @@
   <ItemGroup>
     <ProjectReference Include="..\MonitorControl.Core\MonitorControl.Core.csproj" />
     <ProjectReference Include="..\MonitorControl.Platform.Windows\MonitorControl.Platform.Windows.csproj" />
+  </ItemGroup>
+
+  <!-- 允许无硬件的契约测试直接验证内部写入器（设置写入/读回失败路径）。 -->
+  <ItemGroup>
+    <AssemblyAttribute Include="System.Runtime.CompilerServices.InternalsVisibleTo">
+      <_Parameter1>MonitorControl.Core.Tests</_Parameter1>
+    </AssemblyAttribute>
   </ItemGroup>
 </Project>
