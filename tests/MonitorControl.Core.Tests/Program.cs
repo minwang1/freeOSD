@@ -88,7 +88,22 @@ internal static class Program
             (nameof(RetryingMonitorBackendTests.PersistentTransientFailureStopsAfterOneRetryAsync), RetryingMonitorBackendTests.PersistentTransientFailureStopsAfterOneRetryAsync),
             (nameof(RetryingMonitorBackendTests.PartialValuesCannotBecomeACompleteSnapshot), Sync(RetryingMonitorBackendTests.PartialValuesCannotBecomeACompleteSnapshot)),
             (nameof(RetryingMonitorBackendTests.FailedChannelStaysUnknownAndCannotWrite), Sync(RetryingMonitorBackendTests.FailedChannelStaysUnknownAndCannotWrite)),
-            (nameof(RetryingMonitorBackendTests.CapabilityReadFailureRemainsUnknown), Sync(RetryingMonitorBackendTests.CapabilityReadFailureRemainsUnknown))
+            (nameof(RetryingMonitorBackendTests.CapabilityReadFailureRemainsUnknown), Sync(RetryingMonitorBackendTests.CapabilityReadFailureRemainsUnknown)),
+            (nameof(AutoDimPolicyTests.DefaultsAndValidation), Sync(AutoDimPolicyTests.DefaultsAndValidation)),
+            (nameof(AutoDimPolicyTests.LayoutMapUsesHalfOpenRectangles), Sync(AutoDimPolicyTests.LayoutMapUsesHalfOpenRectangles)),
+            (nameof(AutoDimPolicyTests.SingleMonitorIsAlwaysActiveAndNeverDims), Sync(AutoDimPolicyTests.SingleMonitorIsAlwaysActiveAndNeverDims)),
+            (nameof(AutoDimPolicyTests.PointerGapKeepsTheLastActiveMonitor), Sync(AutoDimPolicyTests.PointerGapKeepsTheLastActiveMonitor)),
+            (nameof(AutoDimPolicyTests.IdleTimeoutDimsOnceAndOnlyOnce), Sync(AutoDimPolicyTests.IdleTimeoutDimsOnceAndOnlyOnce)),
+            (nameof(AutoDimPolicyTests.LeavingAMonitorRestartsItsIdlePeriod), Sync(AutoDimPolicyTests.LeavingAMonitorRestartsItsIdlePeriod)),
+            (nameof(AutoDimPolicyTests.VanishedMonitorIsDroppedWithoutAWrite), Sync(AutoDimPolicyTests.VanishedMonitorIsDroppedWithoutAWrite)),
+            (nameof(AutoDimPolicyTests.PolicyDimsTheIdleScreenThroughTheGateway), AutoDimPolicyTests.PolicyDimsTheIdleScreenThroughTheGateway),
+            (nameof(AutoDimPolicyTests.PolicyDoesNotWriteWhenThePointerIsUnknown), AutoDimPolicyTests.PolicyDoesNotWriteWhenThePointerIsUnknown),
+            (nameof(AutoDimPolicyTests.DisabledPolicyStaysIdleAndStopClearsOverrides), AutoDimPolicyTests.DisabledPolicyStaysIdleAndStopClearsOverrides),
+            (nameof(AutoDimPolicyTests.WriteFailureIsReportedOnceAndDoesNotBlockOtherMonitors), AutoDimPolicyTests.WriteFailureIsReportedOnceAndDoesNotBlockOtherMonitors),
+            (nameof(AutoDimPolicyTests.SettingsAreValidatedBeforeTheyAreSaved), AutoDimPolicyTests.SettingsAreValidatedBeforeTheyAreSaved),
+            (nameof(AutoDimPolicyTests.SaveFailureIsReportedAndThePreviousSettingsStayInEffect), AutoDimPolicyTests.SaveFailureIsReportedAndThePreviousSettingsStayInEffect),
+            (nameof(AutoDimPolicyTests.ConcurrentSetSettingsCallsCommitInCallOrder), AutoDimPolicyTests.ConcurrentSetSettingsCallsCommitInCallOrder),
+            (nameof(AutoDimPolicyTests.StateSnapshotsStayUsableWhileTheLoopUpdatesThem), AutoDimPolicyTests.StateSnapshotsStayUsableWhileTheLoopUpdatesThem)
         };
 
         var failures = 0;

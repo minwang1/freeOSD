@@ -715,6 +715,26 @@
                             <TextBlock Text="{Binding LoginStartupStatus}" Foreground="{arc:ArcDesignTokenResource TextSecondary}" TextWrapping="Wrap" />
                         </StackPanel>
                     </Border>
+                    <!-- 全局自动变暗：外层两列（左侧标题 + 紧跟其右的问号图标、右侧开关）；
+                         完整功能说明只在悬停/聚焦图标时出现在悬浮窗里，卡片内只保留状态行。 -->
+                    <Border Background="{arc:ArcDesignTokenResource Surface}" BorderBrush="{arc:ArcDesignTokenResource BorderSubtle}" BorderThickness="1" CornerRadius="{arc:ArcDesignTokenResource RadiusPanel}" Padding="22">
+                        <StackPanel Spacing="8">
+                            <Grid ColumnDefinitions="*,Auto" ColumnSpacing="12">
+                                <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="4" VerticalAlignment="Center">
+                                    <TextBlock Text="{loc:Loc 'Settings.AutoDim'}" VerticalAlignment="Center"
+                                               FontSize="{arc:ArcDesignTokenResource TypeLG}" FontWeight="SemiBold" />
+                                    <controls:HoverHelp VerticalAlignment="Center"
+                                                        Text="{loc:Loc 'Settings.AutoDimHelp'}"
+                                                        Label="{loc:Loc 'Settings.HelpLabel'}" />
+                                </StackPanel>
+                                <arc:Switch Grid.Column="1" Content="{loc:Loc '启用'}" IsChecked="{Binding AutoDimEnabled, Mode=OneWay}"
+                                            Command="{Binding ToggleAutoDimCommand}" IsEnabled="{Binding CanToggleAutoDim}" VerticalAlignment="Center"
+                                            AutomationProperties.Name="{loc:Loc 'Settings.AutoDim'}" />
+                            </Grid>
+                            <TextBlock Text="{Binding AutoDimStatus}" Foreground="{arc:ArcDesignTokenResource TextSecondary}" TextWrapping="Wrap"
+                                       IsVisible="{Binding HasAutoDimStatus}" />
+                        </StackPanel>
+                    </Border>
                     <Border Background="{arc:ArcDesignTokenResource Surface}" BorderBrush="{arc:ArcDesignTokenResource BorderSubtle}" BorderThickness="1" CornerRadius="{arc:ArcDesignTokenResource RadiusPanel}" Padding="22">
                         <Grid ColumnDefinitions="*,280" RowDefinitions="Auto,Auto" ColumnSpacing="20" RowSpacing="7">
                             <TextBlock Text="{loc:Loc Settings.Language}" FontSize="{arc:ArcDesignTokenResource TypeLG}" FontWeight="SemiBold" />

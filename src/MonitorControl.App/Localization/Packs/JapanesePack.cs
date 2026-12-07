@@ -50,6 +50,18 @@ internal static class JapanesePack
             ["Settings.Language"] = "表示言語",
             ["Settings.LanguageDescription"] = "アプリケーション全体で使用する言語を選択します。",
             ["Settings.Version"] = "バージョン",
+            // グローバル自動調光：スイッチ、ホバー説明、状態メッセージ。
+            ["Settings.AutoDim"] = "自動調光",
+            ["Settings.AutoDimHelp"] = "自動調光は輝度のみを変更します。ポインターのあるディスプレイは現在のソース（手動・プリセット・自動化・カーブ）が選んだ目標を保ち、他の画面はアイドル後に暗い輝度へ書き込まれます。戻ると上書きが解除され、その時点で調停が選ぶ目標が復元されます。調光の輝度とアイドル時間は全ディスプレイで共通です。",
+            ["Settings.AutoDimEnabled"] = "自動調光を有効にしました。",
+            ["Settings.AutoDimDisabled"] = "自動調光を無効にしました。",
+            ["Settings.AutoDimRuntimeNotConnected"] = "自動調光の設定は保存されました。このビルドには輝度出力の上書きゲートウェイ（ソース優先順位の調停器）がまだ接続されていないため、ディスプレイには書き込まれません。",
+            ["Settings.AutoDimUnavailablePlatform"] = "このプラットフォームではグローバルなポインター位置を取得できないため、自動調光は利用できません。",
+            ["Settings.AutoDimSaveFailed"] = "自動調光の設定を保存できませんでした：{0} スイッチは前の値に戻りました。",
+            ["Settings.AutoDimLoadFailed"] = "自動調光の設定を読み取れませんでした：{0} 既定値（オフ）を表示しています。",
+            ["Settings.AutoDimStoreUnavailable"] = "自動調光の設定ストアを利用できません。",
+            // ホバー説明コントロールのアクセシブル名。
+            ["Settings.HelpLabel"] = "説明",
             ["Appearance.System"] = "システムに合わせる",
             ["Appearance.Light"] = "ライト",
             ["Appearance.Dark"] = "ダーク",

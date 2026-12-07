@@ -368,6 +368,9 @@ Windows HDR 通过活动显示路径的 HDR 专用状态查询和切换；仅在
 │ [开关] 登录 Windows 时启动 freeOSD                             │
 │ 状态或不可用原因                                               │
 ├───────────────────────────────────────────────────────────────┤
+│ 自动变暗 (?)                                 [开关] 启用     │
+│ 状态或不可用原因（完整说明在 (?) 悬浮窗内）                    │
+├───────────────────────────────────────────────────────────────┤
 │ 界面语言                            [简体中文 / 繁體中文 / English / Español / 日本語 ▼] │
 │ 版本                                                [1.0.0]    │
 └───────────────────────────────────────────────────────────────┘
@@ -378,6 +381,7 @@ Windows HDR 通过活动显示路径的 HDR 专用状态查询和切换；仅在
 | 外观主题 | 下拉选择 | 跟随系统、浅色主题或深色主题；立即生效并保存在用户设置文件。 |
 | 主题色 | 带色块的下拉选择 | 浅蓝、浅绿、浅橘或黑色；应用于 Arc 控件强调色，并随深浅主题调整。 |
 | 登录启动 | 开关 | 当前 Windows 后端可用；不支持时禁用并显示状态说明。 |
+| 自动变暗 | 开关（标题右侧紧跟悬停说明图标） | 全局偏好，默认关闭；绑定持久化的 `AutoDimSettings.Enabled`。保存失败时开关回滚到上一个值并显示状态；平台不支持或亮度输出通道未接入时禁用并说明原因。标题右侧的小型“?”图标由“悬停说明控件”提供，只有悬停或聚焦该图标才显示完整说明，卡片内不常驻说明文字。 |
 | 界面语言 | 下拉选择 | 简体中文、繁体中文、英文、西班牙语或日语；即时更新应用界面文案并保存到用户设置文件（`zh-Hans` / `zh-Hant` / `en` / `es` / `ja`）。 |
 | 版本 | 只读文本 | 显示当前应用程序集版本。 |
 
@@ -433,6 +437,103 @@ Linux 的自启动需按桌面环境/规范实现，UI 仅在后端确认支持�
 
 颜色仅作辅助，状态文字和图标同时存在。所有控件支持键盘焦点、可见焦点框和合理的 Tab 顺序；按钮需有明确动词标签。
 
+### 悬停说明控件（`HoverHelp`）
+
+可复用的“悬停说明控件”，位于 `src/MonitorControl.App/Controls/HoverHelp.cs`（命名空间 `MonitorControl.App.Controls`）。它本身就是一个“问号在圆圈内”的小型图标按钮（18 DIP），只有鼠标悬停该图标、或键盘聚焦到该图标时才弹出一句简短说明，用于解释“这个设置是做什么的”。
+
+**使用场景**
+
+- 设置页里含义不直观的开关或下拉（首个用例：设置页“自动变暗”，图标紧跟标题右侧，间距约 4 DIP）。
+- 任何需要补充一句背景、但不值得常驻占版面的行；**不要**在图标旁再常驻一份说明文字，完整说明只放悬浮窗。
+- 不要用它承载错误、警告或需要用户立刻处理的信息：那些必须常驻可见（见“错误消息”）。
+
+**触发范围（重要）**
+
+- 只有图标本身触发：悬停标题或同一行的开关**不会**显示。
+- 键盘 Tab 聚焦到图标即显示，`Esc` 关闭，焦点移出后自动收起。
+- 图标是按钮：点击时获得焦点，同样会显示（触屏/无悬停设备可用）；旁边的开关照常可用。
+
+**实现方式：Avalonia 原生 ToolTip（重要）**
+
+由框架的 `ToolTip`/`ToolTipService` 管理显示与隐藏生命周期（悬停延迟、指针离开、焦点变化、`Esc`），控件只负责提供内容：
+
+```csharp
+var tip = new ToolTip
+{
+    Content = _popup,
+    Padding = new Thickness(0),
+    Margin = new Thickness(0),
+    BorderThickness = new Thickness(0),
+    BorderBrush = Brushes.Transparent,
+};
+ToolTip.SetTip(this, tip);                                           // 显式实例，Fluent 外层 chrome 清零
+ToolTip.SetPlacement(this, PlacementMode.BottomEdgeAlignedRight);
+ToolTip.SetShowDelay(this, 250);
+// 附加到主题树后：tip 用不透明 SurfaceRaised 作底，_popup 用当前主题色的 AccentSubtle 浅色变体，
+// 文字使用 AccentStrong；外层实色保证不会透出弹窗下方内容。
+// Esc：ToolTip.SetIsOpen(this, false);
+// _popup 是 Border，Padding = new Thickness(6)，成为唯一的可见内边距层。
+```
+
+**不要再改回手动 `Flyout` + 指针命中判断。** 实测根因：手动 `Flyout.ShowAt(...)` 弹出的层是独立顶级窗口，打开瞬间输入路由的命中根切换，owner 会收到一次“合成”的 `PointerExited`（指针并没有真的移动）；而弹层是偏移出来的，指针也不会落在它上面，于是“图标与弹层都不在指针下”这个判断**永远成立** → 关闭 → 指针仍停在图标上 → 再次 `PointerEntered` → 重开，形成周期闪烁。加入关闭延迟只是把闪烁周期从“立即”变成“延迟时长”，并没有消除这个环；`Popup.IsPointerOver` 在指针未进入偏移弹层时同样为 `false`，无法否决关闭。点击后稳定，是因为焦点让旧实现走了不关闭的分支。
+
+**XAML 约定**
+
+```xml
+<!-- 外层两列：左侧“标题 + 图标”，右侧开关。 -->
+<Grid ColumnDefinitions="*,Auto" ColumnSpacing="12">
+    <!-- 小间距水平排列：问号图标紧跟标题右侧（约 4 DIP）。 -->
+    <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="4" VerticalAlignment="Center">
+        <TextBlock Text="{loc:Loc 'Settings.AutoDim'}" VerticalAlignment="Center"
+                   FontWeight="SemiBold" />
+        <controls:HoverHelp VerticalAlignment="Center"
+                            Text="{loc:Loc 'Settings.AutoDimHelp'}"
+                            Label="{loc:Loc 'Settings.HelpLabel'}" />
+    </StackPanel>
+    <arc:Switch Grid.Column="1" Content="{loc:Loc '启用'}"
+                IsChecked="{Binding AutoDimEnabled, Mode=OneWay}"
+                Command="{Binding ToggleAutoDimCommand}"
+                IsEnabled="{Binding CanToggleAutoDim}" VerticalAlignment="Center" />
+</Grid>
+```
+
+- 控件即图标，无子内容、无模板：直接放进标题右侧的水平 `StackPanel`（`Spacing="4"`），不要放到外层开关那一列，也不要包裹整行。
+- 外层 `*,Auto` 保证开关是独立的右列；标题与图标都取 `VerticalAlignment="Center"`，图标（18 DIP）与标题视觉对齐。
+- 卡片内只保留状态行；功能说明不常驻显示（需要时由悬浮窗给出）。
+- `Text`（`string?`）：说明文字，同时写入 `AutomationProperties.HelpText`；为空或空白时移除 ToolTip（不显示空框）。
+- `Label`（`string?`）：可访问名称（如“说明”），供读屏软件朗读；为空时退回 `Text`。
+- 说明文本与标签都走 `loc:Loc` 语言包键（现有约定），不要硬编码，也不要按平台分支。
+- 图标尺寸/对齐按需覆盖（默认 18×18、`VerticalAlignment` 由调用方给），不要拉伸变形。
+
+**主题与浅深色 token**
+
+图标与弹层颜色全部取 Arc design token，调用方不传颜色，浅色/深色主题自动适配：
+
+| 位置 | Token |
+|---|---|
+| 图标底色 | `Surface` |
+| 图标边框 | `BorderSubtle`（1 px，圆形 9 px 圆角） |
+| 图标问号 | `TextSecondary`（11 px、SemiBold、居中） |
+| 弹层底层 | `SurfaceRaised`（不透明主题表面；浅色主题为白色） |
+| 弹层内容背景 | `AccentSubtle`（当前设置主题色的浅色变体） |
+| 弹层边框 | `BorderSubtle`（1 px） |
+| 说明文字 | `AccentStrong` |
+
+悬浮窗圆角 8 px、**总可见内边距四边 6 DIP**、文字最大宽度 320 DIP、自动换行；位置 `BottomEdgeAlignedRight`（从图标左下方展开），贴边时由 Avalonia 翻转/夹取。
+
+内边距只由内容 `Border` 提供：`new Thickness(6)`。Fluent 的 `ToolTip` 控件主题会把主题 `Padding`、边框和背景绑定到外层模板 `Border`，只改内容 `Border.Padding` 不会消除额外留白。`HoverHelp` 创建一个显式 `ToolTip` 实例，将外层 `Padding`、`Margin`、`BorderThickness` 设为 0；外层背景使用不透明 Arc `SurfaceRaised`（浅色模式下为白色），内容 `Border` 使用当前设置主题色的 `AccentSubtle` 浅色变体，文字使用 `AccentStrong`，边框使用 `BorderSubtle`。外层实色会遮挡弹窗下方内容，内容层保留主题色调；这些 token 随浅色/深色模式适配。再把该实例传给 `ToolTip.SetTip`；Avalonia ToolTip 服务会直接复用此实例，因此总可见内边距只有内容 `Border` 的四边 6 DIP，应用内其它 ToolTip 保持主题默认值。
+
+**键盘与可访问性**
+
+- Tab 聚焦图标即显示，`Esc` 关闭；焦点移出图标后由 ToolTip 服务自动收起。
+- `Text` 写入 `AutomationProperties.HelpText`、`Label` 写入 `AutomationProperties.Name`，辅助技术无需触发悬浮窗即可读到说明与名称。
+- 原生 ToolTip 不抢焦点，同一行的开关仍可正常用键盘切换。
+- 图标光标为 `Help`，鼠标悬停时给出可发现性提示。
+
+**文本要求**
+
+一句、尽量不超过两行；写“这个设置改变什么”，不写操作步骤和错误处理。更长的说明放在页面上常驻的次要文本里。
+
 ### 空状态
 
 - **无显示器**：简短解释 DDC/CI/连接条件和重新扫描按钮。
@@ -466,6 +567,7 @@ Linux 的自启动需按桌面环境/规范实现，UI 仅在后端确认支持�
 | HDR | Windows DisplayConfig | Linux 栈支持差异大 | 仅具备读写和状态确认能力时显示。 |
 | 应用焦点自动切换 | Windows 进程监控 | Linux 桌面/窗口系统适配 | 不支持时整个自动化功能可降级隐藏，并说明原因。 |
 | 登录启动 | 当前 Windows 用户 Run 项 | Linux 自启动尚未实现 | Windows 设置页可启用/关闭，无需管理员权限；Linux 显示不支持状态。 |
+| 非活动显示器自动变暗 | Windows 指针位置与桌面布局已具备；亮度输出仲裁（来源优先级协调器）尚未接入 | 无全局指针能力 | 偏好可读取/保存；仅当指针、布局、设置存储与亮度输出覆盖网关全部就绪时才启用开关，否则禁用并说明原因，不显示虚假的“已启用”。 |
 | 每日亮度/对比度/色温曲线 | Windows DDC/CI（VCP 0x10 / 0x12 / 0x14） | 未实现，不声称支持 | 仅在设备报告可写控件时启用；曲线按显示器持久化，进程退出停止、下次启动恢复。 |
 | 托盘 | Windows 通知区域 | 桌面环境托盘支持不一 | 后端/UI 框架报告能力后启用。 |
 

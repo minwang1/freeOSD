@@ -34,6 +34,10 @@
 
 启用状态与变暗参数保存在用户设置中。应用启动时若功能保持启用，重新获取布局与鼠标位置：指针所在屏幕初始为活动，其余连接屏幕从本次启动开始独立计时。设置持久化只记录偏好，不持久化显示器句柄、运行时计时或硬件快照。
 
+保存结果必须回传给调用方：`IAutoDimSettingsStore.SaveAsync` 返回 `AutoDimSettingsSaveResult`，写入未完成时 `Succeeded=false` 并带原因，绝不静默返回成功。保存采用“先写临时文件再原子替换”，替换成功才算是已保存；失败时旧设置文件保持原样、临时文件清理，内存中的旧偏好继续生效，策略服务抛出 `AutoDimSettingsSaveException`，调用方不得把新值显示为已保存（否则重启即丢失）。百分比设置必须是有限数值：`NaN` 与正负无穷在 `AutoDimSettings.Validate` 一律拒绝，避免非数值进入硬件写入路径。
+
+并发调用 `SetSettingsAsync` 时，整个更新流程（持久化 + 其后的生效步骤）必须串行：存储层只串行化文件写入是不够的，各调用在 `await` 之后可能以相反顺序提交内存偏好，造成磁盘与运行偏好不一致。串行化用异步信号量实现，禁止在普通 `lock` 内 `await`；加锁顺序固定为设置门 → 应用门（`_applyGate`），不存在反向获取，因此不会与 `_applyGate` 死锁。
+
 ## 4. 连接变化与失败边界
 
 - 只连接一台显示器时，不应用变暗覆盖；布局恢复为多屏后重新识别活动屏并继续策略。
@@ -57,6 +61,8 @@
 - 验证 80% 活动手动默认值、25% 变暗默认值、30 秒默认超时及其设置持久化。
 - 验证启用状态记忆、启动重建状态、禁用和正常退出时移除覆盖并应用当前仲裁目标。
 - 验证无亮度能力、读取坐标失败、布局不可用和 VCP 写入失败时不误报成功、不影响其他显示器。
+- 验证保存失败（磁盘满、文件被占用、目录只读）时调用方能收到失败、旧设置文件不被破坏、内存中的旧偏好继续生效；`NaN`/无穷亮度被拒绝。
+- 验证轮询线程更新状态表时，宿主读取 `States`/`ActiveMonitorId` 与并发 `SetSettingsAsync` 不会抛并发枚举异常；状态表锁不跨 `await` 或硬件写入持有。
 - 硬件无关测试覆盖状态机、超时、覆盖提交/清除和仲裁目标变化；Windows 多显示器 DDC/CI 行为另行硬件验证。不得把硬件验证写成自动化测试结果。
 
 ## 6. 并行编码边界
@@ -64,3 +70,18 @@
 自动变暗开发只实现指针 provider、逐屏状态/计时、设置存储和策略服务；策略服务仅依赖 `setting-source-priority.md` 中的 `SetOutputOverrideAsync`/`ClearOutputOverrideAsync` 语义。不得修改来源优先级、候选生命周期或类型化硬件写入规则。
 
 为减少并行冲突，自动变暗工作流不修改仲裁工作流拥有的共享 ViewModel、曲线调度器、预设写入流程和应用组合文件。设置界面、本地化与宿主注入由集成者合并时接线。代码修改后按仓库约定在独立 worktree 使用默认输出目录执行增量 solution build；测试仅在用户请求时运行。
+
+## 7. 设置页接线状态（当前）
+
+已完成（UI 与偏好持久化）：
+
+- 设置页新增全局“自动变暗”卡片：标题 + 一句说明 + 开关 + 状态行；开关 `OneWay` 绑定 `AutoDimSettings.Enabled`，经 `AutoDimSettingsStore` 读写 `%LOCALAPPDATA%\MonitorControl\auto-dim-settings.json`（默认关闭）。
+- 开关行为遵循既有失败语义：`SaveAsync` 返回失败时开关保持上一个值（`OneWay` 绑定天然回滚）并显示本地化状态；成功时提示“已启用/已关闭”。文案全部走语言包（5 个语言），无平台分支。
+- 标题右侧紧跟一个“问号在圆圈内”的小型帮助图标（间距约 4 DIP），由新增的可复用“悬停说明控件”`Controls/HoverHelp` 提供（见 `UI-DESIGN.md` §11）：只有鼠标悬停该图标或键盘聚焦该图标才弹出完整说明，悬停标题/开关不触发，`Esc` 关闭，说明同时写入 `AutomationProperties.HelpText`/`Name`；卡片内只保留状态行，不常驻说明文字。悬浮窗由 Avalonia 原生 `ToolTip`/`ToolTipService` 管理生命周期（悬停/焦点/`Esc`），内容 `Border` 内边距四边 3 DIP；不采用手动 `Flyout` + 指针命中判断（弹层打开瞬间 owner 会收到“合成”`PointerExited`、指针又不在偏移弹层上，导致关闭→重开的周期闪烁）。
+- 能力门禁：`AutoDimAvailability`（`UnavailablePlatform` / `RuntimeNotConnected` / `Available`）由 App 组合注入；仅 `Available` 时开关可用。
+
+剩余运行时阻塞（有证据）：
+
+- 仓库中不存在 `IBrightnessOutputOverrideGateway` 的实现，也不存在 `setting-source-priority.md` §5 的仲裁协调器（`SettingKey` / `OutputOverride` / `SetOutputOverrideAsync` 等类型均未定义）；全仓检索只命中接口声明、策略服务的依赖声明与测试 fake `RecordingGateway`。
+- 因此 Windows 组合（`WindowsPointerMonitor` + `IMonitorLayoutProvider` + `AutoDimSettingsStore` 均可用）只能标注 `RuntimeNotConnected`：开关禁用并说明原因，未构造 `AutoDimPolicyService`，未向任何显示器写入。Linux 无全局指针能力，标注 `UnavailablePlatform`。
+- 解除阻塞需要：实现来源仲裁协调器与 `IBrightnessOutputOverrideGateway` 适配器，在 App 组合中构造 `AutoDimPolicyService(gateway, pointerMonitor, layoutProvider, settingsStore)`，`StartAsync`/`StopAsync` 跟随开关，并把 `AutoDimAvailability` 置为 `Available`。在此之前不得声称自动变暗已生效。

@@ -123,7 +123,9 @@ public sealed partial class ControlViewModel : ObservableObject
         AutomationRuleStore? automationRuleStore = null,
         IInstalledApplicationCatalog? installedApplicationCatalog = null,
         IDisplayColorProfileService? displayColorProfileService = null,
-        IMonitorLayoutProvider? layoutProvider = null)
+        IMonitorLayoutProvider? layoutProvider = null,
+        IAutoDimSettingsStore? autoDimSettingsStore = null,
+        AutoDimAvailability autoDimAvailability = AutoDimAvailability.RuntimeNotConnected)
     {
         _backend = backend ?? throw new ArgumentNullException(nameof(backend));
         _displaySettingsBackend = displaySettingsBackend;
@@ -136,7 +138,10 @@ public sealed partial class ControlViewModel : ObservableObject
         _foregroundApplicationMonitor = foregroundApplicationMonitor;
         _installedApplicationCatalog = installedApplicationCatalog;
         _automationRuleStore = automationRuleStore ?? new AutomationRuleStore();
+        _autoDimSettingsStore = autoDimSettingsStore;
+        _autoDimAvailability = autoDimAvailability;
         _ = LoadLoginStartupAsync();
+        _ = LoadAutoDimAsync();
         // 订阅开关/配方事件：曲线页在还没有选中显示器时也可以操作开关，若等到第一次载入才订阅，
         // 这次用户操作就不会落盘。HookCurveAuto 自身幂等，载入时再次调用是空操作。
         // 自动模式是每台显示器自己的来源模式，载入显示器时从该显示器文档恢复（见 InitializeCurvesAsync）。

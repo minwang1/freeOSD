@@ -50,6 +50,18 @@ internal static class SpanishPack
             ["Settings.Language"] = "Idioma",
             ["Settings.LanguageDescription"] = "Elige el idioma que se usa en toda la aplicación.",
             ["Settings.Version"] = "Versión",
+            // Atenuación automática global: interruptor, ayuda al pasar el puntero y mensajes de estado.
+            ["Settings.AutoDim"] = "Atenuación automática",
+            ["Settings.AutoDimHelp"] = "La atenuación automática solo cambia el brillo: la pantalla bajo el puntero mantiene el objetivo que elige la fuente actual (manual, perfil, automatización o curva) y las demás reciben un nivel más oscuro tras el tiempo de inactividad. Al volver se retira el ajuste y se restaura el objetivo que elige el arbitraje en ese momento. Todas las pantallas comparten un nivel de atenuación y un tiempo de inactividad.",
+            ["Settings.AutoDimEnabled"] = "Atenuación automática activada.",
+            ["Settings.AutoDimDisabled"] = "Atenuación automática desactivada.",
+            ["Settings.AutoDimRuntimeNotConnected"] = "La preferencia de atenuación se guardó; esta versión todavía no tiene conectada la pasarela de salida de brillo (coordinador de prioridad de fuentes), por lo que no se escribe nada en las pantallas.",
+            ["Settings.AutoDimUnavailablePlatform"] = "Esta plataforma no puede obtener la posición global del puntero, así que la atenuación automática no está disponible.",
+            ["Settings.AutoDimSaveFailed"] = "No se pudo guardar la configuración de atenuación: {0} El interruptor volvió a su valor anterior.",
+            ["Settings.AutoDimLoadFailed"] = "No se pudo leer la configuración de atenuación: {0} Se muestra el valor predeterminado (desactivado).",
+            ["Settings.AutoDimStoreUnavailable"] = "El almacén de configuración de atenuación no está disponible.",
+            // Nombre accesible del control de ayuda al pasar el puntero.
+            ["Settings.HelpLabel"] = "Ayuda",
             ["Appearance.System"] = "Seguir el sistema",
             ["Appearance.Light"] = "Claro",
             ["Appearance.Dark"] = "Oscuro",

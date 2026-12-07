@@ -37,6 +37,18 @@ internal static class SimplifiedChinesePack
         ["Settings.Language"] = "界面语言",
         ["Settings.LanguageDescription"] = "选择应用界面显示语言。",
         ["Settings.Version"] = "版本",
+        // 全局自动变暗：开关、悬停说明与状态提示。
+        ["Settings.AutoDim"] = "自动变暗",
+        ["Settings.AutoDimHelp"] = "自动变暗只调整亮度：鼠标所在显示器保持当前来源（手动、预设、自动化或曲线）选出的亮度，其它屏幕在空闲超时后写入较暗的亮度；鼠标回到该屏即清除，恢复此刻仲裁选出的目标。全部显示器共用一档变暗亮度和一个空闲时间。",
+        ["Settings.AutoDimEnabled"] = "已启用自动变暗。",
+        ["Settings.AutoDimDisabled"] = "已关闭自动变暗。",
+        ["Settings.AutoDimRuntimeNotConnected"] = "自动变暗偏好已保存；当前版本尚未接入亮度输出仲裁（来源优先级协调器），不会写入显示器。",
+        ["Settings.AutoDimUnavailablePlatform"] = "当前平台无法获得全局鼠标位置，自动变暗不可用。",
+        ["Settings.AutoDimSaveFailed"] = "自动变暗设置保存失败：{0} 开关已回到上一个值。",
+        ["Settings.AutoDimLoadFailed"] = "读取自动变暗设置失败：{0} 已按默认值（关闭）显示。",
+        ["Settings.AutoDimStoreUnavailable"] = "自动变暗设置存储不可用。",
+        // 悬停说明控件的可访问名称。
+        ["Settings.HelpLabel"] = "说明",
         ["Appearance.System"] = "跟随系统",
         ["Appearance.Light"] = "浅色主题",
         ["Appearance.Dark"] = "深色主题",
