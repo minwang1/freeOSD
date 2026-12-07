@@ -50,6 +50,18 @@ internal static class EnglishPack
             ["Settings.Language"] = "Language",
             ["Settings.LanguageDescription"] = "Choose the language used throughout the application.",
             ["Settings.Version"] = "Version",
+            // Global auto-dim: switch, hover help and status lines.
+            ["Settings.AutoDim"] = "Auto-dim inactive displays",
+            ["Settings.AutoDimHelp"] = "Auto-dim only changes brightness: the display under the pointer keeps the target chosen by the current source (manual, preset, automation or curve), while the other screens are written a dimmer level after the idle timeout. Moving back clears the override and restores whichever target arbitration picks at that moment. One dim level and one idle timeout are shared by every display.",
+            ["Settings.AutoDimEnabled"] = "Auto-dim is on.",
+            ["Settings.AutoDimDisabled"] = "Auto-dim is off.",
+            ["Settings.AutoDimRuntimeNotConnected"] = "The auto-dim preference was saved; this build has no brightness output override gateway (setting-source arbitration) connected yet, so nothing is written to the displays.",
+            ["Settings.AutoDimUnavailablePlatform"] = "This platform cannot report a global pointer position, so auto-dim is unavailable.",
+            ["Settings.AutoDimSaveFailed"] = "Failed to save the auto-dim settings: {0} The switch was put back to its previous value.",
+            ["Settings.AutoDimLoadFailed"] = "Failed to read the auto-dim settings: {0} Showing the default (off) instead.",
+            ["Settings.AutoDimStoreUnavailable"] = "The auto-dim settings store is unavailable.",
+            // Accessible name of the hover-help control.
+            ["Settings.HelpLabel"] = "Help",
             ["Appearance.System"] = "Follow system",
             ["Appearance.Light"] = "Light",
             ["Appearance.Dark"] = "Dark",

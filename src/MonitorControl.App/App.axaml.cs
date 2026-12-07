@@ -92,11 +92,19 @@ public partial class App : Application
                     displayColorProfileService: new WindowsDisplayColorProfileService(),
                     // The DXVA2 backend already enumerates the GDI desktop rectangles, so it is
                     // also the layout source for the picker numbers and the identify overlay.
-                    layoutProvider: monitorBackend), _appearanceMode, _accentColor, _language);
+                    layoutProvider: monitorBackend,
+                    autoDimSettingsStore: new AutoDimSettingsStore(),
+                    // WindowsPointerMonitor (pointer + cached layout) and the store are ready, but no
+                    // IBrightnessOutputOverrideGateway/arbitration coordinator exists yet, so the dim
+                    // runtime cannot be started. The switch stays gated instead of claiming it works.
+                    autoDimAvailability: AutoDimAvailability.RuntimeNotConnected), _appearanceMode, _accentColor, _language);
             }
             else
             {
-                desktop.MainWindow = _mainWindow = new MainWindow(new ControlViewModel(new UnsupportedPlatformMonitorBackend()), _appearanceMode, _accentColor, _language);
+                desktop.MainWindow = _mainWindow = new MainWindow(new ControlViewModel(
+                    new UnsupportedPlatformMonitorBackend(),
+                    autoDimSettingsStore: new AutoDimSettingsStore(),
+                    autoDimAvailability: AutoDimAvailability.UnavailablePlatform), _appearanceMode, _accentColor, _language);
             }
 
             InitializeTrayIcon();

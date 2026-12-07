@@ -99,6 +99,7 @@ tests/
 - Windows 预设保存当前分辨率和刷新率；前台应用规则可由用户显式启用显示模式自动应用。自动应用在 15 秒事务窗口内校验读回并确认，异常时依靠回滚；Linux 不宣称支持此行为。
 - 兼容已识别自定义控件配置；自动化规则的 DTO 和规则引擎先跨平台抽象。
 - 实现托盘、关闭窗口行为、窗口状态保存；登录启动按平台适配。
+- 设置页提供全局“自动变暗”开关（默认关闭）：偏好持久化到 `auto-dim-settings.json`，保存失败时开关回滚并显示状态；实际变暗依赖亮度输出覆盖网关（来源仲裁），未接入前按能力门禁禁用并说明原因。
 - 验收：旧配置可导入或有明确迁移结果；应用预设部分失败时报告逐项结果；退出时不会中止必要的恢复工作。
 
 ### P3：Windows HDR 与自动切换
@@ -242,6 +243,7 @@ P6 发布、性能与旧实现退役
 | 外观主题设置 | 已实现，增量构建通过 | 设置页可切换跟随系统、浅色和深色主题，并选浅蓝/浅绿/浅橘/黑色强调色；均保存在 `%LOCALAPPDATA%\MonitorControl\appearance-settings.json`，旧版仅保存主题模式的文件仍可读取。 |
 | P2 系统托盘 | 已实现，Windows 增量构建通过 | Avalonia TrayIcon 提供打开/退出；托盘初始化成功后关闭窗口隐藏到托盘，退出继续经过未确认显示模式恢复流程。Linux 托盘依赖桌面环境支持，尚未实机验证。 |
 | P2 登录启动 | 已实现，待增量构建验证 | Windows 设置页通过当前用户 Run 项启用/关闭，无需管理员权限；Linux 明确显示不支持。 |
+| 设置页自动变暗开关与“悬停说明控件” | 已实现 UI 与持久化，增量构建通过（0 警告 0 错误）；运行时接线待网关 | 设置页新增全局“自动变暗”开关（默认关闭），标题右侧紧跟一个“问号在圆圈内”的小型帮助图标（间距约 4 DIP）：新增可复用控件 `Controls/HoverHelp`（悬停说明控件）本身即该图标，只有鼠标悬停图标或键盘聚焦图标才弹出说明（悬停标题/开关不触发，`Esc` 关闭），同时写入 `AutomationProperties.HelpText`/`Name`；弹层内边距四边 3 DIP，卡片内只保留状态行、不常驻说明文字。悬浮窗生命周期交给 Avalonia 原生 `ToolTip`/`ToolTipService`（悬停延迟、指针离开、焦点变化、`Esc`），不再用手动 `Flyout` + 指针命中判断——后者会因弹层打开瞬间 owner 收到“合成”`PointerExited`、而指针又不在偏移弹层上，形成“关闭→重开”的周期闪烁，加延迟只改变周期。图标与弹层颜色取 Arc token（`Surface`/`BorderSubtle`/`TextSecondary`/`SurfaceRaised`），随浅深色主题适配；token 在 `AttachedToVisualTree` 时绑定，避免启动期取不到 Arc 资源。开关 `OneWay` 绑定 `AutoDimSettings.Enabled`，经 `AutoDimSettingsStore` 读写 `auto-dim-settings.json`；保存失败时开关保持上一个值并显示本地化状态（`AutoDimSettingsSaveException` 语义不变），文案走 5 个语言包。Windows 组合已具备 `WindowsPointerMonitor`（指针 + 缓存布局）与布局 provider，但仓库中不存在 `IBrightnessOutputOverrideGateway` 的实现或来源仲裁协调器（只有接口与测试 fake），因此 `AutoDimAvailability` 门禁使开关禁用并说明原因，未构造/启动 `AutoDimPolicyService`、未写任何硬件；Linux 显示平台不支持。控件用法与约定已写入 `UI-DESIGN.md`（§8、§11、§13）。 |
 | P3 Windows HDR | 已实现，用户已验证切换生效 | 通过活动 DisplayConfig 路径和 HDR 专用状态接口查询/切换，写入后读回并记录诊断日志；旧版 Advanced Color/WCG 状态不再冒充 HDR。 |
 | P3 Windows 应用自动切换 | 已实现首版，待 Windows 实机验证 | 已安装程序搜索选择、添加规则时使用上一个前台程序、逐程序规则、未命中默认预设、预设删除联动和版本化用户存储；自动切换开关状态跨启动恢复。自动应用逐项验证并跳过输入源 VCP 0x60；Linux 不支持。 |
 | P3.5 Windows ICC/GPU 色彩 | RGB SDR VCGT 控件、临时 Gamma Ramp 预览、确认文件名后生成独立 profile、应用/读回/失败恢复及逐项删除入口已实现；单显示器 RGB 可见效果已由用户确认 | Gamma Ramp 预览受驱动限制；HDR/MHC2、多显示器、删除行为及预设/自动化联动仍待实机验证。 |
