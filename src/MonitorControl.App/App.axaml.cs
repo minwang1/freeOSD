@@ -276,8 +276,11 @@ public partial class App : Application
         var hasActiveTrials = activeTrials?.Any() == true;
         var viewModel = _mainWindow?.DataContext as ControlViewModel;
         var hasPendingPreview = viewModel?.HasPendingRgbPreview == true;
-        var hasDimmedDisplays = viewModel?.HasActiveAutoDimOverrides == true;
-        if (!hasActiveTrials && !hasPendingPreview && !hasDimmedDisplays)
+        // A running dim loop always joins the shutdown path: it must be stopped before the
+        // (seconds-long) trial/preview restores below, or a screen could newly dim during them
+        // and be left dimmed after exit because _allowShutdown short-circuits the next request.
+        var hasRunningAutoDim = viewModel?.HasRunningAutoDim == true;
+        if (!hasActiveTrials && !hasPendingPreview && !hasRunningAutoDim)
         {
             return;
         }
@@ -291,9 +294,10 @@ public partial class App : Application
 
         try
         {
-            // Dimmed displays must be restored before exit: after process death there is no
-            // in-memory override left to undo, and the hardware would stay dimmed.
-            if (hasDimmedDisplays && viewModel is not null && !await viewModel.StopAutoDimBeforeExitAsync())
+            // Stop auto-dim first, unconditionally: this both restores any dimmed displays
+            // (after process death there is no in-memory override left to undo) and guarantees
+            // no new dim can land while the trial/preview restores below are running.
+            if (viewModel is not null && !await viewModel.StopAutoDimBeforeExitAsync())
             {
                 return;
             }

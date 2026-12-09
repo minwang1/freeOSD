@@ -64,7 +64,6 @@ internal static class EnglishPack
             ["Settings.AutoDimIdleTimeout"] = "Idle timeout (seconds)",
             ["Settings.AutoDimApply"] = "Apply",
             ["Settings.AutoDimSettingsSaved"] = "Auto-dim settings saved.",
-            ["Settings.AutoDimDimPercentRange"] = "Dim brightness must be a number between 0 and 100.",
             ["Settings.AutoDimIdleTimeoutRange"] = "Idle timeout must be a number between 0 and 86400 seconds.",
             ["Settings.AutoDimTimeoutDigitsOnly"] = "The idle timeout accepts digits only. Clear the field and enter a whole number of seconds between 0 and 86400.",
             ["Settings.AutoDimLimitTitle"] = "Limit exceeded",

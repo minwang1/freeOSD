@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 using MonitorControl.Core.Abstractions;
@@ -269,11 +270,13 @@ internal static class AutoDimPolicyTests
 
         await WaitUntilAsync(() => gateway.Clears.Count == 1, TimeSpan.FromSeconds(5));
 
-        // Stopping releases every override and forgets the runtime state.
+        // Stopping attempts a clear for every tracked screen and forgets the runtime state.
+        // (The real gateway no-ops screens that were never dimmed; this fake records the
+        // policy-level attempt, hence at least the initial BecameActive clear plus the stops.)
         await policy.StopAsync();
         Check.Equal(false, policy.IsRunning);
         Check.Equal(0, policy.States.Count);
-        Check.True(gateway.Clears.Count >= 2, "Stopping must clear the override of every known monitor.");
+        Check.True(gateway.Clears.Count >= 2, "Stopping must attempt to clear every tracked screen.");
     }
 
     public static async Task WriteFailureIsReportedOnceAndDoesNotBlockOtherMonitors()
@@ -509,6 +512,126 @@ internal static class AutoDimPolicyTests
         throw new InvalidOperationException($"No runtime state for monitor {monitorId.Value}.");
     }
 
+    public static async Task FailedClearIsRetriedOnLaterTicks()
+    {
+        var clock = new MutableTimeProvider(Start);
+        var gateway = new RecordingGateway();
+        var pointer = new MutablePointerMonitor { Current = ScreenA };
+        var store = new MutableSettingsStore
+        {
+            Settings = new AutoDimSettings(true, 25, TimeSpan.FromSeconds(30)),
+        };
+
+        await using var policy = new AutoDimPolicyService(
+            gateway,
+            pointer,
+            new StaticLayoutProvider(Left, Right),
+            store,
+            clock,
+            TimeSpan.FromMilliseconds(20));
+
+        await policy.StartAsync();
+        await WaitUntilAsync(() => policy.ActiveMonitorId == ScreenA, TimeSpan.FromSeconds(5));
+        clock.Advance(TimeSpan.FromSeconds(31));
+        await WaitUntilAsync(() => gateway.Sets.Count == 1, TimeSpan.FromSeconds(5));
+        Check.Equal(ScreenB, gateway.Sets[0].Id);
+
+        // The first clear of the dimmed screen fails transiently; the policy must roll the state
+        // back to dimmed and retry on a later tick instead of forgetting the failure.
+        var clearAttempts = 0;
+        gateway.ClearHandler = id =>
+        {
+            if (id != ScreenB) return Task.CompletedTask;
+            clearAttempts++;
+            return clearAttempts == 1
+                ? Task.FromException(new InvalidOperationException("device busy"))
+                : Task.CompletedTask;
+        };
+
+        pointer.Current = ScreenB;
+        await WaitUntilAsync(() => clearAttempts >= 1, TimeSpan.FromSeconds(5));
+
+        // Retries are backed off (5s of policy time), so nothing happens until the clock moves.
+        await Task.Delay(300).ConfigureAwait(false);
+        Check.Equal(1, clearAttempts);
+        clock.Advance(TimeSpan.FromSeconds(6));
+        await WaitUntilAsync(() => clearAttempts >= 2, TimeSpan.FromSeconds(5));
+        await WaitUntilAsync(
+            () => policy.States.All(s => s.MonitorId != ScreenB || !s.IsDimmed),
+            TimeSpan.FromSeconds(5));
+    }
+
+    public static async Task StopThrowsWhenClearFailsAndRetryThenSucceeds()
+    {
+        var clock = new MutableTimeProvider(Start);
+        var gateway = new RecordingGateway();
+        var pointer = new MutablePointerMonitor { Current = ScreenA };
+        var store = new MutableSettingsStore
+        {
+            Settings = new AutoDimSettings(true, 25, TimeSpan.FromSeconds(30)),
+        };
+
+        await using var policy = new AutoDimPolicyService(
+            gateway,
+            pointer,
+            new StaticLayoutProvider(Left, Right),
+            store,
+            clock,
+            TimeSpan.FromMilliseconds(20));
+
+        await policy.StartAsync();
+        await WaitUntilAsync(() => policy.ActiveMonitorId == ScreenA, TimeSpan.FromSeconds(5));
+        clock.Advance(TimeSpan.FromSeconds(31));
+        await WaitUntilAsync(() => gateway.Sets.Count == 1, TimeSpan.FromSeconds(5));
+
+        // A clear that keeps failing must surface from StopAsync (not a false success), the
+        // dimmed state stays visible for the shutdown retry, and the other monitor is still cleared.
+        gateway.ClearHandler = id => id == ScreenB
+            ? Task.FromException(new InvalidOperationException("no brightness VCP"))
+            : Task.CompletedTask;
+
+        await Check.ThrowsAsync<InvalidOperationException>(() => policy.StopAsync());
+        Check.Equal(false, policy.IsRunning);
+        Check.True(policy.States.Any(s => s.MonitorId == ScreenB && s.IsDimmed),
+            "Failed stop must retain the dimmed state for retry.");
+
+        gateway.ClearHandler = null;
+        await policy.StopAsync();
+        Check.Equal(0, policy.States.Count);
+    }
+
+    public static async Task RemovedMonitorIsForgottenByGateway()
+    {
+        var clock = new MutableTimeProvider(Start);
+        var gateway = new RecordingGateway();
+        var pointer = new MutablePointerMonitor { Current = ScreenA };
+        var layout = new StaticLayoutProvider(Left, Right);
+        var store = new MutableSettingsStore
+        {
+            Settings = new AutoDimSettings(true, 25, TimeSpan.FromSeconds(30)),
+        };
+
+        await using var policy = new AutoDimPolicyService(
+            gateway,
+            pointer,
+            layout,
+            store,
+            clock,
+            TimeSpan.FromMilliseconds(20));
+
+        await policy.StartAsync();
+        await WaitUntilAsync(() => policy.ActiveMonitorId == ScreenA, TimeSpan.FromSeconds(5));
+        clock.Advance(TimeSpan.FromSeconds(31));
+        await WaitUntilAsync(() => gateway.Sets.Count == 1, TimeSpan.FromSeconds(5));
+
+        // Unplugging the dimmed screen must drop its gateway snapshot/override state (without a
+        // restore write to the gone device), otherwise a reconnect inherits the stale dim.
+        layout.SetPlacements(Left);
+        await WaitUntilAsync(() => gateway.Forgotten.Contains(ScreenB), TimeSpan.FromSeconds(5));
+        Check.True(policy.States.All(s => s.MonitorId != ScreenB),
+            "Removed monitor must leave the runtime state table.");
+    }
+
     private static async Task WaitUntilAsync(Func<bool> condition, TimeSpan timeout)
     {
         var deadline = DateTime.UtcNow + timeout;
@@ -550,6 +673,11 @@ internal static class AutoDimPolicyTests
 
         public Func<MonitorId, double, Task>? SetHandler { get; set; }
 
+        /// <summary>Optional clear behaviour; recorded in <see cref="Clears"/> before it runs.</summary>
+        public Func<MonitorId, Task>? ClearHandler { get; set; }
+
+        public List<MonitorId> Forgotten { get; } = new();
+
         public async Task SetBrightnessOverrideAsync(
             MonitorId monitorId,
             double percent,
@@ -569,6 +697,14 @@ internal static class AutoDimPolicyTests
             CancellationToken cancellationToken = default)
         {
             Clears.Add(monitorId);
+            return ClearHandler?.Invoke(monitorId) ?? Task.CompletedTask;
+        }
+
+        public Task ForgetMonitorAsync(
+            MonitorId monitorId,
+            CancellationToken cancellationToken = default)
+        {
+            Forgotten.Add(monitorId);
             return Task.CompletedTask;
         }
     }
@@ -583,9 +719,11 @@ internal static class AutoDimPolicyTests
 
     private sealed class StaticLayoutProvider : IMonitorLayoutProvider
     {
-        private readonly IReadOnlyList<MonitorPlacement> _placements;
+        private IReadOnlyList<MonitorPlacement> _placements;
 
         public StaticLayoutProvider(params MonitorPlacement[] placements) => _placements = placements;
+
+        public void SetPlacements(params MonitorPlacement[] placements) => _placements = placements;
 
         public ValueTask<IReadOnlyList<MonitorPlacement>> GetPlacementsAsync(
             CancellationToken cancellationToken = default)

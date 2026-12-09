@@ -19,9 +19,11 @@ namespace MonitorControl.App.Services;
 /// 协调器契约刻意冻结：没有任何候选时输出覆盖返回 <see cref="SettingWriteOutcome.NoCandidate"/>
 /// 且不写设备（手动写入不登记候选，也没有合成的“基线值”）。若用户只手动调过亮度而没有
 /// 任何自动候选，协调器路径变暗不了。本网关在 App 组合层补齐这条回退：变暗边缘先读回
-/// 当前设备原始亮度，协调器返回 <c>NoCandidate</c> 时存下该快照并以一次性手动 Percent
-/// 写入变暗；清除时若仍无候选，则按原始值手动恢复。快照仅用于撤销本网关自己造成的变暗，
-/// 候选一旦出现即丢弃快照、恢复权交回协调器。
+/// 当前设备原始亮度并存为快照，协调器返回 <c>NoCandidate</c> 时以一次性手动 Percent
+/// 写入变暗；清除时若仍无候选，则按原始值手动恢复。快照在变暗期间<strong>保留到清除为止</strong>
+/// （不论走哪条路径）：它既是重复 Set 的钳制基准，也是候选在变暗中消失时的恢复依据；只有
+/// 清除成功（协调器重放赢家或手动恢复完成）才丢弃。一切失败经网关抛
+/// <see cref="InvalidOperationException"/> 上报，策略侧再决定重试（清除）或记录（变暗）。
 ///
 /// 变暗钳制（运行时，逐屏）：实际写入值 = <c>min(保存的变暗值, 触发瞬间该屏当前亮度的百分比)</c>。
 /// 变暗边缘读回的设备值按最大值换算为当前百分比；快照保留到清除为止，重复 Set 以快照为基准
@@ -99,20 +101,31 @@ internal sealed class BrightnessOutputOverrideGateway : IBrightnessOutputOverrid
                 var manual = await _submitManual(monitorId, SettingValue.Percent(effectivePercent), cancellationToken).ConfigureAwait(false);
                 if (manual.Succeeded) return;
 
-                // 手动变暗失败：必须清掉协调器里已存的悬挂覆盖，否则下一次候选发布会被
-                // 这次失败的变暗悄悄劫持。清理尽力而为，最终错误以手动失败为准上报。
-                _restoreByMonitor.TryRemove(monitorId, out _);
-                await ClearDanglingOverrideAsync(monitorId).ConfigureAwait(false);
+                if (!hasSnapshot)
+                {
+                    // 手动变暗失败且此前没有成功变暗：必须清掉协调器里已存的悬挂覆盖，
+                    // 否则下一次候选发布会被这次失败的变暗悄悄劫持。清理尽力而为，
+                    // 最终错误以手动失败为准上报。
+                    _restoreByMonitor.TryRemove(monitorId, out _);
+                    await ClearDanglingOverrideAsync(monitorId).ConfigureAwait(false);
+                }
+
+                // 已有快照说明此前变暗成功且硬件仍停在变暗值：保留快照与已存覆盖，
+                // 后续清除才能凭快照恢复（或由协调器重放赢家）；删快照会让屏幕卡在变暗值。
                 throw new InvalidOperationException(string.IsNullOrWhiteSpace(manual.Message)
                     ? "自动变暗写入亮度失败。"
                     : manual.Message);
             }
 
             default:
-                // Failed（有候选但写入/读回失败）或 Masked：协调器同样已存覆盖，
-                // 失败后留着它会让下一次发布按错误变暗值输出，先清掉再上报。
-                _restoreByMonitor.TryRemove(monitorId, out _);
-                await ClearDanglingOverrideAsync(monitorId).ConfigureAwait(false);
+                // Failed（有候选但写入/读回失败）或 Masked：协调器同样已存覆盖。
+                // 无既有变暗时清掉悬挂覆盖防劫持；已有成功变暗时保留快照——硬件仍停在
+                // 旧变暗值，后续清除要么由协调器重放赢家，要么凭快照手动恢复。
+                if (!hasSnapshot)
+                {
+                    _restoreByMonitor.TryRemove(monitorId, out _);
+                    await ClearDanglingOverrideAsync(monitorId).ConfigureAwait(false);
+                }
                 throw new InvalidOperationException(string.IsNullOrWhiteSpace(result.Message)
                     ? "自动变暗写入亮度失败。"
                     : result.Message);
@@ -121,6 +134,12 @@ internal sealed class BrightnessOutputOverrideGateway : IBrightnessOutputOverrid
 
     public async Task ClearBrightnessOverrideAsync(MonitorId monitorId, CancellationToken cancellationToken = default)
     {
+        // 从未变暗过的屏没有快照、协调器里也没有本网关存的覆盖，清除为空操作：
+        // 不去碰协调器可避免对未变暗屏重放胜出亮度（覆盖用户此后的手动调整），
+        // 也让停止路径可以安全地对全部已跟踪屏调用清除——竞态窗口内状态已被
+        // 标记未变暗但快照尚存的屏就靠这条路径兜住（快照即"确实变暗过"的凭据）。
+        if (!_restoreByMonitor.ContainsKey(monitorId)) return;
+
         var result = await _clearOverride(monitorId, cancellationToken).ConfigureAwait(false);
         switch (result.Outcome)
         {
@@ -154,6 +173,24 @@ internal sealed class BrightnessOutputOverrideGateway : IBrightnessOutputOverrid
                 throw new InvalidOperationException(string.IsNullOrWhiteSpace(result.Message)
                     ? "自动变暗解除失败。"
                     : result.Message);
+        }
+    }
+
+    public async Task ForgetMonitorAsync(MonitorId monitorId, CancellationToken cancellationToken = default)
+    {
+        _restoreByMonitor.TryRemove(monitorId, out _);
+        try
+        {
+            // Clearing the coordinator override first removes the stale dim output; any
+            // winner-replay write the coordinator attempts goes to a disconnected device and
+            // comes back Failed (not thrown), which is fine — the point is the in-memory state.
+            // CancellationToken.None deliberately: a cancelled loop token (shutdown/disable
+            // stopping the policy) must not abort this in-memory cleanup halfway.
+            _ = await _clearOverride(monitorId, CancellationToken.None).ConfigureAwait(false);
+        }
+        catch (Exception)
+        {
+            // Best-effort: the monitor is gone, there is nothing left to restore to.
         }
     }
 

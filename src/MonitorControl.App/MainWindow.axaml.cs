@@ -20,7 +20,6 @@ using MonitorControl.App.Diagnostics;
 using MonitorControl.App.Localization;
 using MonitorControl.App.ViewModels;
 using MonitorControl.App.Services;
-using Avalonia.VisualTree;
 using ArcButton = TKCode.Arc.Button;
 using TKCode.Arc.DesignTokens;
 

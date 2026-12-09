@@ -22,9 +22,10 @@ namespace MonitorControl.Core.Abstractions;
 /// coordinator re-apply the currently winning candidate, which is why a dimmed screen recovers the
 /// newest curve/preset target instead of a value captured before dimming.
 ///
-/// There is deliberately no result type. A monitor that cannot be written (no brightness VCP, device
-/// busy, unplugged mid-write) is reported by the coordinator's existing error reporting and is not
-/// retried by the policy; see the failure boundaries in the plan.
+/// Failures surface as exceptions from the gateway call (the App implementation throws
+/// <see cref="InvalidOperationException"/> with the underlying reason). The policy converts them
+/// into its Error notification; a failed dim is not retried until the next state change, while a
+/// failed clear is retried on later ticks and again during shutdown.
 /// </summary>
 public interface IBrightnessOutputOverrideGateway
 {
@@ -36,4 +37,13 @@ public interface IBrightnessOutputOverrideGateway
     /// arbitration winner. Safe to call for a monitor that has no override.
     /// </summary>
     Task ClearBrightnessOverrideAsync(MonitorId monitorId, CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// Forgets a monitor that no longer exists: drops any captured restore snapshot and any
+    /// coordinator output override for it, without writing a restore value to the device.
+    /// Best-effort and idempotent; the device is gone, so failures are swallowed by the
+    /// implementation. Without this, a reconnected monitor would inherit the stale override
+    /// and snapshot from its previous session.
+    /// </summary>
+    Task ForgetMonitorAsync(MonitorId monitorId, CancellationToken cancellationToken = default);
 }

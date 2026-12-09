@@ -39,6 +39,7 @@ public sealed partial class ControlViewModel : ObservableObject
     private string _autoDimStatusDetail = "";
     private bool _autoDimToggling;
     private bool _autoDimFaulted;
+    private bool _autoDimLoadCompleted;
     private double _autoDimDimPercent = 25;
     private string _autoDimIdleTimeoutSecondsText = "30";
     private AsyncCommand? _toggleAutoDimCommand;
@@ -56,7 +57,7 @@ public sealed partial class ControlViewModel : ObservableObject
     /// Whether the switch may be used. Saving the preference is only offered when the whole runtime is
     /// connected, so the app never shows an "enabled" feature that cannot write anything.
     /// </summary>
-    public bool CanToggleAutoDim => _autoDimAvailability == AutoDimAvailability.Available && !_autoDimToggling && !_autoDimFaulted;
+    public bool CanToggleAutoDim => _autoDimAvailability == AutoDimAvailability.Available && !_autoDimToggling && !_autoDimFaulted && _autoDimLoadCompleted;
 
     /// <summary>Persisted <see cref="AutoDimSettings.Enabled"/>; the switch reads this one-way.</summary>
     public bool AutoDimEnabled => _autoDimSettings.Enabled;
@@ -70,10 +71,14 @@ public sealed partial class ControlViewModel : ObservableObject
     /// <summary>Whether any display currently carries a dim override; gates the shutdown restore.</summary>
     public bool HasActiveAutoDimOverrides => _autoDimPolicy?.States.Any(static state => state.IsDimmed) == true;
 
+    /// <summary>Whether the dim polling loop is running; a running loop always joins the shutdown path.</summary>
+    public bool HasRunningAutoDim => _autoDimPolicy?.IsRunning == true;
+
     /// <summary>
-    /// Set by the owning window: shows a modal message when an editor value exceeds its limit on
-    /// Apply (dim percent above 100, idle timeout above 24 h, or dim level above the current
-    /// brightness). Null in tests/headless hosts — the status line still reports the rejection.
+    /// Set by the owning window: shows a modal message when Apply rejects the timeout editors
+    /// (non-digit input, or a value above the 24 h maximum). The dim slider cannot exceed 100
+    /// and is clamped per-screen at runtime, so it has no popup. Null in tests/headless hosts —
+    /// the status line still reports the rejection.
     /// </summary>
     public Func<string, string, Task>? ShowAutoDimLimitDialogAsync { get; set; }
 
@@ -113,7 +118,7 @@ public sealed partial class ControlViewModel : ObservableObject
     /// Independent of <see cref="AutoDimEnabled"/> so values can be prepared before enabling.
     /// </summary>
     public bool CanEditAutoDimSettings =>
-        _autoDimAvailability == AutoDimAvailability.Available && _autoDimPolicy is not null && !_autoDimToggling && !_autoDimFaulted;
+        _autoDimAvailability == AutoDimAvailability.Available && _autoDimPolicy is not null && !_autoDimToggling && !_autoDimFaulted && _autoDimLoadCompleted;
 
     /// <summary>
     /// Whether the editors hold unsaved changes and Apply may run. Anything that differs from the
@@ -126,10 +131,15 @@ public sealed partial class ControlViewModel : ObservableObject
     {
         get
         {
-            if (_autoDimDimPercent != _autoDimSettings.DimBrightnessPercent) return true;
+            // Slider values are continuous doubles; an epsilon keeps "dragged back to the saved
+            // value" from staying dirty over floating-point dust.
+            if (Math.Abs(_autoDimDimPercent - _autoDimSettings.DimBrightnessPercent) > 0.001) return true;
 
+            // Numeric comparison (not text form): a mirrored fractional-second value from an
+            // older/hand-edited file parses equal to the saved value and is not dirty, while
+            // anything unparseable (including non-digit text) counts as dirty so Apply stays
+            // reachable and can reject it with the digits-only popup.
             var text = _autoDimIdleTimeoutSecondsText.Trim();
-            if (!IsDigitsOnly(text)) return true;
             return !double.TryParse(text, NumberStyles.Float, CultureInfo.InvariantCulture, out var seconds)
                 || seconds != _autoDimSettings.IdleTimeout.TotalSeconds;
         }
@@ -189,6 +199,7 @@ public sealed partial class ControlViewModel : ObservableObject
         }
         finally
         {
+            _autoDimLoadCompleted = true;
             OnPropertyChanged(nameof(AutoDimEnabled));
             OnPropertyChanged(nameof(AutoDimStatus));
             OnPropertyChanged(nameof(HasAutoDimStatus));
@@ -240,9 +251,11 @@ public sealed partial class ControlViewModel : ObservableObject
         }
         finally
         {
+            _autoDimLoadCompleted = true;
             // The load completes after the first render, so the bound status line has to be re-read.
             OnPropertyChanged(nameof(AutoDimStatus));
             OnPropertyChanged(nameof(HasAutoDimStatus));
+            RaiseAutoDimCommands();
         }
     }
 
@@ -289,6 +302,9 @@ public sealed partial class ControlViewModel : ObservableObject
         {
             _autoDimToggling = false;
             RaiseAutoDimCommands();
+            // Force the OneWay switch to re-read the source: on failure _autoDimSettings never
+            // changed, so without this the visual check state would stay wherever the user left it.
+            OnPropertyChanged(nameof(AutoDimEnabled));
             OnPropertyChanged(nameof(AutoDimStatus));
             OnPropertyChanged(nameof(HasAutoDimStatus));
         }
@@ -332,12 +348,6 @@ public sealed partial class ControlViewModel : ObservableObject
             await ShowAutoDimLimitAsync(
                 "Settings.AutoDimIdleTimeoutExceeds",
                 maxTimeoutSeconds.ToString("0.##", CultureInfo.InvariantCulture)).ConfigureAwait(true);
-            return;
-        }
-
-        if (timeoutSeconds < 0)
-        {
-            SetAutoDimRangeStatus("Settings.AutoDimIdleTimeoutRange");
             return;
         }
 
@@ -389,6 +399,7 @@ public sealed partial class ControlViewModel : ObservableObject
     {
         ToggleAutoDimCommand.RaiseCanExecuteChanged();
         ApplyAutoDimSettingsCommand.RaiseCanExecuteChanged();
+        OnPropertyChanged(nameof(CanToggleAutoDim));
         OnPropertyChanged(nameof(CanEditAutoDimSettings));
         OnPropertyChanged(nameof(CanApplyAutoDimSettings));
     }
@@ -419,13 +430,12 @@ public sealed partial class ControlViewModel : ObservableObject
 
     private static bool TryParseEditorFinite(string? text, out double value)
     {
-        // Current culture first (users type decimal commas where that is customary), invariant as
-        // fallback for files/values formatted invariantly. NaN/Infinity parse successfully in .NET,
-        // so finiteness is checked explicitly — the same trap AutoDimSettings.Validate guards.
+        // Callers pass digits-only text (checked before), so an invariant parse is sufficient and
+        // culture fallbacks would be dead code. Finiteness is still verified explicitly — NaN and
+        // Infinity parse successfully in .NET, the same trap AutoDimSettings.Validate guards.
         // Range checks live in the caller so exceeding a maximum can be reported differently
-        // (popup) from a plain unparseable or below-minimum value (status line).
-        if (double.TryParse(text, NumberStyles.Float, CultureInfo.CurrentCulture, out value) ||
-            double.TryParse(text, NumberStyles.Float, CultureInfo.InvariantCulture, out value))
+        // (popup) from a plain unparseable value (status line).
+        if (double.TryParse(text, NumberStyles.Float, CultureInfo.InvariantCulture, out value))
         {
             return double.IsFinite(value);
         }

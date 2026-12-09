@@ -727,7 +727,7 @@
                         </StackPanel>
                     </Border>
                     <!-- 全局自动变暗：外层两列（左侧标题 + 紧跟其右的问号图标、右侧开关）；
-                         完整功能说明只在悬停/聚焦图标时出现在悬浮窗里，卡片内只保留状态行。 -->
+                         完整功能说明只在悬停/聚焦图标时出现在悬浮窗里，卡片内不再常驻状态文字。 -->
                     <Border Background="{arc:ArcDesignTokenResource Surface}" BorderBrush="{arc:ArcDesignTokenResource BorderSubtle}" BorderThickness="1" CornerRadius="{arc:ArcDesignTokenResource RadiusPanel}" Padding="22">
                         <StackPanel Spacing="8">
                             <Grid ColumnDefinitions="*,Auto" ColumnSpacing="12">
@@ -742,8 +742,6 @@
                                             Command="{Binding ToggleAutoDimCommand}" IsEnabled="{Binding CanToggleAutoDim}" VerticalAlignment="Center"
                                             AutomationProperties.Name="{loc:Loc 'Settings.AutoDim'}" />
                             </Grid>
-                            <TextBlock Text="{Binding AutoDimStatus}" Foreground="{arc:ArcDesignTokenResource TextSecondary}" TextWrapping="Wrap"
-                                       IsVisible="{Binding HasAutoDimStatus}" />
                             <Grid ColumnDefinitions="*,220" ColumnSpacing="12" RowDefinitions="Auto,Auto" RowSpacing="8"
                                   IsEnabled="{Binding CanEditAutoDimSettings}">
                                 <TextBlock Grid.Row="0" Grid.Column="0" Text="{loc:Loc 'Settings.AutoDimDimPercent'}" VerticalAlignment="Center" />

@@ -13,9 +13,10 @@ namespace MonitorControl.Core.Services;
 ///
 /// Every hardware write goes through <see cref="IBrightnessOutputOverrideGateway"/>, which the host
 /// implements on top of the setting-source arbitration coordinator. The service therefore never
-/// bypasses source arbitration, never keeps a second device lock, and never writes a captured
-/// brightness value: clearing an override is what makes the coordinator apply the candidate that is
-/// winning at that moment.
+/// bypasses source arbitration and never keeps a second device lock. The restore value is decided
+/// by the gateway (coordinator replay when a candidate exists, captured raw value only in its
+/// no-candidate fallback): clearing an override is what makes the coordinator apply the candidate
+/// that is winning at that moment.
 ///
 /// The loop is deliberately forgiving. A monitor that cannot be written is reported once through
 /// <see cref="Error"/> and left alone until its state changes again, so a screen without a
@@ -46,6 +47,17 @@ public sealed class AutoDimPolicyService : IAsyncDisposable
     private readonly TimeProvider _timeProvider;
     private readonly TimeSpan _pollInterval;
     private readonly AutoDimMonitorStateTable _states = new();
+
+    /// <summary>Monitors whose latest clear already raised an Error; later retries stay silent.</summary>
+    private readonly HashSet<MonitorId> _pendingClearReported = new();
+
+    /// <summary>Minimum spacing between clear retries for one monitor; a permanently failing
+    /// device must not consume every poll (each attempt holds the apply gate for ~1s of retries).</summary>
+    private static readonly TimeSpan ClearRetryBackoff = TimeSpan.FromSeconds(5);
+
+    // Only the polling loop touches this dictionary (tick scan + apply), and it is cleared in
+    // StopCoreAsync only after the loop task has exited, so no synchronization is needed.
+    private readonly Dictionary<MonitorId, DateTimeOffset> _lastClearAttemptUtc = new();
 
     /// <summary>Serializes one whole settings update; always taken before <see cref="_applyGate"/>.</summary>
     private readonly SemaphoreSlim _settingsGate = new(1, 1);
@@ -177,7 +189,16 @@ public sealed class AutoDimPolicyService : IAsyncDisposable
 
             if (!settings.Enabled)
             {
-                await StopCoreAsync(cancellationToken).ConfigureAwait(false);
+                try
+                {
+                    await StopCoreAsync(cancellationToken).ConfigureAwait(false);
+                }
+                catch (Exception exception)
+                {
+                    // The disable itself is already persisted and adopted; a failed override
+                    // clear is reported, not turned into a false "not saved" for the caller.
+                    Error?.Invoke(this, new AutoDimPolicyErrorEventArgs(null, exception.Message));
+                }
                 return;
             }
 
@@ -282,14 +303,25 @@ public sealed class AutoDimPolicyService : IAsyncDisposable
         loopCts?.Dispose();
 
         await _applyGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        var failures = new List<string>();
         try
         {
             foreach (var state in _states.States)
             {
-                await WriteAsync(
-                    state.MonitorId,
-                    () => _gateway.ClearBrightnessOverrideAsync(state.MonitorId, CancellationToken.None))
-                    .ConfigureAwait(false);
+                // Clear every tracked screen. Never-dimmed ones are a no-op in the gateway
+                // (no snapshot, coordinator untouched, so no winner replay at exit), while a
+                // screen caught in the stop race — state already marked not-dimmed but its
+                // clear not yet applied — still carries its snapshot and gets restored here.
+                try
+                {
+                    await _gateway.ClearBrightnessOverrideAsync(state.MonitorId, CancellationToken.None)
+                        .ConfigureAwait(false);
+                }
+                catch (Exception exception)
+                {
+                    // Keep trying the remaining monitors; the failure is reported once, aggregated.
+                    failures.Add($"{state.MonitorId.Value}: {exception.Message}");
+                }
             }
         }
         finally
@@ -297,6 +329,16 @@ public sealed class AutoDimPolicyService : IAsyncDisposable
             _applyGate.Release();
         }
 
+        if (failures.Count > 0)
+        {
+            // Do not reset: the dimmed states stay visible so the caller (e.g. the shutdown path)
+            // can retry instead of exiting on a false success with screens left dimmed.
+            throw new InvalidOperationException(
+                $"Failed to clear auto-dim overrides for: {string.Join(", ", failures)}");
+        }
+
+        _pendingClearReported.Clear();
+        _lastClearAttemptUtc.Clear();
         _states.Reset();
     }
 
@@ -349,6 +391,19 @@ public sealed class AutoDimPolicyService : IAsyncDisposable
         transitions.AddRange(_states.Reconcile(placements, now));
         transitions.AddRange(_states.Observe(pointerMonitorId, now, settings.IdleTimeout));
 
+        // Retry clears whose write failed on an earlier tick: the table rolled the monitor back
+        // to dimmed while the pointer is on it, which is exactly this inconsistent state.
+        foreach (var state in _states.States)
+        {
+            if (!state.IsActive || !state.IsDimmed) continue;
+            if (_lastClearAttemptUtc.TryGetValue(state.MonitorId, out var lastAttempt)
+                && now - lastAttempt < ClearRetryBackoff)
+            {
+                continue;
+            }
+            transitions.Add(new AutoDimTransition(state.MonitorId, AutoDimTransitionKind.BecameActive));
+        }
+
         if (transitions.Count == 0) return;
         await ApplyAsync(transitions, cancellationToken).ConfigureAwait(false);
     }
@@ -360,6 +415,20 @@ public sealed class AutoDimPolicyService : IAsyncDisposable
         await _applyGate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
+            // Removed monitors are forgotten unconditionally, before the enabled check: a
+            // disable landing between tick and apply must not strand gateway snapshot/override
+            // state for a screen that no longer exists.
+            foreach (var transition in transitions)
+            {
+                if (transition.Kind != AutoDimTransitionKind.Removed) continue;
+                _pendingClearReported.Remove(transition.MonitorId);
+                _lastClearAttemptUtc.Remove(transition.MonitorId);
+                await WriteAsync(
+                    transition.MonitorId,
+                    () => _gateway.ForgetMonitorAsync(transition.MonitorId, cancellationToken))
+                    .ConfigureAwait(false);
+            }
+
             // Read the preferences once the gate is held, so a settings change that is waiting for the
             // same gate is applied by its own pass instead of being half-applied here.
             var settings = _settings;
@@ -371,11 +440,31 @@ public sealed class AutoDimPolicyService : IAsyncDisposable
                 switch (transition.Kind)
                 {
                     case AutoDimTransitionKind.BecameActive:
-                        await WriteAsync(
+                    {
+                        var reportError = !_pendingClearReported.Contains(transition.MonitorId);
+                        _lastClearAttemptUtc[transition.MonitorId] = _timeProvider.GetUtcNow();
+                        var cleared = await WriteAsync(
                             transition.MonitorId,
                             () => _gateway.ClearBrightnessOverrideAsync(
                                 transition.MonitorId,
-                                cancellationToken)).ConfigureAwait(false);
+                                cancellationToken),
+                            reportError).ConfigureAwait(false);
+                        if (cleared)
+                        {
+                            _pendingClearReported.Remove(transition.MonitorId);
+                            _lastClearAttemptUtc.Remove(transition.MonitorId);
+                            _states.MarkNotDimmed(transition.MonitorId);
+                        }
+                        else
+                        {
+                            _pendingClearReported.Add(transition.MonitorId);
+                            _states.RestoreDimmed(transition.MonitorId);
+                        }
+                        break;
+                    }
+
+                    case AutoDimTransitionKind.Removed:
+                        // Handled in the pre-pass above, before the enabled check.
                         break;
 
                     case AutoDimTransitionKind.IdleTimeoutReached:
@@ -396,22 +485,30 @@ public sealed class AutoDimPolicyService : IAsyncDisposable
     }
 
     /// <summary>
-    /// Runs one write, converting a failure into an <see cref="Error"/> notification. The state table
-    /// has already recorded the transition, so a failed monitor is not retried on the next tick.
+    /// Runs one write, converting a failure into an <see cref="Error"/> notification, and reports
+    /// success so the caller can roll a failed clear back (the tick retry then re-attempts it,
+    /// with <paramref name="reportError"/> keeping repeat attempts from spamming the event).
+    /// Dim writes stay edge-triggered: a failed dim is not retried until the next state change.
     /// </summary>
-    private async Task WriteAsync(MonitorId monitorId, Func<Task> write)
+    private async Task<bool> WriteAsync(MonitorId monitorId, Func<Task> write, bool reportError = true)
     {
         try
         {
             await write().ConfigureAwait(false);
+            return true;
         }
         catch (OperationCanceledException)
         {
             // The loop token fired: shutdown is already clearing overrides.
+            return false;
         }
         catch (Exception exception)
         {
-            Error?.Invoke(this, new AutoDimPolicyErrorEventArgs(monitorId, exception.Message));
+            if (reportError)
+            {
+                Error?.Invoke(this, new AutoDimPolicyErrorEventArgs(monitorId, exception.Message));
+            }
+            return false;
         }
     }
 }

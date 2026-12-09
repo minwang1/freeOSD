@@ -165,7 +165,10 @@ public sealed class AutoDimMonitorStateTable
             {
                 if (_activeMonitorId is { } previous && _states.TryGetValue(previous, out var previousState))
                 {
-                    _states[previous] = previousState with { IsActive = false, LeftAt = now, IsDimmed = false };
+                    // Preserve IsDimmed: a still-dimmed screen whose pointer just left (e.g. its
+                    // earlier clear failed and was rolled back) is legitimately dimmed while
+                    // inactive; dropping the flag would lose track of the pending restore.
+                    _states[previous] = previousState with { IsActive = false, LeftAt = now };
                     transitions.Add(new AutoDimTransition(previous, AutoDimTransitionKind.BecameInactive));
                 }
 
@@ -194,6 +197,37 @@ public sealed class AutoDimMonitorStateTable
             }
 
             return transitions;
+        }
+    }
+    /// <summary>
+    /// Marks a monitor dimmed again after its clear write failed. The pointer is on this screen
+    /// (active) while the hardware still shows the dim level, so the next tick's retry scan in the
+    /// policy re-emits the clear; without the rollback the failure would be forgotten immediately.
+    /// </summary>
+    public void RestoreDimmed(MonitorId monitorId)
+    {
+        lock (_gate)
+        {
+            if (_states.TryGetValue(monitorId, out var state))
+            {
+                _states[monitorId] = state with { IsDimmed = true };
+            }
+        }
+    }
+
+    /// <summary>
+    /// Marks a monitor not dimmed after a (possibly retried) clear write succeeded. Ordinary
+    /// clears are already unmarked by <see cref="Observe"/> before the write, so this is a no-op
+    /// there; after a rollback it is what ends the retry loop.
+    /// </summary>
+    public void MarkNotDimmed(MonitorId monitorId)
+    {
+        lock (_gate)
+        {
+            if (_states.TryGetValue(monitorId, out var state))
+            {
+                _states[monitorId] = state with { IsDimmed = false };
+            }
         }
     }
 }

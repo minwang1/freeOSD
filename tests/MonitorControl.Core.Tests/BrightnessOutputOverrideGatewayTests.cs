@@ -229,4 +229,58 @@ internal static class BrightnessOutputOverrideGatewayTests
         Check.Equal(1, harness.ManualWrites.Count);
         RawIs(harness.ManualWrites[0], 80);
     }
+    public static async Task FailedReapplyRetainsSnapshotFromEarlierDim()
+    {
+        var harness = new Harness();
+        // 首次变暗走无候选手动路径并存快照；改变暗值触发的重复写入瞬态失败时，
+        // 不得删快照/清覆盖——硬件仍停在首次变暗值，后续清除必须能凭快照恢复。
+        harness.Captures.Enqueue(new VcpValue(0x10, 80, 100));
+        harness.SetResults.Enqueue(None());
+        harness.ManualResults.Enqueue(Applied());
+        harness.SetResults.Enqueue(Failed());
+        harness.ClearResults.Enqueue(None());
+        harness.ManualResults.Enqueue(Applied());
+        var gateway = harness.Gateway;
+
+        await gateway.SetBrightnessOverrideAsync(MonitorA, 25);
+        await Check.ThrowsAsync<InvalidOperationException>(
+            () => gateway.SetBrightnessOverrideAsync(MonitorA, 40));
+        Check.Equal(0, harness.ClearCount);
+
+        await gateway.ClearBrightnessOverrideAsync(MonitorA);
+        Check.Equal(2, harness.ManualWrites.Count);
+        RawIs(harness.ManualWrites[1], 80);
+    }
+    public static async Task ForgetMonitorDropsSnapshotWithoutRestoreWrite()
+    {
+        var harness = new Harness();
+        // 先无候选变暗成功（存快照），再模拟拔屏：Forget 应丢弃快照并清协调器覆盖，
+        // 但绝不向已不存在的设备写恢复亮度；之后同 id 的 Clear 也不应再恢复旧快照。
+        harness.Captures.Enqueue(new VcpValue(0x10, 80, 100));
+        harness.SetResults.Enqueue(None());
+        harness.ManualResults.Enqueue(Applied());
+        harness.ClearResults.Enqueue(Applied());
+        harness.ClearResults.Enqueue(None());
+        var gateway = harness.Gateway;
+
+        await gateway.SetBrightnessOverrideAsync(MonitorA, 25);
+        await gateway.ForgetMonitorAsync(MonitorA);
+        Check.Equal(1, harness.ClearCount);
+        Check.Equal(1, harness.ManualWrites.Count);
+
+        await gateway.ClearBrightnessOverrideAsync(MonitorA);
+        Check.Equal(1, harness.ManualWrites.Count);
+    }
+    public static async Task ClearWithoutSnapshotDoesNotTouchCoordinator()
+    {
+        var harness = new Harness();
+        // 从未变暗的屏：网关没有快照，Clear 应为空操作（ClearResults 故意留空，
+        // 若误调协调器委托会抛队空异常；ClearCount 计数同样应为 0）。
+        var gateway = harness.Gateway;
+
+        await gateway.ClearBrightnessOverrideAsync(MonitorA);
+
+        Check.Equal(0, harness.ClearCount);
+        Check.Equal(0, harness.ManualWrites.Count);
+    }
 }

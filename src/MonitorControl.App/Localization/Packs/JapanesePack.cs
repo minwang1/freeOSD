@@ -64,7 +64,6 @@ internal static class JapanesePack
             ["Settings.AutoDimIdleTimeout"] = "アイドルタイムアウト（秒）",
             ["Settings.AutoDimApply"] = "適用",
             ["Settings.AutoDimSettingsSaved"] = "自動調光設定を保存しました。",
-            ["Settings.AutoDimDimPercentRange"] = "減光後の明るさは 0 から 100 の間の数値で指定してください。",
             ["Settings.AutoDimIdleTimeoutRange"] = "アイドルタイムアウトは 0 から 86400 秒の間の数値で指定してください。",
             ["Settings.AutoDimTimeoutDigitsOnly"] = "アイドルタイムアウトに入力できるのは数字のみです。クリアして 0〜86400 秒の整数を入力してください。",
             ["Settings.AutoDimLimitTitle"] = "上限を超えています",

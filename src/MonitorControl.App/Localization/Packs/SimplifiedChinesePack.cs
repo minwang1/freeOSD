@@ -51,7 +51,6 @@ internal static class SimplifiedChinesePack
         ["Settings.AutoDimIdleTimeout"] = "空闲超时（秒）",
         ["Settings.AutoDimApply"] = "应用",
         ["Settings.AutoDimSettingsSaved"] = "自动变暗设置已保存。",
-        ["Settings.AutoDimDimPercentRange"] = "变暗亮度必须是 0 到 100 之间的数值。",
         ["Settings.AutoDimIdleTimeoutRange"] = "空闲超时必须是 0 到 86400 秒之间的数值。",
         ["Settings.AutoDimTimeoutDigitsOnly"] = "超时只允许输入数字。请清空后重新输入 0–86400 之间的整数秒数。",
         ["Settings.AutoDimLimitTitle"] = "设置超出上限",

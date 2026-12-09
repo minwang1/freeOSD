@@ -64,7 +64,6 @@ internal static class SpanishPack
             ["Settings.AutoDimIdleTimeout"] = "Tiempo de inactividad (segundos)",
             ["Settings.AutoDimApply"] = "Aplicar",
             ["Settings.AutoDimSettingsSaved"] = "Configuración de atenuación automática guardada.",
-            ["Settings.AutoDimDimPercentRange"] = "El brillo de atenuación debe ser un número entre 0 y 100.",
             ["Settings.AutoDimIdleTimeoutRange"] = "El tiempo de inactividad debe ser un número entre 0 y 86400 segundos.",
             ["Settings.AutoDimTimeoutDigitsOnly"] = "El tiempo de inactividad solo admite dígitos. Borra el campo e ingresa un número entero de segundos entre 0 y 86400.",
             ["Settings.AutoDimLimitTitle"] = "Se superó el límite",

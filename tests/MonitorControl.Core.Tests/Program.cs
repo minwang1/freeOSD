@@ -140,7 +140,13 @@ internal static class Program
             (nameof(BrightnessOutputOverrideGatewayTests.DimAboveCurrentIsClampedOnCandidatePath), BrightnessOutputOverrideGatewayTests.DimAboveCurrentIsClampedOnCandidatePath),
             (nameof(BrightnessOutputOverrideGatewayTests.DimAboveCurrentIsClampedOnNoCandidatePath), BrightnessOutputOverrideGatewayTests.DimAboveCurrentIsClampedOnNoCandidatePath),
             (nameof(BrightnessOutputOverrideGatewayTests.RepeatSetOnCandidatePathUsesSnapshotBasis), BrightnessOutputOverrideGatewayTests.RepeatSetOnCandidatePathUsesSnapshotBasis),
-            (nameof(BrightnessOutputOverrideGatewayTests.CandidateVanishingMidDimRestoresSnapshotOnClear), BrightnessOutputOverrideGatewayTests.CandidateVanishingMidDimRestoresSnapshotOnClear)
+            (nameof(BrightnessOutputOverrideGatewayTests.CandidateVanishingMidDimRestoresSnapshotOnClear), BrightnessOutputOverrideGatewayTests.CandidateVanishingMidDimRestoresSnapshotOnClear),
+            (nameof(BrightnessOutputOverrideGatewayTests.FailedReapplyRetainsSnapshotFromEarlierDim), BrightnessOutputOverrideGatewayTests.FailedReapplyRetainsSnapshotFromEarlierDim),
+            (nameof(AutoDimPolicyTests.FailedClearIsRetriedOnLaterTicks), AutoDimPolicyTests.FailedClearIsRetriedOnLaterTicks),
+            (nameof(AutoDimPolicyTests.StopThrowsWhenClearFailsAndRetryThenSucceeds), AutoDimPolicyTests.StopThrowsWhenClearFailsAndRetryThenSucceeds),
+            (nameof(AutoDimPolicyTests.RemovedMonitorIsForgottenByGateway), AutoDimPolicyTests.RemovedMonitorIsForgottenByGateway),
+            (nameof(BrightnessOutputOverrideGatewayTests.ForgetMonitorDropsSnapshotWithoutRestoreWrite), BrightnessOutputOverrideGatewayTests.ForgetMonitorDropsSnapshotWithoutRestoreWrite),
+            (nameof(BrightnessOutputOverrideGatewayTests.ClearWithoutSnapshotDoesNotTouchCoordinator), BrightnessOutputOverrideGatewayTests.ClearWithoutSnapshotDoesNotTouchCoordinator)
         };
 
         var failures = 0;
