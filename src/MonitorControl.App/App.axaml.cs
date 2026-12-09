@@ -16,6 +16,7 @@ using MonitorControl.App.ViewModels;
 using MonitorControl.Core.Abstractions;
 using MonitorControl.Core.Models;
 using MonitorControl.Core.Services;
+using MonitorControl.Core.Settings;
 using MonitorControl.Platform.Windows;
 using TKCode.Arc;
 
@@ -82,7 +83,8 @@ public partial class App : Application
                 var displaySettingsBackend = new WindowsDisplaySettingsBackend();
                 _refreshRateTrialCoordinator = new RefreshRateTrialCoordinator(displaySettingsBackend);
                 desktop.ShutdownRequested += OnShutdownRequested;
-                desktop.MainWindow = _mainWindow = new MainWindow(new ControlViewModel(
+                var autoDimStore = new AutoDimSettingsStore();
+                var viewModel = new ControlViewModel(
                     retryingMonitorBackend,
                     displaySettingsBackend,
                     _refreshRateTrialCoordinator,
@@ -93,18 +95,30 @@ public partial class App : Application
                     // The DXVA2 backend already enumerates the GDI desktop rectangles, so it is
                     // also the layout source for the picker numbers and the identify overlay.
                     layoutProvider: monitorBackend,
-                    autoDimSettingsStore: new AutoDimSettingsStore(),
-                    // WindowsPointerMonitor (pointer + cached layout) and the store are ready, but no
-                    // IBrightnessOutputOverrideGateway/arbitration coordinator exists yet, so the dim
-                    // runtime cannot be started. The switch stays gated instead of claiming it works.
-                    autoDimAvailability: AutoDimAvailability.RuntimeNotConnected), _appearanceMode, _accentColor, _language);
+                    autoDimSettingsStore: autoDimStore,
+                    autoDimAvailability: AutoDimAvailability.Available);
+                // Auto-dim runtime: one pointer monitor instance serves both the policy's pointer
+                // reads and its (2 s cached, single-flight) layout reads, so the 250 ms poll never
+                // re-enumerates the desktop. The gateway is the policy's only write path and maps
+                // onto the arbitration coordinator's output override for (monitor, Vcp 0x10).
+                var pointerMonitor = new WindowsPointerMonitor(monitorBackend);
+                var gateway = new BrightnessOutputOverrideGateway(
+                    (id, percent, ct) => viewModel.SetOutputOverrideAsync(
+                        new SettingKey(id, SettingId.Vcp(0x10)), OutputOverride.BrightnessPercent(percent), ct),
+                    (id, ct) => viewModel.ClearOutputOverrideAsync(new SettingKey(id, SettingId.Vcp(0x10)), ct),
+                    (id, value, ct) => viewModel.SubmitManualSettingAsync(id, SettingId.Vcp(0x10), value, ct),
+                    (id, ct) => viewModel.CaptureVcpRawAsync(id, 0x10, ct));
+                viewModel.AttachAutoDimPolicy(new AutoDimPolicyService(gateway, pointerMonitor, pointerMonitor, autoDimStore));
+                desktop.MainWindow = _mainWindow = new MainWindow(viewModel, _appearanceMode, _accentColor, _language);
             }
             else
             {
-                desktop.MainWindow = _mainWindow = new MainWindow(new ControlViewModel(
+                var viewModel = new ControlViewModel(
                     new UnsupportedPlatformMonitorBackend(),
                     autoDimSettingsStore: new AutoDimSettingsStore(),
-                    autoDimAvailability: AutoDimAvailability.UnavailablePlatform), _appearanceMode, _accentColor, _language);
+                    autoDimAvailability: AutoDimAvailability.UnavailablePlatform);
+                _ = viewModel.LoadAutoDimAsync();
+                desktop.MainWindow = _mainWindow = new MainWindow(viewModel, _appearanceMode, _accentColor, _language);
             }
 
             InitializeTrayIcon();
@@ -262,7 +276,8 @@ public partial class App : Application
         var hasActiveTrials = activeTrials?.Any() == true;
         var viewModel = _mainWindow?.DataContext as ControlViewModel;
         var hasPendingPreview = viewModel?.HasPendingRgbPreview == true;
-        if (!hasActiveTrials && !hasPendingPreview)
+        var hasDimmedDisplays = viewModel?.HasActiveAutoDimOverrides == true;
+        if (!hasActiveTrials && !hasPendingPreview && !hasDimmedDisplays)
         {
             return;
         }
@@ -276,6 +291,13 @@ public partial class App : Application
 
         try
         {
+            // Dimmed displays must be restored before exit: after process death there is no
+            // in-memory override left to undo, and the hardware would stay dimmed.
+            if (hasDimmedDisplays && viewModel is not null && !await viewModel.StopAutoDimBeforeExitAsync())
+            {
+                return;
+            }
+
             if (hasPendingPreview && viewModel is not null && !await viewModel.RestoreRgbPreviewBeforeExitAsync())
             {
                 return;

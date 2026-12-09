@@ -37,37 +37,32 @@ internal static class AutoDimPolicyTests
     {
         var defaults = AutoDimSettings.Default;
         Check.Equal(false, defaults.Enabled);
-        Check.Equal(80.0, defaults.ActiveBrightnessPercent, 0.0001);
         Check.Equal(25.0, defaults.DimBrightnessPercent, 0.0001);
         Check.Equal(TimeSpan.FromSeconds(30), defaults.IdleTimeout);
 
         defaults.Validate();
 
         Check.Throws<ArgumentOutOfRangeException>(
-            () => new AutoDimSettings(true, 101, 25, TimeSpan.FromSeconds(30)).Validate());
+            () => new AutoDimSettings(true, 101, TimeSpan.FromSeconds(30)).Validate());
         Check.Throws<ArgumentOutOfRangeException>(
-            () => new AutoDimSettings(true, 80, -1, TimeSpan.FromSeconds(30)).Validate());
+            () => new AutoDimSettings(true, -1, TimeSpan.FromSeconds(30)).Validate());
         Check.Throws<ArgumentOutOfRangeException>(
-            () => new AutoDimSettings(true, 80, 25, TimeSpan.FromSeconds(-1)).Validate());
+            () => new AutoDimSettings(true, 25, TimeSpan.FromSeconds(-1)).Validate());
         Check.Throws<ArgumentOutOfRangeException>(
-            () => new AutoDimSettings(true, 80, 25, AutoDimSettings.MaximumIdleTimeout + TimeSpan.FromSeconds(1))
+            () => new AutoDimSettings(true, 25, AutoDimSettings.MaximumIdleTimeout + TimeSpan.FromSeconds(1))
                 .Validate());
 
         // NaN compares false against every bound, so a range check alone would let it through and hand a
         // non-numeric value to a hardware write.
         Check.Throws<ArgumentOutOfRangeException>(
-            () => new AutoDimSettings(true, double.NaN, 25, TimeSpan.FromSeconds(30)).Validate());
-        Check.Throws<ArgumentOutOfRangeException>(
-            () => new AutoDimSettings(true, 80, double.NaN, TimeSpan.FromSeconds(30)).Validate());
+            () => new AutoDimSettings(true, double.NaN, TimeSpan.FromSeconds(30)).Validate());
 
         // Infinities are not percentages either.
         Check.Throws<ArgumentOutOfRangeException>(
-            () => new AutoDimSettings(true, double.PositiveInfinity, 25, TimeSpan.FromSeconds(30)).Validate());
-        Check.Throws<ArgumentOutOfRangeException>(
-            () => new AutoDimSettings(true, 80, double.NegativeInfinity, TimeSpan.FromSeconds(30)).Validate());
+            () => new AutoDimSettings(true, double.NegativeInfinity, TimeSpan.FromSeconds(30)).Validate());
 
         // The accepted edges must stay accepted: a user asking for a fully dark screen is legitimate.
-        new AutoDimSettings(true, 0, 100, TimeSpan.Zero).Validate();
+        new AutoDimSettings(true, 100, TimeSpan.Zero).Validate();
     }
 
     public static void LayoutMapUsesHalfOpenRectangles()
@@ -186,7 +181,7 @@ internal static class AutoDimPolicyTests
         var pointer = new MutablePointerMonitor { Current = ScreenA };
         var store = new MutableSettingsStore
         {
-            Settings = new AutoDimSettings(true, 80, 25, TimeSpan.FromSeconds(30)),
+            Settings = new AutoDimSettings(true, 25, TimeSpan.FromSeconds(30)),
         };
 
         await using var policy = new AutoDimPolicyService(
@@ -199,6 +194,9 @@ internal static class AutoDimPolicyTests
 
         await policy.StartAsync();
         Check.Equal(true, policy.IsRunning);
+        // The first tick runs on the loop thread: wait for it to observe the pointer instead of
+        // racing it (the immediate assertion was flaky — ActiveMonitorId is still unset until then).
+        await WaitUntilAsync(() => policy.ActiveMonitorId == ScreenA, TimeSpan.FromSeconds(5));
         Check.Equal(ScreenA, policy.ActiveMonitorId);
 
         await WaitUntilAsync(() => gateway.Clears.Count == 1, TimeSpan.FromSeconds(5));
@@ -224,7 +222,7 @@ internal static class AutoDimPolicyTests
         var gateway = new RecordingGateway();
         var store = new MutableSettingsStore
         {
-            Settings = new AutoDimSettings(true, 80, 25, TimeSpan.FromSeconds(30)),
+            Settings = new AutoDimSettings(true, 25, TimeSpan.FromSeconds(30)),
         };
 
         await using var policy = new AutoDimPolicyService(
@@ -264,7 +262,7 @@ internal static class AutoDimPolicyTests
         Check.Equal(0, gateway.Sets.Count);
 
         // Enabling through the settings path starts the loop and persists the preferences.
-        await policy.SetSettingsAsync(new AutoDimSettings(true, 90, 20, TimeSpan.FromSeconds(30)));
+        await policy.SetSettingsAsync(new AutoDimSettings(true, 20, TimeSpan.FromSeconds(30)));
         Check.Equal(true, policy.IsRunning);
         Check.Equal(true, store.Settings.Enabled);
         Check.Equal(20.0, store.Settings.DimBrightnessPercent, 0.0001);
@@ -290,7 +288,7 @@ internal static class AutoDimPolicyTests
         };
         var store = new MutableSettingsStore
         {
-            Settings = new AutoDimSettings(true, 80, 25, TimeSpan.FromSeconds(30)),
+            Settings = new AutoDimSettings(true, 25, TimeSpan.FromSeconds(30)),
         };
 
         var errors = new List<AutoDimPolicyErrorEventArgs>();
@@ -304,6 +302,11 @@ internal static class AutoDimPolicyTests
         policy.Error += (_, args) => errors.Add(args);
 
         await policy.StartAsync();
+        // Wait for the first tick to seed the idle timers (pointer observed), then advance the
+        // fake clock past the idle timeout. Without the advance the frozen clock never reaches
+        // 30 s and nothing dims — this check timed out deterministically on the original branch.
+        await WaitUntilAsync(() => policy.ActiveMonitorId == ScreenA, TimeSpan.FromSeconds(5));
+        clock.Advance(TimeSpan.FromSeconds(31));
         await WaitUntilAsync(() => errors.Count > 0 && gateway.Applied.Count > 0, TimeSpan.FromSeconds(5));
 
         // The failure names its monitor, and the healthy neighbour was still dimmed in the same pass.
@@ -333,7 +336,7 @@ internal static class AutoDimPolicyTests
             TimeSpan.FromMilliseconds(20));
 
         await Check.ThrowsAsync<ArgumentOutOfRangeException>(async () =>
-            await policy.SetSettingsAsync(new AutoDimSettings(true, 150, 25, TimeSpan.FromSeconds(30))));
+            await policy.SetSettingsAsync(new AutoDimSettings(true, 150, TimeSpan.FromSeconds(30))));
         Check.Equal(false, store.Settings.Enabled);
     }
 
@@ -358,12 +361,11 @@ internal static class AutoDimPolicyTests
         Check.Equal(false, policy.Settings.Enabled);
 
         await Check.ThrowsAsync<AutoDimSettingsSaveException>(async () =>
-            await policy.SetSettingsAsync(new AutoDimSettings(true, 90, 20, TimeSpan.FromSeconds(30))));
+            await policy.SetSettingsAsync(new AutoDimSettings(true, 20, TimeSpan.FromSeconds(30))));
 
         // A failed save must not look like success: the preferences in effect are still the old ones,
         // so the caller cannot report values that would be lost on the next launch.
         Check.Equal(false, policy.Settings.Enabled);
-        Check.Equal(80.0, policy.Settings.ActiveBrightnessPercent, 0.0001);
         Check.Equal(25.0, policy.Settings.DimBrightnessPercent, 0.0001);
         Check.Equal(false, store.Settings.Enabled);
         Check.Equal(false, policy.IsRunning);
@@ -397,10 +399,10 @@ internal static class AutoDimPolicyTests
 
         // Two overlapping updates. The first is parked inside the store, so the second call is genuinely
         // concurrent rather than sequential.
-        var first = policy.SetSettingsAsync(new AutoDimSettings(true, 80, 20, TimeSpan.FromSeconds(30)));
+        var first = policy.SetSettingsAsync(new AutoDimSettings(true, 20, TimeSpan.FromSeconds(30)));
         await firstSaveStarted.Task.WaitAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(false);
 
-        var second = policy.SetSettingsAsync(new AutoDimSettings(true, 80, 30, TimeSpan.FromSeconds(30)));
+        var second = policy.SetSettingsAsync(new AutoDimSettings(true, 30, TimeSpan.FromSeconds(30)));
         await Task.Delay(100).ConfigureAwait(false);
 
         // Without serialization the second call would already have written and returned. SaveOrder is
@@ -431,7 +433,7 @@ internal static class AutoDimPolicyTests
         var gateway = new RecordingGateway();
         var store = new MutableSettingsStore
         {
-            Settings = new AutoDimSettings(true, 80, 25, TimeSpan.FromSeconds(30)),
+            Settings = new AutoDimSettings(true, 25, TimeSpan.FromSeconds(30)),
         };
 
         await using var policy = new AutoDimPolicyService(
@@ -479,7 +481,7 @@ internal static class AutoDimPolicyTests
             for (var index = 0; index < 20; index++)
             {
                 await policy.SetSettingsAsync(
-                    new AutoDimSettings(true, 80, index % 2 == 0 ? 20 : 30, TimeSpan.FromSeconds(30)))
+                    new AutoDimSettings(true, index % 2 == 0 ? 20 : 30, TimeSpan.FromSeconds(30)))
                     .ConfigureAwait(false);
                 await Task.Delay(2).ConfigureAwait(false);
             }

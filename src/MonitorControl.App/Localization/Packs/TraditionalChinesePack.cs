@@ -59,6 +59,13 @@ internal static class TraditionalChinesePack
         ["Settings.AutoDimUnavailablePlatform"] = "目前平台無法取得全域滑鼠位置，自動變暗不可用。",
         ["Settings.AutoDimSaveFailed"] = "自動變暗設定儲存失敗：{0} 開關已回到上一個值。",
         ["Settings.AutoDimLoadFailed"] = "讀取自動變暗設定失敗：{0} 已改按預設值（關閉）顯示。",
+        ["Settings.AutoDimWriteFailed"] = "自動變暗寫入顯示器失敗：{0}",
+        ["Settings.AutoDimDimPercent"] = "變暗亮度（%）",
+        ["Settings.AutoDimIdleTimeout"] = "閒置逾時（秒）",
+        ["Settings.AutoDimApply"] = "套用",
+        ["Settings.AutoDimSettingsSaved"] = "自動變暗設定已儲存。",
+        ["Settings.AutoDimDimPercentRange"] = "變暗亮度必須是 0 到 100 之間的數值。",
+        ["Settings.AutoDimIdleTimeoutRange"] = "閒置逾時必須是 0 到 86400 秒之間的數值。",
         ["Settings.AutoDimStoreUnavailable"] = "自動變暗設定儲存空間不可用。",
         // 懸停說明控件的可存取名稱（讀屏用）。
         ["Settings.HelpLabel"] = "說明",

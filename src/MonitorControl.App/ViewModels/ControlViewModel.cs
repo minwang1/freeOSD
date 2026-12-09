@@ -145,7 +145,8 @@ public sealed partial class ControlViewModel : ObservableObject
         _autoDimAvailability = autoDimAvailability;
         _settings = CreateSettingCoordinator();
         _ = LoadLoginStartupAsync();
-        _ = LoadAutoDimAsync();
+        // Auto-dim preferences are loaded by the policy itself when the composition root attaches
+        // it (AttachAutoDimPolicy), or explicitly via LoadAutoDimAsync on policy-less platforms.
         // 订阅开关/配方事件：曲线页在还没有选中显示器时也可以操作开关，若等到第一次载入才订阅，
         // 这次用户操作就不会落盘。HookCurveAuto 自身幂等，载入时再次调用是空操作。
         // 自动模式是每台显示器自己的来源模式，载入显示器时从该显示器文档恢复（见 InitializeCurvesAsync）。
@@ -558,6 +559,7 @@ public sealed partial class ControlViewModel : ObservableObject
 
     public void Dispose()
     {
+        _ = DisposeAutoDimPolicyAsync();
         DisposeCurveAuto();
         // Effect 的串行队列里可能还有未落盘的保存：先取消防抖再排一次最终写入。
         _curveEffects?.Dispose();

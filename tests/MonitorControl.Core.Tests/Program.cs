@@ -131,7 +131,12 @@ internal static class Program
             (nameof(AutoDimPolicyTests.SettingsAreValidatedBeforeTheyAreSaved), AutoDimPolicyTests.SettingsAreValidatedBeforeTheyAreSaved),
             (nameof(AutoDimPolicyTests.SaveFailureIsReportedAndThePreviousSettingsStayInEffect), AutoDimPolicyTests.SaveFailureIsReportedAndThePreviousSettingsStayInEffect),
             (nameof(AutoDimPolicyTests.ConcurrentSetSettingsCallsCommitInCallOrder), AutoDimPolicyTests.ConcurrentSetSettingsCallsCommitInCallOrder),
-            (nameof(AutoDimPolicyTests.StateSnapshotsStayUsableWhileTheLoopUpdatesThem), AutoDimPolicyTests.StateSnapshotsStayUsableWhileTheLoopUpdatesThem)
+            (nameof(AutoDimPolicyTests.StateSnapshotsStayUsableWhileTheLoopUpdatesThem), AutoDimPolicyTests.StateSnapshotsStayUsableWhileTheLoopUpdatesThem),
+            (nameof(BrightnessOutputOverrideGatewayTests.CandidatePresentSetAndClearPassThrough), BrightnessOutputOverrideGatewayTests.CandidatePresentSetAndClearPassThrough),
+            (nameof(BrightnessOutputOverrideGatewayTests.NoCandidateCapturesDimsAndRestoresRaw), BrightnessOutputOverrideGatewayTests.NoCandidateCapturesDimsAndRestoresRaw),
+            (nameof(BrightnessOutputOverrideGatewayTests.RepeatSetDoesNotRecaptureSnapshot), BrightnessOutputOverrideGatewayTests.RepeatSetDoesNotRecaptureSnapshot),
+            (nameof(BrightnessOutputOverrideGatewayTests.FailedManualDimClearsDanglingOverride), BrightnessOutputOverrideGatewayTests.FailedManualDimClearsDanglingOverride),
+            (nameof(BrightnessOutputOverrideGatewayTests.ClearWithCandidateDiscardsSnapshot), BrightnessOutputOverrideGatewayTests.ClearWithCandidateDiscardsSnapshot)
         };
 
         var failures = 0;

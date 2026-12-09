@@ -57,11 +57,6 @@ public sealed class HoverHelp : Button
     private readonly ToolTip _toolTip;
     private bool _tokensApplied;
 
-    /// <summary>
-    /// Last configured tooltip style, for the opt-in diagnostic probe.
-    /// </summary>
-    internal static string? LastTooltipReport { get; private set; }
-
     static HoverHelp()
     {
         TextProperty.Changed.AddClassHandler<HoverHelp>((help, _) => help.UpdateText());
@@ -129,9 +124,6 @@ public sealed class HoverHelp : Button
             BorderThickness = new Thickness(0),
             BorderBrush = Brushes.Transparent,
         };
-        LastTooltipReport =
-            $"tooltip={_toolTip.GetType().Name}; padding={_toolTip.Padding}; margin={_toolTip.Margin}; border={_toolTip.BorderThickness}";
-
         // 交给 Avalonia 的 ToolTip 服务管理生命周期：它在指针真正离开图标时隐藏、在图标获得
         // 键盘焦点时显示，并提供 Esc 关闭，不需要（也不能）由调用方跨顶级窗口重建命中判断。
         ToolTip.SetTip(this, _toolTip);

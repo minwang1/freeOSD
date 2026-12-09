@@ -59,6 +59,13 @@ internal static class JapanesePack
             ["Settings.AutoDimUnavailablePlatform"] = "このプラットフォームではグローバルなポインター位置を取得できないため、自動調光は利用できません。",
             ["Settings.AutoDimSaveFailed"] = "自動調光の設定を保存できませんでした：{0} スイッチは前の値に戻りました。",
             ["Settings.AutoDimLoadFailed"] = "自動調光の設定を読み取れませんでした：{0} 既定値（オフ）を表示しています。",
+            ["Settings.AutoDimWriteFailed"] = "自動調光レベルを表示に書き込めませんでした：{0}",
+            ["Settings.AutoDimDimPercent"] = "減光後の明るさ（%）",
+            ["Settings.AutoDimIdleTimeout"] = "アイドルタイムアウト（秒）",
+            ["Settings.AutoDimApply"] = "適用",
+            ["Settings.AutoDimSettingsSaved"] = "自動調光設定を保存しました。",
+            ["Settings.AutoDimDimPercentRange"] = "減光後の明るさは 0 から 100 の間の数値で指定してください。",
+            ["Settings.AutoDimIdleTimeoutRange"] = "アイドルタイムアウトは 0 から 86400 秒の間の数値で指定してください。",
             ["Settings.AutoDimStoreUnavailable"] = "自動調光の設定ストアを利用できません。",
             // ホバー説明コントロールのアクセシブル名。
             ["Settings.HelpLabel"] = "説明",

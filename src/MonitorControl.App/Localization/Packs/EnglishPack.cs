@@ -59,6 +59,13 @@ internal static class EnglishPack
             ["Settings.AutoDimUnavailablePlatform"] = "This platform cannot report a global pointer position, so auto-dim is unavailable.",
             ["Settings.AutoDimSaveFailed"] = "Failed to save the auto-dim settings: {0} The switch was put back to its previous value.",
             ["Settings.AutoDimLoadFailed"] = "Failed to read the auto-dim settings: {0} Showing the default (off) instead.",
+            ["Settings.AutoDimWriteFailed"] = "Failed to write the auto-dim level to a display: {0}",
+            ["Settings.AutoDimDimPercent"] = "Dim brightness (%)",
+            ["Settings.AutoDimIdleTimeout"] = "Idle timeout (seconds)",
+            ["Settings.AutoDimApply"] = "Apply",
+            ["Settings.AutoDimSettingsSaved"] = "Auto-dim settings saved.",
+            ["Settings.AutoDimDimPercentRange"] = "Dim brightness must be a number between 0 and 100.",
+            ["Settings.AutoDimIdleTimeoutRange"] = "Idle timeout must be a number between 0 and 86400 seconds.",
             ["Settings.AutoDimStoreUnavailable"] = "The auto-dim settings store is unavailable.",
             // Accessible name of the hover-help control.
             ["Settings.HelpLabel"] = "Help",

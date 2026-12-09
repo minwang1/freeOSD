@@ -587,50 +587,8 @@ public partial class MainWindow : Window
             await _viewModel.InitializeAsync();
         }
 
-        ProbeHoverHelpTooltip();
     }
 
-    /// <summary>
-    /// Diagnostic-only probe (opt-in via the FREESOD_HOVERHELP_PROBE=1 environment variable): opens the
-    /// first hover-help tooltip programmatically and writes its configured style to a plain file next
-    /// to the executable. It never runs in a normal session.
-    /// </summary>
-    private void ProbeHoverHelpTooltip()
-    {
-        if (Environment.GetEnvironmentVariable("FREESOD_HOVERHELP_PROBE") != "1") return;
-
-        var reportPath = Path.Combine(AppContext.BaseDirectory, "hoverhelp-probe.txt");
-        try { File.WriteAllText(reportPath, "probe-started"); }
-        catch (Exception exception)
-        {
-            DiagnosticLog.Write("WARN", "hoverhelp.probe.report.failed", exception.Message);
-        }
-
-        Dispatcher.UIThread.Post(async () =>
-        {
-            await Task.Delay(500).ConfigureAwait(false);
-            var help = this.FindDescendantOfType<HoverHelp>();
-            if (help is null)
-            {
-                try { File.WriteAllText(reportPath, "no-hoverhelp-in-window"); } catch { }
-                return;
-            }
-
-            ToolTip.SetIsOpen(help, true);
-            await Task.Delay(700).ConfigureAwait(false);
-            ToolTip.SetIsOpen(help, false);
-            DiagnosticLog.Write("INFO", "hoverhelp.probe.done", "tooltip-opened-and-closed");
-
-            try
-            {
-                File.WriteAllText(reportPath, HoverHelp.LastTooltipReport ?? "<no-tooltip-report>");
-            }
-            catch (Exception exception)
-            {
-                DiagnosticLog.Write("WARN", "hoverhelp.probe.report.failed", exception.Message);
-            }
-        });
-    }
 
     private void OnClosed(object? sender, EventArgs eventArgs)
     {

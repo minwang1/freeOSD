@@ -201,6 +201,25 @@ public sealed partial class ControlViewModel
         }
     }
 
+    /// <summary>
+    /// 读回某一 VCP 的当前设备原始值（走每显示器门禁，与写入串行）。供自动变暗网关在变暗边缘
+    /// 捕获恢复依据：协调器无候选时网关以该原始值作为手动恢复目标。参数化 code 避免硬编码 0x10。
+    /// </summary>
+    internal async Task<uint> CaptureVcpRawAsync(MonitorId monitorId, byte code, CancellationToken cancellationToken = default)
+    {
+        var gate = MonitorGate(monitorId);
+        await gate.WaitAsync(cancellationToken).ConfigureAwait(true);
+        try
+        {
+            var value = await _backend.ReadVcpAsync(monitorId, code, cancellationToken).ConfigureAwait(true);
+            return value.Current;
+        }
+        finally
+        {
+            gate.Release();
+        }
+    }
+
     /// <summary>手动命令绕过写入器直接改变设备后，作废该键的已应用值缓存。</summary>
     internal Task InvalidateAppliedValueAsync(
         SettingKey key,

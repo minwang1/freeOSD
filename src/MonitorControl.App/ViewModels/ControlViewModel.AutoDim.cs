@@ -1,8 +1,13 @@
 using System;
+using System.Globalization;
+using System.Linq;
 using System.Threading.Tasks;
+using Avalonia.Threading;
+using MonitorControl.App.Diagnostics;
 using MonitorControl.App.Services;
 using MonitorControl.Core.Abstractions;
 using MonitorControl.Core.Models;
+using MonitorControl.Core.Services;
 
 namespace MonitorControl.App.ViewModels;
 
@@ -33,7 +38,13 @@ public sealed partial class ControlViewModel : ObservableObject
     private string _autoDimStatus = "";
     private string _autoDimStatusDetail = "";
     private bool _autoDimToggling;
+    private bool _autoDimFaulted;
+    private string _autoDimDimPercentText = "25";
+    private string _autoDimIdleTimeoutSecondsText = "30";
     private AsyncCommand? _toggleAutoDimCommand;
+    private AsyncCommand? _applyAutoDimSettingsCommand;
+    private AutoDimPolicyService? _autoDimPolicy;
+    private Task? _autoDimStopTask;
 
     /// <summary>Which parts of the dim runtime this build could compose; drives the capability gate.</summary>
     public AutoDimAvailability AutoDimAvailability => _autoDimAvailability;
@@ -45,7 +56,7 @@ public sealed partial class ControlViewModel : ObservableObject
     /// Whether the switch may be used. Saving the preference is only offered when the whole runtime is
     /// connected, so the app never shows an "enabled" feature that cannot write anything.
     /// </summary>
-    public bool CanToggleAutoDim => _autoDimAvailability == AutoDimAvailability.Available && !_autoDimToggling;
+    public bool CanToggleAutoDim => _autoDimAvailability == AutoDimAvailability.Available && !_autoDimToggling && !_autoDimFaulted;
 
     /// <summary>Persisted <see cref="AutoDimSettings.Enabled"/>; the switch reads this one-way.</summary>
     public bool AutoDimEnabled => _autoDimSettings.Enabled;
@@ -56,9 +67,37 @@ public sealed partial class ControlViewModel : ObservableObject
     /// <summary>Whether <see cref="AutoDimStatus"/> has content.</summary>
     public bool HasAutoDimStatus => !string.IsNullOrEmpty(_autoDimStatus);
 
-    /// <summary>Flips the persisted preference, rolling the switch back when the save fails.</summary>
+    /// <summary>Whether any display currently carries a dim override; gates the shutdown restore.</summary>
+    public bool HasActiveAutoDimOverrides => _autoDimPolicy?.States.Any(static state => state.IsDimmed) == true;
+
+    /// <summary>Flips the persisted preference through the policy, rolling the switch back on failure.</summary>
     public AsyncCommand ToggleAutoDimCommand =>
         _toggleAutoDimCommand ??= new AsyncCommand(ToggleAutoDimAsync, () => CanToggleAutoDim);
+
+    /// <summary>Commits the dim-level / idle-timeout editors through the policy (persist-then-adopt).</summary>
+    public AsyncCommand ApplyAutoDimSettingsCommand =>
+        _applyAutoDimSettingsCommand ??= new AsyncCommand(ApplyAutoDimSettingsAsync, () => CanEditAutoDimSettings);
+
+    /// <summary>Dim brightness editor text (percent); validated on apply, never written unvalidated.</summary>
+    public string AutoDimDimPercentText
+    {
+        get => _autoDimDimPercentText;
+        set => SetField(ref _autoDimDimPercentText, value);
+    }
+
+    /// <summary>Idle timeout editor text (seconds); validated on apply against the policy limits.</summary>
+    public string AutoDimIdleTimeoutSecondsText
+    {
+        get => _autoDimIdleTimeoutSecondsText;
+        set => SetField(ref _autoDimIdleTimeoutSecondsText, value);
+    }
+
+    /// <summary>
+    /// Whether the dim-level editors may be used: the runtime must be connected and not busy.
+    /// Independent of <see cref="AutoDimEnabled"/> so values can be prepared before enabling.
+    /// </summary>
+    public bool CanEditAutoDimSettings =>
+        _autoDimAvailability == AutoDimAvailability.Available && _autoDimPolicy is not null && !_autoDimToggling && !_autoDimFaulted;
 
     private string LocalizeAutoDimStatus()
     {
@@ -69,11 +108,61 @@ public sealed partial class ControlViewModel : ObservableObject
     }
 
     /// <summary>
-    /// Reads the saved preference so the switch shows what is actually stored, then explains why the
-    /// feature may still be unavailable. A broken file degrades to the shipped default (disabled).
+    /// Attaches the composed dim policy exactly once (composition root only). Starting loads the
+    /// persisted preferences inside the policy — the single load path — and mirrors them here; the
+    /// constructor deliberately does not load on its own, so the two loads can never race.
     /// </summary>
-    private async Task LoadAutoDimAsync()
+    internal void AttachAutoDimPolicy(AutoDimPolicyService policy)
     {
+        ArgumentNullException.ThrowIfNull(policy);
+        if (_autoDimPolicy is not null) return;
+
+        _autoDimPolicy = policy;
+        policy.Error += OnAutoDimPolicyError;
+        _ = StartAutoDimAsync();
+    }
+
+    private async Task StartAutoDimAsync()
+    {
+        var policy = _autoDimPolicy;
+        if (policy is null) return;
+
+        try
+        {
+            await policy.StartAsync().ConfigureAwait(true);
+            MirrorAutoDimSettings(policy.Settings);
+            _autoDimFaulted = false;
+            _autoDimStatus = _autoDimSettings.Enabled ? "Settings.AutoDimEnabled" : "";
+            _autoDimStatusDetail = "";
+        }
+        catch (Exception exception)
+        {
+            // A broken settings file must not wedge the switch on a stale mirror: gate it off and
+            // say why, instead of claiming a runtime that never started.
+            DiagnosticLog.Write("WARN", "autodim.start.failed", $"error={exception.Message}");
+            _autoDimFaulted = true;
+            _autoDimSettings = AutoDimSettings.Default;
+            _autoDimStatus = "Settings.AutoDimLoadFailed";
+            _autoDimStatusDetail = exception.Message;
+        }
+        finally
+        {
+            OnPropertyChanged(nameof(AutoDimEnabled));
+            OnPropertyChanged(nameof(AutoDimStatus));
+            OnPropertyChanged(nameof(HasAutoDimStatus));
+            RaiseAutoDimCommands();
+        }
+    }
+
+    /// <summary>
+    /// Reads the saved preference so the switch shows what is actually stored, then explains why the
+    /// feature may still be unavailable. Used only by builds with no policy attached (non-Windows);
+    /// with a policy attached, <see cref="StartAutoDimAsync"/> is the single load path.
+    /// </summary>
+    internal async Task LoadAutoDimAsync()
+    {
+        if (_autoDimPolicy is not null) return;
+
         try
         {
             if (_autoDimSettingsStore is null)
@@ -116,32 +205,32 @@ public sealed partial class ControlViewModel : ObservableObject
     }
 
     /// <summary>
-    /// Persists the flipped preference. The switch is bound one-way to <see cref="AutoDimEnabled"/>, so
-    /// a failed save leaves the previous value on screen and only the status line reports the failure —
-    /// the caller can never be told settings were saved that would be lost on the next launch.
+    /// Hands the flipped preference to the policy, which persists it first and only then adopts it.
+    /// The view model must not save through the store itself: that would bypass the policy's settings
+    /// gate ordering. The switch is bound one-way to <see cref="AutoDimEnabled"/>, so a failed save
+    /// leaves the previous value on screen and only the status line reports the failure.
     /// </summary>
     private async Task ToggleAutoDimAsync()
     {
-        if (!CanToggleAutoDim || _autoDimSettingsStore is null) return;
+        if (!CanToggleAutoDim) return;
 
         var requested = !_autoDimSettings.Enabled;
         var next = _autoDimSettings with { Enabled = requested };
 
         _autoDimToggling = true;
-        ToggleAutoDimCommand.RaiseCanExecuteChanged();
+        RaiseAutoDimCommands();
         try
         {
-            next.Validate();
-            var saved = await _autoDimSettingsStore.SaveAsync(next).ConfigureAwait(false);
-            if (!saved.Succeeded)
+            if (_autoDimPolicy is null)
             {
-                _autoDimStatus = "Settings.AutoDimSaveFailed";
-                _autoDimStatusDetail = saved.ErrorMessage ?? "";
+                // Available without a policy is a composition bug, never a silent success.
+                _autoDimStatus = "Settings.AutoDimRuntimeNotConnected";
+                _autoDimStatusDetail = "";
                 return;
             }
 
-            _autoDimSettings = next;
-            OnPropertyChanged(nameof(AutoDimEnabled));
+            await _autoDimPolicy.SetSettingsAsync(next).ConfigureAwait(true);
+            MirrorAutoDimSettings(_autoDimPolicy.Settings);
             _autoDimStatus = requested
                 ? "Settings.AutoDimEnabled"
                 : "Settings.AutoDimDisabled";
@@ -149,16 +238,172 @@ public sealed partial class ControlViewModel : ObservableObject
         }
         catch (Exception exception)
         {
-            // Validation or an unexpected store fault: keep the previous preference and say so.
+            // Save failure (AutoDimSettingsSaveException) or validation: the previous preference is
+            // still in effect and stays mirrored, so the one-way switch rolls back visually.
             _autoDimStatus = "Settings.AutoDimSaveFailed";
             _autoDimStatusDetail = exception.Message;
         }
         finally
         {
             _autoDimToggling = false;
-            ToggleAutoDimCommand.RaiseCanExecuteChanged();
+            RaiseAutoDimCommands();
             OnPropertyChanged(nameof(AutoDimStatus));
             OnPropertyChanged(nameof(HasAutoDimStatus));
         }
+    }
+
+    /// <summary>
+    /// Validates the editor texts and commits them through the policy (which persists first, then
+    /// adopts and, when already enabled, re-applies the dim level to dimmed screens). Invalid input
+    /// never reaches the store: the status line names the offending field and its accepted range.
+    /// </summary>
+    private async Task ApplyAutoDimSettingsAsync()
+    {
+        if (!CanEditAutoDimSettings || _autoDimPolicy is null) return;
+
+        if (!TryParseEditorNumber(_autoDimDimPercentText, AutoDimSettings.MinimumPercent, AutoDimSettings.MaximumPercent, out var dimPercent))
+        {
+            _autoDimStatus = "Settings.AutoDimDimPercentRange";
+            _autoDimStatusDetail = "";
+            OnPropertyChanged(nameof(AutoDimStatus));
+            OnPropertyChanged(nameof(HasAutoDimStatus));
+            return;
+        }
+
+        var maxTimeoutSeconds = AutoDimSettings.MaximumIdleTimeout.TotalSeconds;
+        if (!TryParseEditorNumber(_autoDimIdleTimeoutSecondsText, 0, maxTimeoutSeconds, out var timeoutSeconds))
+        {
+            _autoDimStatus = "Settings.AutoDimIdleTimeoutRange";
+            _autoDimStatusDetail = "";
+            OnPropertyChanged(nameof(AutoDimStatus));
+            OnPropertyChanged(nameof(HasAutoDimStatus));
+            return;
+        }
+
+        var next = _autoDimSettings with
+        {
+            DimBrightnessPercent = dimPercent,
+            IdleTimeout = TimeSpan.FromSeconds(timeoutSeconds),
+        };
+
+        _autoDimToggling = true;
+        RaiseAutoDimCommands();
+        try
+        {
+            await _autoDimPolicy.SetSettingsAsync(next).ConfigureAwait(true);
+            MirrorAutoDimSettings(_autoDimPolicy.Settings);
+            _autoDimStatus = "Settings.AutoDimSettingsSaved";
+            _autoDimStatusDetail = "";
+        }
+        catch (Exception exception)
+        {
+            // Save failure: previous preferences stay in effect (and mirrored); editor texts are
+            // re-mirrored from them so the fields never claim values that were not saved.
+            MirrorAutoDimSettings(_autoDimSettings);
+            _autoDimStatus = "Settings.AutoDimSaveFailed";
+            _autoDimStatusDetail = exception.Message;
+        }
+        finally
+        {
+            _autoDimToggling = false;
+            RaiseAutoDimCommands();
+            OnPropertyChanged(nameof(AutoDimStatus));
+            OnPropertyChanged(nameof(HasAutoDimStatus));
+        }
+    }
+
+    /// <summary>Adopts policy settings as the mirror and refreshes switch + editor texts from them.</summary>
+    private void MirrorAutoDimSettings(AutoDimSettings settings)
+    {
+        _autoDimSettings = settings;
+        _autoDimDimPercentText = settings.DimBrightnessPercent.ToString("0.##", CultureInfo.InvariantCulture);
+        _autoDimIdleTimeoutSecondsText = settings.IdleTimeout.TotalSeconds.ToString("0.##", CultureInfo.InvariantCulture);
+        OnPropertyChanged(nameof(AutoDimEnabled));
+        OnPropertyChanged(nameof(AutoDimDimPercentText));
+        OnPropertyChanged(nameof(AutoDimIdleTimeoutSecondsText));
+    }
+
+    private void RaiseAutoDimCommands()
+    {
+        ToggleAutoDimCommand.RaiseCanExecuteChanged();
+        ApplyAutoDimSettingsCommand.RaiseCanExecuteChanged();
+        OnPropertyChanged(nameof(CanEditAutoDimSettings));
+    }
+
+    private static bool TryParseEditorNumber(string? text, double minimum, double maximum, out double value)
+    {
+        // Current culture first (users type decimal commas where that is customary), invariant as
+        // fallback for files/values formatted invariantly. NaN/Infinity parse successfully in .NET,
+        // so finiteness is checked explicitly — the same trap AutoDimSettings.Validate guards.
+        if (double.TryParse(text, NumberStyles.Float, CultureInfo.CurrentCulture, out value) ||
+            double.TryParse(text, NumberStyles.Float, CultureInfo.InvariantCulture, out value))
+        {
+            return double.IsFinite(value) && value >= minimum && value <= maximum;
+        }
+
+        value = 0;
+        return false;
+    }
+
+    /// <summary>
+    /// Stops the policy and clears every dim override, restoring each display to the arbitration
+    /// winner current at this moment. Exactly-once per successful stop (cached task); the policy's
+    /// own stop is idempotent.
+    /// </summary>
+    public Task StopAutoDimAsync() => _autoDimStopTask ??= StopAutoDimCoreAsync();
+
+    private async Task StopAutoDimCoreAsync()
+    {
+        var policy = _autoDimPolicy;
+        if (policy is null) return;
+        await policy.StopAsync().ConfigureAwait(true);
+    }
+
+    /// <summary>
+    /// Shutdown path: a failed restore keeps the window alive (returning <c>false</c>) so the close
+    /// can be retried instead of discarding dimmed displays with no in-memory override left to undo.
+    /// </summary>
+    public async Task<bool> StopAutoDimBeforeExitAsync()
+    {
+        try
+        {
+            await StopAutoDimAsync().ConfigureAwait(true);
+            return true;
+        }
+        catch (Exception exception)
+        {
+            DiagnosticLog.Write("ERROR", "autodim.stop.failed", $"error={exception.Message}");
+            _autoDimStopTask = null; // allow the next close attempt a fresh stop
+            return false;
+        }
+    }
+
+    /// <summary>Backstop disposal from <see cref="Dispose"/>; the awaited shutdown path is authoritative.</summary>
+    internal async Task DisposeAutoDimPolicyAsync()
+    {
+        var policy = _autoDimPolicy;
+        if (policy is null) return;
+
+        policy.Error -= OnAutoDimPolicyError;
+        try
+        {
+            await policy.DisposeAsync().ConfigureAwait(false);
+        }
+        catch (Exception exception)
+        {
+            DiagnosticLog.Write("WARN", "autodim.dispose.failed", $"error={exception.Message}");
+        }
+    }
+
+    private void OnAutoDimPolicyError(object? sender, AutoDimPolicyErrorEventArgs args)
+    {
+        // The policy reports from its polling thread; the status line is UI state, so only Post.
+        Dispatcher.UIThread.Post(() =>
+        {
+            _autoDimStatus = "Settings.AutoDimWriteFailed";
+            _autoDimStatusDetail = args.Message;
+            OnPropertyChanged(nameof(AutoDimStatus));
+            OnPropertyChanged(nameof(HasAutoDimStatus));
+        });
     }
 }

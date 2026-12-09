@@ -54,7 +54,6 @@ public sealed class AutoDimSettingsStore : IAutoDimSettingsStore
 
                 var settings = new AutoDimSettings(
                     stored.Enabled,
-                    stored.ActiveBrightnessPercent,
                     stored.DimBrightnessPercent,
                     TimeSpan.FromSeconds(stored.IdleTimeoutSeconds));
 
@@ -95,7 +94,6 @@ public sealed class AutoDimSettingsStore : IAutoDimSettingsStore
                 var stored = new StoredSettings(
                     CurrentSchema,
                     settings.Enabled,
-                    settings.ActiveBrightnessPercent,
                     settings.DimBrightnessPercent,
                     settings.IdleTimeout.TotalSeconds);
                 var json = JsonSerializer.Serialize(stored);
@@ -142,10 +140,12 @@ public sealed class AutoDimSettingsStore : IAutoDimSettingsStore
         }
     }
 
+    // Schema stays 1: files written by builds that still had ActiveBrightnessPercent carry one
+    // extra field, which System.Text.Json ignores (the feature never shipped enabled, so no
+    // migration is needed); new files simply omit it.
     private sealed record StoredSettings(
         int Schema,
         bool Enabled,
-        double ActiveBrightnessPercent,
         double DimBrightnessPercent,
         double IdleTimeoutSeconds);
 }

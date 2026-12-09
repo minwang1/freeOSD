@@ -7,16 +7,15 @@ namespace MonitorControl.Core.Models;
 /// one idle timeout are shared by every connected monitor.
 /// </summary>
 /// <param name="Enabled">Whether the policy runs at all; the feature ships disabled.</param>
-/// <param name="ActiveBrightnessPercent">
-/// Brightness the pointer's monitor is expected to show. This is the <c>Manual</c> source's default
-/// target, not something the dim policy writes: a higher-priority curve, preset, or automation
-/// candidate still wins arbitration on that screen.
-/// </param>
 /// <param name="DimBrightnessPercent">Brightness written as an output override once a screen goes idle.</param>
 /// <param name="IdleTimeout">How long a screen stays inactive before it is dimmed.</param>
+/// <remarks>
+/// There is deliberately no "active brightness" preference: the pointer's screen always shows
+/// whatever setting-source arbitration currently selects (manual writes are one-shot and never
+/// retained as a baseline either).
+/// </remarks>
 public sealed record AutoDimSettings(
     bool Enabled,
-    double ActiveBrightnessPercent,
     double DimBrightnessPercent,
     TimeSpan IdleTimeout)
 {
@@ -29,10 +28,9 @@ public sealed record AutoDimSettings(
     /// <summary>Longest accepted idle timeout; a day is already far beyond any real idle period.</summary>
     public static TimeSpan MaximumIdleTimeout { get; } = TimeSpan.FromHours(24);
 
-    /// <summary>Shipped defaults: disabled, 80% active, 25% dimmed, 30 seconds.</summary>
+    /// <summary>Shipped defaults: disabled, 25% dimmed, 30 seconds.</summary>
     public static AutoDimSettings Default { get; } = new(
         Enabled: false,
-        ActiveBrightnessPercent: 80,
         DimBrightnessPercent: 25,
         IdleTimeout: TimeSpan.FromSeconds(30));
 
@@ -46,14 +44,6 @@ public sealed record AutoDimSettings(
     /// </summary>
     public void Validate()
     {
-        if (!IsAcceptedPercent(ActiveBrightnessPercent))
-        {
-            throw new ArgumentOutOfRangeException(
-                nameof(ActiveBrightnessPercent),
-                ActiveBrightnessPercent,
-                $"Active brightness must be a finite percentage between {MinimumPercent} and {MaximumPercent}.");
-        }
-
         if (!IsAcceptedPercent(DimBrightnessPercent))
         {
             throw new ArgumentOutOfRangeException(

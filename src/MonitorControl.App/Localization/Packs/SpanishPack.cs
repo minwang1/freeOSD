@@ -59,6 +59,13 @@ internal static class SpanishPack
             ["Settings.AutoDimUnavailablePlatform"] = "Esta plataforma no puede obtener la posición global del puntero, así que la atenuación automática no está disponible.",
             ["Settings.AutoDimSaveFailed"] = "No se pudo guardar la configuración de atenuación: {0} El interruptor volvió a su valor anterior.",
             ["Settings.AutoDimLoadFailed"] = "No se pudo leer la configuración de atenuación: {0} Se muestra el valor predeterminado (desactivado).",
+            ["Settings.AutoDimWriteFailed"] = "No se pudo escribir el nivel de atenuación automática en una pantalla: {0}",
+            ["Settings.AutoDimDimPercent"] = "Brillo de atenuación (%)",
+            ["Settings.AutoDimIdleTimeout"] = "Tiempo de inactividad (segundos)",
+            ["Settings.AutoDimApply"] = "Aplicar",
+            ["Settings.AutoDimSettingsSaved"] = "Configuración de atenuación automática guardada.",
+            ["Settings.AutoDimDimPercentRange"] = "El brillo de atenuación debe ser un número entre 0 y 100.",
+            ["Settings.AutoDimIdleTimeoutRange"] = "El tiempo de inactividad debe ser un número entre 0 y 86400 segundos.",
             ["Settings.AutoDimStoreUnavailable"] = "El almacén de configuración de atenuación no está disponible.",
             // Nombre accesible del control de ayuda al pasar el puntero.
             ["Settings.HelpLabel"] = "Ayuda",

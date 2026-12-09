@@ -46,6 +46,13 @@ internal static class SimplifiedChinesePack
         ["Settings.AutoDimUnavailablePlatform"] = "当前平台无法获得全局鼠标位置，自动变暗不可用。",
         ["Settings.AutoDimSaveFailed"] = "自动变暗设置保存失败：{0} 开关已回到上一个值。",
         ["Settings.AutoDimLoadFailed"] = "读取自动变暗设置失败：{0} 已按默认值（关闭）显示。",
+        ["Settings.AutoDimWriteFailed"] = "自动变暗写入显示器失败：{0}",
+        ["Settings.AutoDimDimPercent"] = "变暗亮度（%）",
+        ["Settings.AutoDimIdleTimeout"] = "空闲超时（秒）",
+        ["Settings.AutoDimApply"] = "应用",
+        ["Settings.AutoDimSettingsSaved"] = "自动变暗设置已保存。",
+        ["Settings.AutoDimDimPercentRange"] = "变暗亮度必须是 0 到 100 之间的数值。",
+        ["Settings.AutoDimIdleTimeoutRange"] = "空闲超时必须是 0 到 86400 秒之间的数值。",
         ["Settings.AutoDimStoreUnavailable"] = "自动变暗设置存储不可用。",
         // 悬停说明控件的可访问名称。
         ["Settings.HelpLabel"] = "说明",
