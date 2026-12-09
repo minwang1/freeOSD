@@ -52,7 +52,7 @@ internal static class TraditionalChinesePack
         ["Settings.Version"] = "版本",
         // 全域自動變暗：開關、懸停說明與狀態提示。
         ["Settings.AutoDim"] = "自動變暗",
-        ["Settings.AutoDimHelp"] = "自動變暗只調整亮度：滑鼠所在顯示器保持目前來源（手動、預設、自動化或曲線）選出的亮度，其他螢幕在閒置逾時後寫入較暗的亮度；滑鼠回到該螢幕即清除，還原此刻仲裁選出的目標。全部顯示器共用一檔變暗亮度與一個閒置時間。",
+        ["Settings.AutoDimHelp"] = "滑鼠所在螢幕的亮度將保持不變，其餘螢幕將在逾時後自動降為設定的變暗亮度，滑鼠移動到變暗螢幕後立刻恢復。",
         ["Settings.AutoDimEnabled"] = "已啟用自動變暗。",
         ["Settings.AutoDimDisabled"] = "已關閉自動變暗。",
         ["Settings.AutoDimRuntimeNotConnected"] = "自動變暗偏好已儲存；目前版本尚未接入亮度輸出仲裁（來源優先順序協調器），不會寫入螢幕。",
@@ -66,6 +66,9 @@ internal static class TraditionalChinesePack
         ["Settings.AutoDimSettingsSaved"] = "自動變暗設定已儲存。",
         ["Settings.AutoDimDimPercentRange"] = "變暗亮度必須是 0 到 100 之間的數值。",
         ["Settings.AutoDimIdleTimeoutRange"] = "閒置逾時必須是 0 到 86400 秒之間的數值。",
+        ["Settings.AutoDimTimeoutDigitsOnly"] = "逾時只允許輸入數字。請清空後重新輸入 0–86400 之間的整數秒數。",
+        ["Settings.AutoDimLimitTitle"] = "設定超出上限",
+        ["Settings.AutoDimIdleTimeoutExceeds"] = "閒置逾時不能超過 {0} 秒。請將閒置時間設為不超過 {0} 秒的數值。",
         ["Settings.AutoDimStoreUnavailable"] = "自動變暗設定儲存空間不可用。",
         // 懸停說明控件的可存取名稱（讀屏用）。
         ["Settings.HelpLabel"] = "說明",

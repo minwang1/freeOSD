@@ -93,6 +93,7 @@ public partial class MainWindow : Window
         _viewModel.ConfirmDiscardProfileEditsAsync = ConfirmDiscardProfileEditsAsync;
         _viewModel.ConfirmProfileDeletionAsync = ConfirmProfileDeletionAsync;
         _viewModel.ConfirmCurveFileResetAsync = ConfirmCurveFileResetAsync;
+        _viewModel.ShowAutoDimLimitDialogAsync = ShowAutoDimLimitDialogAsync;
         _viewModel.ShowIdentifyOverlayAsync = ShowIdentifyOverlayAsync;
         _viewModel.CurveAutoSwitchRefreshRequested += OnCurveAutoSwitchRefreshRequested;
         _viewModel.PropertyChanged += OnViewModelPropertyChanged;
@@ -607,6 +608,7 @@ public partial class MainWindow : Window
             _viewModel.ConfirmDiscardProfileEditsAsync = null;
             _viewModel.ConfirmProfileDeletionAsync = null;
             _viewModel.ConfirmCurveFileResetAsync = null;
+            _viewModel.ShowAutoDimLimitDialogAsync = null;
             _viewModel.Dispose();
         }
     }
@@ -883,6 +885,47 @@ public partial class MainWindow : Window
         return accepted && !string.IsNullOrWhiteSpace(selectedExecutablePath) && profilePicker.SelectedItem is MonitorProfile selectedProfile
             ? (selectedExecutablePath, selectedProfile.Name)
             : null;
+    }
+
+    /// <summary>Modal notice for an auto-dim editor value that exceeds its limit; blocks the save.</summary>
+    private async Task ShowAutoDimLimitDialogAsync(string title, string message)
+    {
+        var dialog = new Window
+        {
+            Title = title,
+            Width = 430,
+            Height = 190,
+            MinWidth = 430,
+            MinHeight = 190,
+            MaxWidth = 430,
+            MaxHeight = 190,
+            WindowStartupLocation = WindowStartupLocation.CenterOwner,
+            CanResize = false
+        };
+
+        var text = new TextBlock
+        {
+            Text = message,
+            TextWrapping = Avalonia.Media.TextWrapping.Wrap,
+            Margin = new Avalonia.Thickness(20, 18, 20, 12)
+        };
+        var okButton = new ArcButton { Content = LocalizationService.Translate("确定"), MinWidth = 88, Variant = TKCode.Arc.ButtonVariant.Primary, Size = TKCode.Arc.ControlSize.Small };
+        var buttons = new StackPanel
+        {
+            Orientation = Avalonia.Layout.Orientation.Horizontal,
+            HorizontalAlignment = Avalonia.Layout.HorizontalAlignment.Right,
+            Spacing = 10,
+            Margin = new Avalonia.Thickness(20, 8, 20, 16),
+            Children = { okButton }
+        };
+        dialog.Content = new StackPanel
+        {
+            Spacing = 8,
+            Children = { text, buttons }
+        };
+        okButton.Click += (_, _) => dialog.Close(true);
+
+        await dialog.ShowDialog<bool>(this);
     }
 
     private async Task<bool> ConfirmInputSourceAsync(VcpControlViewModel control)

@@ -50,6 +50,17 @@
         <Style Selector="arc|Combobox.recipe-field /template/ TextBox">
             <Setter Property="MinWidth" Value="0" />
         </Style>
+        <!-- 自动变暗应用按钮：启用（数值已修改）时黑底白字；禁用时回到项目其它按钮的弱化外观，
+             避免用本地 Background 属性压住主题的 :disabled 样式导致看起来仍可点击。 -->
+        <Style Selector="arc|Button.autodim-apply">
+            <Setter Property="Background" Value="Black" />
+            <Setter Property="Foreground" Value="White" />
+        </Style>
+        <Style Selector="arc|Button.autodim-apply:disabled">
+            <Setter Property="Background" Value="{arc:ArcDesignTokenResource BorderSubtle}" />
+            <Setter Property="Foreground" Value="{arc:ArcDesignTokenResource TextSecondary}" />
+            <Setter Property="Opacity" Value="0.55" />
+        </Style>
         <Style Selector="arc|Button.nav-item.nav-selected">
             <Setter Property="Background" Value="{arc:ArcDesignTokenResource AccentSubtle}" />
             <Setter Property="Foreground" Value="{arc:ArcDesignTokenResource AccentStrong}" />
@@ -736,12 +747,12 @@
                             <Grid ColumnDefinitions="*,220" ColumnSpacing="12" RowDefinitions="Auto,Auto" RowSpacing="8"
                                   IsEnabled="{Binding CanEditAutoDimSettings}">
                                 <TextBlock Grid.Row="0" Grid.Column="0" Text="{loc:Loc 'Settings.AutoDimDimPercent'}" VerticalAlignment="Center" />
-                                <arc:Input Grid.Row="0" Grid.Column="1" Classes="field-picker" Text="{Binding AutoDimDimPercentText, Mode=TwoWay}" />
+                                <arc:Slider Grid.Row="0" Grid.Column="1" Minimum="0" Maximum="100" SmallChange="1" LargeChange="10" Value="{Binding AutoDimDimPercent, Mode=TwoWay}" VerticalAlignment="Center" />
                                 <TextBlock Grid.Row="1" Grid.Column="0" Text="{loc:Loc 'Settings.AutoDimIdleTimeout'}" VerticalAlignment="Center" />
                                 <arc:Input Grid.Row="1" Grid.Column="1" Classes="field-picker" Text="{Binding AutoDimIdleTimeoutSecondsText, Mode=TwoWay}" />
                             </Grid>
-                            <arc:Button Content="{loc:Loc 'Settings.AutoDimApply'}" Classes="field-action" HorizontalAlignment="Left"
-                                        Command="{Binding ApplyAutoDimSettingsCommand}" IsEnabled="{Binding CanEditAutoDimSettings}" Variant="Secondary" />
+                            <arc:Button Content="{loc:Loc 'Settings.AutoDimApply'}" Classes="field-action autodim-apply" HorizontalAlignment="Left"
+                                        Command="{Binding ApplyAutoDimSettingsCommand}" IsEnabled="{Binding CanApplyAutoDimSettings}" Variant="Secondary" />
                         </StackPanel>
                     </Border>
                     <Border Background="{arc:ArcDesignTokenResource Surface}" BorderBrush="{arc:ArcDesignTokenResource BorderSubtle}" BorderThickness="1" CornerRadius="{arc:ArcDesignTokenResource RadiusPanel}" Padding="22">

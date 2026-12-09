@@ -136,7 +136,11 @@ internal static class Program
             (nameof(BrightnessOutputOverrideGatewayTests.NoCandidateCapturesDimsAndRestoresRaw), BrightnessOutputOverrideGatewayTests.NoCandidateCapturesDimsAndRestoresRaw),
             (nameof(BrightnessOutputOverrideGatewayTests.RepeatSetDoesNotRecaptureSnapshot), BrightnessOutputOverrideGatewayTests.RepeatSetDoesNotRecaptureSnapshot),
             (nameof(BrightnessOutputOverrideGatewayTests.FailedManualDimClearsDanglingOverride), BrightnessOutputOverrideGatewayTests.FailedManualDimClearsDanglingOverride),
-            (nameof(BrightnessOutputOverrideGatewayTests.ClearWithCandidateDiscardsSnapshot), BrightnessOutputOverrideGatewayTests.ClearWithCandidateDiscardsSnapshot)
+            (nameof(BrightnessOutputOverrideGatewayTests.ClearWithCandidateDiscardsSnapshot), BrightnessOutputOverrideGatewayTests.ClearWithCandidateDiscardsSnapshot),
+            (nameof(BrightnessOutputOverrideGatewayTests.DimAboveCurrentIsClampedOnCandidatePath), BrightnessOutputOverrideGatewayTests.DimAboveCurrentIsClampedOnCandidatePath),
+            (nameof(BrightnessOutputOverrideGatewayTests.DimAboveCurrentIsClampedOnNoCandidatePath), BrightnessOutputOverrideGatewayTests.DimAboveCurrentIsClampedOnNoCandidatePath),
+            (nameof(BrightnessOutputOverrideGatewayTests.RepeatSetOnCandidatePathUsesSnapshotBasis), BrightnessOutputOverrideGatewayTests.RepeatSetOnCandidatePathUsesSnapshotBasis),
+            (nameof(BrightnessOutputOverrideGatewayTests.CandidateVanishingMidDimRestoresSnapshotOnClear), BrightnessOutputOverrideGatewayTests.CandidateVanishingMidDimRestoresSnapshotOnClear)
         };
 
         var failures = 0;

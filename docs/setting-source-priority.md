@@ -4,7 +4,7 @@
 范围：显示器设置在手动操作、每日曲线和前台应用自动化之间的归属与写入
 目标平台：沿用现有平台能力；本文件不代表任何尚未验证的平台支持
 
-相关方案：[`inactive-monitor-auto-dim-plan.md`](inactive-monitor-auto-dim-plan.md)。rank 0 的输出覆盖契约仍适用于该方案，但当前未实现不活动显示器变暗。
+相关方案：[`inactive-monitor-auto-dim-plan.md`](inactive-monitor-auto-dim-plan.md)。rank 0 已由自动变暗实现：策略经 App 层网关在胜出来源之后施加亮度输出覆盖（见 §5.4）。
 
 ---
 
@@ -31,7 +31,7 @@
 
 | 排名 | 来源 | 生效规则 |
 | --- | --- | --- |
-| 0 | 不活动显示器变暗（预留，未实现） | 作为输出覆盖在自动胜者之后应用，不参与来源比较，也不改写候选。 |
+| 0 | 不活动显示器变暗（已实现，见 §5.4） | 作为输出覆盖在自动胜者之后应用，不参与来源比较，也不改写候选。 |
 | 1 | 前台应用自动化 | 当前自动化选中的预设包含该设置项时胜出。未命中应用规则时沿用现有默认预设回退行为。 |
 | 2 | 每日曲线 | 对曲线支持的设置项提供持续更新的候选值；被更高排名压住时仍更新候选，待上层退出后使用最新值。 |
 | — | 手动控件、显式应用预设 | 一次性直接写入，不创建候选、不参与仲裁。写入后使该键的自动缓存失效，下一次自动刷新重新写入。 |
@@ -103,6 +103,8 @@ ClearOutputOverrideAsync(SettingKey key, CancellationToken cancellationToken)
 
 输出覆盖在自动胜者确定后应用，不进入来源排名、不改写或移除任何候选。覆盖与基础目标必须使用该 `SettingId` 对应的类型；VCP 亮度变暗值以百分比表示，由亮度写入处理器按该显示器能力映射到设备值。自动变暗只对 `Vcp(0x10)` 使用输出覆盖。
 
+自动变暗经 App 组合层的 `BrightnessOutputOverrideGateway` 接入上述契约（不是协调器新来源）：有亮度候选时仅透传 `Set/ClearOutputOverrideAsync`，清除时协调器重放当前赢家。协调器在无任何基础候选时仍按契约返回 `NoCandidate` 并拒绝单凭覆盖写设备；该情形（用户仅手动调过亮度）由网关在 App 层回退——变暗边缘读回的原始设备值作为快照暂存，无候选时以一次性手动写入完成变暗/恢复，协调器契约不变。
+
 所有自动硬件写入由仲裁协调器及其类型化处理器单一提交；手动一次性写入也只经过同一协调器的键锁和同一类型化写入器。来源提交方和输出策略不得直接调用平台后端写同一设置项。每显示器串行继续复用现有写入责任方；写入前重新校验最终目标，避免旧的排队目标覆盖新胜者。
 
 ## 6. 与现有流程的集成边界
@@ -110,7 +112,7 @@ ClearOutputOverrideAsync(SettingKey key, CancellationToken cancellationToken)
 - 手动 VCP 写入、HDR 开关、RGB/ICC 操作、刷新率与分辨率均改为 `SubmitManualAsync` 一次性直接写入；曲线调度写入和前台上自动化中的预设设置改为提交自动候选。非显示器设置和非仲裁设置不在此机制内。
 - 曲线现有支持的通道提交曲线候选；关闭曲线或该通道后撤销候选。曲线调度器不得绕过协调器直接写受仲裁的设置。
 - 自动应用预设应按来源整体替换候选集合；新预设缺少某个字段表示该来源不再提供它，由仲裁器回退至其他仍有效的自动来源。
-- 没有自动候选时不写设备，也不从“首次读取到的设备值”合成手动候选。`ISettingBaselineProvider` 与 `SettingBaselineProvider` 已删除。
+- 没有自动候选时不写设备，也不从“首次读取到的设备值”合成手动候选。`ISettingBaselineProvider` 与 `SettingBaselineProvider` 已删除。唯一例外是 App 层自动变暗网关的快照恢复：仅用于撤销本网关自己造成的变暗，且候选一旦出现即丢弃快照（见 §5.4）。
 - 当前应用自动化作用于选中的显示器，本实现保持该行为，不顺带改变自动化作用范围。
 - 设备不支持、能力检查失败或写入/读回失败时，记录并显示现有失败状态；不得把低排名值写入硬件并显示成高排名设置成功。失败不会自动删除仍有效的自动候选。
 - 显示模式变更继续使用现有试用、确认与定时回滚流程；仲裁不得绕过安全确认。显示模式试用失败、取消或回滚时恢复该来源上一次已确认的候选；原先没有已确认候选时撤销新候选，不留下从未确认的候选。手动显示模式操作仍是一次性写入。
@@ -145,6 +147,7 @@ ClearOutputOverrideAsync(SettingKey key, CancellationToken cancellationToken)
 - Core 契约检查：`SettingArbitrationTests` 覆盖上述归属、替换、隔离、并发、失败、输出覆盖、手动一次性写入和显示模式恢复路径。
 - 已执行 `$env:AVALONIA_TELEMETRY_OPTOUT = '1'` 与 `dotnet build .\MonitorControl.sln --no-restore -m:1 -v:minimal`：0 错误，2 个 NU1900 离线警告。
 - 已执行 `dotnet run --project .\tests\MonitorControl.Core.Tests\MonitorControl.Core.Tests.csproj --no-restore --no-build`：111/111 契约检查通过。
+- 与自动变暗合并后全量运行同一命令：131/131 契约检查通过（含网关 5 项）；未做实机验证。
 - 精确命令 `dotnet run --project .\tests\MonitorControl.Core.Tests\MonitorControl.Core.Tests.csproj` 在当前 worktree 仍报 `生成失败。请修复生成错误并重新运行。`（0 错误），未将其视为通过。
 - 未执行 Windows 实机、Linux 或物理显示器验证。
 

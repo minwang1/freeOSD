@@ -1,6 +1,6 @@
 # 非活动显示器自动变暗方案
 
-状态：方案（未实施）  
+状态：已实施（代码、契约检查与接线完成；Windows 实机行为待验证）  
 首发平台：Windows  目标显示器：同时连接多台且支持亮度写入的显示器
 
 相关方案：[`setting-source-priority.md`](setting-source-priority.md)。并行开发共用其中第 5 节接口契约；自动变暗不得旁路亮度仲裁协调器直接写硬件。
@@ -11,7 +11,7 @@
 
 启用后，鼠标所在显示器保持来源仲裁器当前选出的亮度目标。鼠标离开某显示器后，该屏独立等待默认 30 秒，随后通过亮度输出覆盖变暗至默认 25%。鼠标再次进入该显示器时清除覆盖，恢复当时有效的仲裁目标。
 
-活动亮度默认目标为 80%，作为 `Manual` 来源在没有更高优先级候选时的默认值。前台应用预设、用户应用的预设和亮度曲线按仲裁优先级覆盖这个默认目标。活动亮度、变暗亮度和等待时间可编辑；等待时间与两档亮度设置全局共用。
+没有“活动亮度”偏好：指针所在屏幕始终显示来源仲裁当前选出的目标（手动写入是一次性直写，不保留为基线候选）。变暗亮度与等待时间可编辑，全局共用；当该屏没有任何曲线/自动化亮度候选时，变暗边缘读回的设备原始亮度作为网关快照用于恢复（见 §8）。
 
 ## 2. 平台实现
 
@@ -58,7 +58,7 @@
 
 ### 生命周期和错误
 
-- 验证 80% 活动手动默认值、25% 变暗默认值、30 秒默认超时及其设置持久化。
+- 验证 25% 变暗默认值、30 秒默认超时、编辑器校验与设置持久化；活动屏不写入任何固定亮度目标。
 - 验证启用状态记忆、启动重建状态、禁用和正常退出时移除覆盖并应用当前仲裁目标。
 - 验证无亮度能力、读取坐标失败、布局不可用和 VCP 写入失败时不误报成功、不影响其他显示器。
 - 验证保存失败（磁盘满、文件被占用、目录只读）时调用方能收到失败、旧设置文件不被破坏、内存中的旧偏好继续生效；`NaN`/无穷亮度被拒绝。
@@ -71,17 +71,23 @@
 
 为减少并行冲突，自动变暗工作流不修改仲裁工作流拥有的共享 ViewModel、曲线调度器、预设写入流程和应用组合文件。设置界面、本地化与宿主注入由集成者合并时接线。代码修改后按仓库约定在独立 worktree 使用默认输出目录执行增量 solution build；测试仅在用户请求时运行。
 
-## 7. 设置页接线状态（当前）
+## 7. 实施状态（已接线，待实机验证）
 
-已完成（UI 与偏好持久化）：
+已合并到 `integration/arbitration-auto-dim`（先合入 arbitration，再叠加本功能）：
 
-- 设置页新增全局“自动变暗”卡片：标题 + 一句说明 + 开关 + 状态行；开关 `OneWay` 绑定 `AutoDimSettings.Enabled`，经 `AutoDimSettingsStore` 读写 `%LOCALAPPDATA%\MonitorControl\auto-dim-settings.json`（默认关闭）。
-- 开关行为遵循既有失败语义：`SaveAsync` 返回失败时开关保持上一个值（`OneWay` 绑定天然回滚）并显示本地化状态；成功时提示“已启用/已关闭”。文案全部走语言包（5 个语言），无平台分支。
-- 标题右侧紧跟一个“问号在圆圈内”的小型帮助图标（间距约 4 DIP），由新增的可复用“悬停说明控件”`Controls/HoverHelp` 提供（见 `UI-DESIGN.md` §11）：只有鼠标悬停该图标或键盘聚焦该图标才弹出完整说明，悬停标题/开关不触发，`Esc` 关闭，说明同时写入 `AutomationProperties.HelpText`/`Name`；卡片内只保留状态行，不常驻说明文字。悬浮窗由 Avalonia 原生 `ToolTip`/`ToolTipService` 管理生命周期（悬停/焦点/`Esc`），内容 `Border` 内边距四边 3 DIP；不采用手动 `Flyout` + 指针命中判断（弹层打开瞬间 owner 会收到“合成”`PointerExited`、指针又不在偏移弹层上，导致关闭→重开的周期闪烁）。
-- 能力门禁：`AutoDimAvailability`（`UnavailablePlatform` / `RuntimeNotConnected` / `Available`）由 App 组合注入；仅 `Available` 时开关可用。
+- 亮度输出覆盖网关 `BrightnessOutputOverrideGateway`（`src/MonitorControl.App/Services/`）已实现为 App 层适配器：有候选时透传协调器的 `Set/ClearOutputOverrideAsync((monitor, Vcp(0x10)), OutputOverride.BrightnessPercent(...))`；无候选（`NoCandidate`）时在变暗边缘读回原始设备亮度并以一次性手动写入完成变暗/恢复，失败时清除悬挂覆盖并上报。`SettingCoordinator` 契约（含无候选不写）未改。
+- App 组合（Windows）：单个 `WindowsPointerMonitor` 同时作指针与缓存布局 provider；构造网关与 `AutoDimPolicyService` 并 `AttachAutoDimPolicy`，`AutoDimAvailability.Available`；VM 开关与编辑器统一委托策略的 `SetSettingsAsync`（先持久化后采纳），不再自行经存储层保存。`Attach` 启动时由策略单次加载偏好（构造器不再预加载）。
+- 设置页卡片在原开关/状态行之外新增变暗亮度滑杆（%，0–100）与空闲超时输入（秒，Apply 时要求纯数字）及“应用”按钮：校验（有限数值、0–100、0–86400 秒）通过后才经策略持久化，失败回滚并显示本地化状态。文案 5 语言包同步。
+- 删除原 `ActiveBrightnessPercent` 死设置（其预设的“保留 Manual 默认值”已被仲裁设计废除）：记录、校验与存储 DTO 均已移除，存储 schema 仍为 1（旧文件多余字段被忽略），测试构造同步更新。
+- 生命周期：`AutoDimPolicyService` 随开关启停；应用关机时若有显示器仍被变暗，`OnShutdownRequested` 取消关机并 await `StopAutoDimBeforeExitAsync()` 清除全部覆盖后再退出（失败则保留窗口允许重试）；`Dispose` 仅作兜底。
+- 顺带清理 auto_dim 提交混入的与功能无关发布物：截屏 PNG 未合入，`FREESOD_HOVERHELP_PROBE` 环境诊断与其 `HoverHelp.LastTooltipReport` 已删除。
+- Linux 仍为 `UnavailablePlatform`（无全局指针能力）。
+- 验证：合并分支全量契约检查 131/131 通过（含网关 5 项）；两项原策略检查存在竞态/假时钟缺陷（在原始 auto_dim 分支上即失败），已改为等待首 tick/推进假时钟后确定性通过。真实多显示器 DDC/CI 行为仍须在 Windows 实机按实机清单验证，本节不作硬件声称。
 
-剩余运行时阻塞（有证据）：
+## 8. 集成笔记
 
-- 仓库中不存在 `IBrightnessOutputOverrideGateway` 的实现，也不存在 `setting-source-priority.md` §5 的仲裁协调器（`SettingKey` / `OutputOverride` / `SetOutputOverrideAsync` 等类型均未定义）；全仓检索只命中接口声明、策略服务的依赖声明与测试 fake `RecordingGateway`。
-- 因此 Windows 组合（`WindowsPointerMonitor` + `IMonitorLayoutProvider` + `AutoDimSettingsStore` 均可用）只能标注 `RuntimeNotConnected`：开关禁用并说明原因，未构造 `AutoDimPolicyService`，未向任何显示器写入。Linux 无全局指针能力，标注 `UnavailablePlatform`。
-- 解除阻塞需要：实现来源仲裁协调器与 `IBrightnessOutputOverrideGateway` 适配器，在 App 组合中构造 `AutoDimPolicyService(gateway, pointerMonitor, layoutProvider, settingsStore)`，`StartAsync`/`StopAsync` 跟随开关，并把 `AutoDimAvailability` 置为 `Available`。在此之前不得声称自动变暗已生效。
+- 写入路径唯一：策略只经 `IBrightnessOutputOverrideGateway` → 网关 → 协调器输出覆盖（或无候选时的一次性手动写入）；锁序为策略门（设置门 → 应用门）→ 每显示器门 → 协调器键锁 → 设备 I/O，无反向获取。
+- 线程：策略在线程池以 `ConfigureAwait(false)` 轮询与写入，网关委托直接转调 VM 的 gate-aware 包装，续延留在线程池；错误事件只 `Dispatcher.UIThread.Post` 到状态行，禁止在策略门内同步阻塞 UI 线程。
+- 恢复语义：有候选时恢复的是清除覆盖那一刻的当前赢家（变暗期间候选持续更新）；无候选时恢复变暗边缘读回的原始设备值。残余风险：快照生效期间若用户在该屏手动改亮度，恢复时可能被快照值覆盖一格——所有写入仍串行（仅值陈旧）、且指针在该屏时必先触发清除，实际罕见。
+- 百分比语义是设备最大值的绝对百分比，由 `VcpSettingWriter` 映射并读回校验，与策略期望一致；恢复走原始值避免百分比往返舍入漂移。
+- 变暗钳制（运行时，逐屏）：实际写入值 = `min(保存的变暗值, 触发瞬间该屏当前亮度的百分比)`。多屏亮度各不相同，因此 Apply 不与任何当前亮度比较（滑杆 0–100 即为该字段在 UI 的唯一上限）；逐屏当前百分比由网关在变暗边缘读回并换算，快照保留到清除为止作为重复 Set 的钳制基准（不得用已变暗的输出当基准）与候选消失时的手动恢复依据，设定高于当前亮度也绝不把屏幕调亮。超时输入框为自由文本，Apply 时要求纯数字（非数字/空弹窗提示“只允许输入数字”并拒绝保存），纯数字超过 86400 秒同样弹窗拒绝；状态行保留范围提示。

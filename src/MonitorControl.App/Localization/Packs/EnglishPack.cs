@@ -52,7 +52,7 @@ internal static class EnglishPack
             ["Settings.Version"] = "Version",
             // Global auto-dim: switch, hover help and status lines.
             ["Settings.AutoDim"] = "Auto-dim inactive displays",
-            ["Settings.AutoDimHelp"] = "Auto-dim only changes brightness: the display under the pointer keeps the target chosen by the current source (manual, preset, automation or curve), while the other screens are written a dimmer level after the idle timeout. Moving back clears the override and restores whichever target arbitration picks at that moment. One dim level and one idle timeout are shared by every display.",
+            ["Settings.AutoDimHelp"] = "The brightness of the display under the pointer will remain unchanged, while the other displays will automatically dim to the set level after the timeout and restore immediately when the pointer moves onto a dimmed display.",
             ["Settings.AutoDimEnabled"] = "Auto-dim is on.",
             ["Settings.AutoDimDisabled"] = "Auto-dim is off.",
             ["Settings.AutoDimRuntimeNotConnected"] = "The auto-dim preference was saved; this build has no brightness output override gateway (setting-source arbitration) connected yet, so nothing is written to the displays.",
@@ -66,6 +66,10 @@ internal static class EnglishPack
             ["Settings.AutoDimSettingsSaved"] = "Auto-dim settings saved.",
             ["Settings.AutoDimDimPercentRange"] = "Dim brightness must be a number between 0 and 100.",
             ["Settings.AutoDimIdleTimeoutRange"] = "Idle timeout must be a number between 0 and 86400 seconds.",
+            ["Settings.AutoDimTimeoutDigitsOnly"] = "The idle timeout accepts digits only. Clear the field and enter a whole number of seconds between 0 and 86400.",
+            ["Settings.AutoDimLimitTitle"] = "Limit exceeded",
+            ["Settings.AutoDimIdleTimeoutExceeds"] = "Idle timeout cannot exceed {0} seconds. Set it to no more than {0} seconds.",
+            ["确定"] = "OK",
             ["Settings.AutoDimStoreUnavailable"] = "The auto-dim settings store is unavailable.",
             // Accessible name of the hover-help control.
             ["Settings.HelpLabel"] = "Help",

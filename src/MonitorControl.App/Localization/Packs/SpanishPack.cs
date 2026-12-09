@@ -52,7 +52,7 @@ internal static class SpanishPack
             ["Settings.Version"] = "Versión",
             // Atenuación automática global: interruptor, ayuda al pasar el puntero y mensajes de estado.
             ["Settings.AutoDim"] = "Atenuación automática",
-            ["Settings.AutoDimHelp"] = "La atenuación automática solo cambia el brillo: la pantalla bajo el puntero mantiene el objetivo que elige la fuente actual (manual, perfil, automatización o curva) y las demás reciben un nivel más oscuro tras el tiempo de inactividad. Al volver se retira el ajuste y se restaura el objetivo que elige el arbitraje en ese momento. Todas las pantallas comparten un nivel de atenuación y un tiempo de inactividad.",
+            ["Settings.AutoDimHelp"] = "El brillo de la pantalla donde está el puntero se mantendrá sin cambios, mientras que las demás se reducirán automáticamente al nivel de atenuación configurado tras el tiempo de espera, y se restaurarán de inmediato cuando el puntero se mueva a una pantalla atenuada.",
             ["Settings.AutoDimEnabled"] = "Atenuación automática activada.",
             ["Settings.AutoDimDisabled"] = "Atenuación automática desactivada.",
             ["Settings.AutoDimRuntimeNotConnected"] = "La preferencia de atenuación se guardó; esta versión todavía no tiene conectada la pasarela de salida de brillo (coordinador de prioridad de fuentes), por lo que no se escribe nada en las pantallas.",
@@ -66,6 +66,10 @@ internal static class SpanishPack
             ["Settings.AutoDimSettingsSaved"] = "Configuración de atenuación automática guardada.",
             ["Settings.AutoDimDimPercentRange"] = "El brillo de atenuación debe ser un número entre 0 y 100.",
             ["Settings.AutoDimIdleTimeoutRange"] = "El tiempo de inactividad debe ser un número entre 0 y 86400 segundos.",
+            ["Settings.AutoDimTimeoutDigitsOnly"] = "El tiempo de inactividad solo admite dígitos. Borra el campo e ingresa un número entero de segundos entre 0 y 86400.",
+            ["Settings.AutoDimLimitTitle"] = "Se superó el límite",
+            ["Settings.AutoDimIdleTimeoutExceeds"] = "El tiempo de inactividad no puede superar los {0} segundos. Ajústalo a un máximo de {0} segundos.",
+            ["确定"] = "Aceptar",
             ["Settings.AutoDimStoreUnavailable"] = "El almacén de configuración de atenuación no está disponible.",
             // Nombre accesible del control de ayuda al pasar el puntero.
             ["Settings.HelpLabel"] = "Ayuda",

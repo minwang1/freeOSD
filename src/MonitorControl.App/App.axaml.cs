@@ -107,7 +107,7 @@ public partial class App : Application
                         new SettingKey(id, SettingId.Vcp(0x10)), OutputOverride.BrightnessPercent(percent), ct),
                     (id, ct) => viewModel.ClearOutputOverrideAsync(new SettingKey(id, SettingId.Vcp(0x10)), ct),
                     (id, value, ct) => viewModel.SubmitManualSettingAsync(id, SettingId.Vcp(0x10), value, ct),
-                    (id, ct) => viewModel.CaptureVcpRawAsync(id, 0x10, ct));
+                    (id, ct) => viewModel.CaptureVcpValueAsync(id, 0x10, ct));
                 viewModel.AttachAutoDimPolicy(new AutoDimPolicyService(gateway, pointerMonitor, pointerMonitor, autoDimStore));
                 desktop.MainWindow = _mainWindow = new MainWindow(viewModel, _appearanceMode, _accentColor, _language);
             }

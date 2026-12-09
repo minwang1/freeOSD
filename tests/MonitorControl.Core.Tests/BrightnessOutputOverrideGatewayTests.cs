@@ -22,13 +22,18 @@ internal static class BrightnessOutputOverrideGatewayTests
         public readonly Queue<SettingWriteResult> SetResults = new();
         public readonly Queue<SettingWriteResult> ClearResults = new();
         public readonly Queue<SettingWriteResult> ManualResults = new();
-        public readonly Queue<uint> Captures = new();
+        public readonly Queue<VcpValue> Captures = new();
+        public readonly List<double> SetPercents = [];
         public readonly List<SettingValue> ManualWrites = [];
         public int CaptureCount;
         public int ClearCount;
 
         public BrightnessOutputOverrideGateway Gateway => new(
-            (id, pct, ct) => Task.FromResult(SetResults.Dequeue()),
+            (id, pct, ct) =>
+            {
+                SetPercents.Add(pct);
+                return Task.FromResult(SetResults.Dequeue());
+            },
             (id, ct) =>
             {
                 ClearCount++;
@@ -65,7 +70,7 @@ internal static class BrightnessOutputOverrideGatewayTests
     public static async Task CandidatePresentSetAndClearPassThrough()
     {
         var harness = new Harness();
-        harness.Captures.Enqueue(80);
+        harness.Captures.Enqueue(new VcpValue(0x10, 80, 100));
         harness.SetResults.Enqueue(Applied());
         harness.ClearResults.Enqueue(Applied());
         var gateway = harness.Gateway;
@@ -80,7 +85,7 @@ internal static class BrightnessOutputOverrideGatewayTests
     public static async Task NoCandidateCapturesDimsAndRestoresRaw()
     {
         var harness = new Harness();
-        harness.Captures.Enqueue(80);
+        harness.Captures.Enqueue(new VcpValue(0x10, 80, 100));
         harness.SetResults.Enqueue(None());
         harness.ManualResults.Enqueue(Applied());
         harness.ClearResults.Enqueue(None());
@@ -99,8 +104,8 @@ internal static class BrightnessOutputOverrideGatewayTests
     public static async Task RepeatSetDoesNotRecaptureSnapshot()
     {
         var harness = new Harness();
-        harness.Captures.Enqueue(80);
-        harness.Captures.Enqueue(20); // 已变暗后的设备值；重复 Set 不得再捕获它
+        harness.Captures.Enqueue(new VcpValue(0x10, 80, 100));
+        harness.Captures.Enqueue(new VcpValue(0x10, 20, 100)); // 已变暗后的设备值；重复 Set 不得再捕获它
         harness.SetResults.Enqueue(None());
         harness.SetResults.Enqueue(None());
         harness.ManualResults.Enqueue(Applied());
@@ -123,7 +128,7 @@ internal static class BrightnessOutputOverrideGatewayTests
     public static async Task FailedManualDimClearsDanglingOverride()
     {
         var harness = new Harness();
-        harness.Captures.Enqueue(80);
+        harness.Captures.Enqueue(new VcpValue(0x10, 80, 100));
         harness.SetResults.Enqueue(None());
         harness.ManualResults.Enqueue(Failed());
         harness.ClearResults.Enqueue(Applied()); // 悬挂覆盖清理
@@ -138,7 +143,7 @@ internal static class BrightnessOutputOverrideGatewayTests
     public static async Task ClearWithCandidateDiscardsSnapshot()
     {
         var harness = new Harness();
-        harness.Captures.Enqueue(80);
+        harness.Captures.Enqueue(new VcpValue(0x10, 80, 100));
         harness.SetResults.Enqueue(None());
         harness.ManualResults.Enqueue(Applied());
         harness.ClearResults.Enqueue(Applied()); // 期间出现了候选，协调器恢复赢家
@@ -151,5 +156,77 @@ internal static class BrightnessOutputOverrideGatewayTests
 
         Check.Equal(1, harness.ManualWrites.Count);
         PercentIs(harness.ManualWrites[0], 25);
+    }
+    public static async Task DimAboveCurrentIsClampedOnCandidatePath()
+    {
+        var harness = new Harness();
+        // 当前亮度 30/200 = 15%；设定变暗 90% 不得把屏幕调亮到 90%，只能钳到当前 15%。
+        harness.Captures.Enqueue(new VcpValue(0x10, 30, 200));
+        harness.SetResults.Enqueue(Applied());
+        var gateway = harness.Gateway;
+
+        await gateway.SetBrightnessOverrideAsync(MonitorA, 90);
+
+        Check.Equal(1, harness.SetPercents.Count);
+        Check.Equal(15.0, harness.SetPercents[0], 1e-9);
+        Check.Equal(0, harness.ManualWrites.Count);
+    }
+
+    public static async Task DimAboveCurrentIsClampedOnNoCandidatePath()
+    {
+        var harness = new Harness();
+        harness.Captures.Enqueue(new VcpValue(0x10, 30, 100));
+        harness.SetResults.Enqueue(None());
+        harness.ManualResults.Enqueue(Applied());
+        harness.ClearResults.Enqueue(None());
+        harness.ManualResults.Enqueue(Applied());
+        var gateway = harness.Gateway;
+
+        await gateway.SetBrightnessOverrideAsync(MonitorA, 90);
+        Check.Equal(30.0, harness.SetPercents[0], 1e-9);
+        Check.Equal(1, harness.ManualWrites.Count);
+        PercentIs(harness.ManualWrites[0], 30);
+
+        // 恢复仍按变暗边缘捕获的原始值，与钳制后的变暗百分比无关。
+        await gateway.ClearBrightnessOverrideAsync(MonitorA);
+        Check.Equal(2, harness.ManualWrites.Count);
+        RawIs(harness.ManualWrites[1], 30);
+    }
+    public static async Task RepeatSetOnCandidatePathUsesSnapshotBasis()
+    {
+        var harness = new Harness();
+        // 当前亮度 80/100。首次变暗 90% 钳到 80%；候选路径曾在变暗后丢弃快照，
+        // 重复 Set（改变暗值再应用）会误读已变暗的设备输出当基准（捕获队列只有一项，
+        // 若重捕获会抛队空异常）。快照保留到清除后，重复 Set 应以快照 80% 为基准。
+        harness.Captures.Enqueue(new VcpValue(0x10, 80, 100));
+        harness.SetResults.Enqueue(Applied());
+        harness.SetResults.Enqueue(Applied());
+        var gateway = harness.Gateway;
+
+        await gateway.SetBrightnessOverrideAsync(MonitorA, 90);
+        await gateway.SetBrightnessOverrideAsync(MonitorA, 70);
+
+        Check.Equal(1, harness.CaptureCount);
+        Check.Equal(2, harness.SetPercents.Count);
+        Check.Equal(80.0, harness.SetPercents[0], 1e-9);
+        Check.Equal(70.0, harness.SetPercents[1], 1e-9);
+    }
+
+    public static async Task CandidateVanishingMidDimRestoresSnapshotOnClear()
+    {
+        var harness = new Harness();
+        // 变暗时有候选（Applied），变暗期间候选消失；清除时协调器已无候选（NoCandidate），
+        // 网关应以保留的快照原始值手动恢复，而不是把屏幕留在变暗值上。
+        harness.Captures.Enqueue(new VcpValue(0x10, 80, 100));
+        harness.SetResults.Enqueue(Applied());
+        harness.ClearResults.Enqueue(None());
+        harness.ManualResults.Enqueue(Applied());
+        var gateway = harness.Gateway;
+
+        await gateway.SetBrightnessOverrideAsync(MonitorA, 25);
+        await gateway.ClearBrightnessOverrideAsync(MonitorA);
+
+        Check.Equal(1, harness.ManualWrites.Count);
+        RawIs(harness.ManualWrites[0], 80);
     }
 }

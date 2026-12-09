@@ -39,7 +39,7 @@ public sealed partial class ControlViewModel : ObservableObject
     private string _autoDimStatusDetail = "";
     private bool _autoDimToggling;
     private bool _autoDimFaulted;
-    private string _autoDimDimPercentText = "25";
+    private double _autoDimDimPercent = 25;
     private string _autoDimIdleTimeoutSecondsText = "30";
     private AsyncCommand? _toggleAutoDimCommand;
     private AsyncCommand? _applyAutoDimSettingsCommand;
@@ -70,26 +70,42 @@ public sealed partial class ControlViewModel : ObservableObject
     /// <summary>Whether any display currently carries a dim override; gates the shutdown restore.</summary>
     public bool HasActiveAutoDimOverrides => _autoDimPolicy?.States.Any(static state => state.IsDimmed) == true;
 
+    /// <summary>
+    /// Set by the owning window: shows a modal message when an editor value exceeds its limit on
+    /// Apply (dim percent above 100, idle timeout above 24 h, or dim level above the current
+    /// brightness). Null in tests/headless hosts — the status line still reports the rejection.
+    /// </summary>
+    public Func<string, string, Task>? ShowAutoDimLimitDialogAsync { get; set; }
+
     /// <summary>Flips the persisted preference through the policy, rolling the switch back on failure.</summary>
     public AsyncCommand ToggleAutoDimCommand =>
         _toggleAutoDimCommand ??= new AsyncCommand(ToggleAutoDimAsync, () => CanToggleAutoDim);
 
     /// <summary>Commits the dim-level / idle-timeout editors through the policy (persist-then-adopt).</summary>
     public AsyncCommand ApplyAutoDimSettingsCommand =>
-        _applyAutoDimSettingsCommand ??= new AsyncCommand(ApplyAutoDimSettingsAsync, () => CanEditAutoDimSettings);
+        _applyAutoDimSettingsCommand ??= new AsyncCommand(ApplyAutoDimSettingsAsync, () => CanApplyAutoDimSettings);
 
-    /// <summary>Dim brightness editor text (percent); validated on apply, never written unvalidated.</summary>
-    public string AutoDimDimPercentText
+    /// <summary>Dim brightness slider value (percent, 0–100 by the slider's own range).</summary>
+    public double AutoDimDimPercent
     {
-        get => _autoDimDimPercentText;
-        set => SetField(ref _autoDimDimPercentText, value);
+        get => _autoDimDimPercent;
+        set
+        {
+            if (SetField(ref _autoDimDimPercent, value)) RaiseAutoDimDirtyChanged();
+        }
     }
 
-    /// <summary>Idle timeout editor text (seconds); validated on apply against the policy limits.</summary>
+    /// <summary>
+    /// Idle timeout editor text (whole seconds). Input is free text; Apply requires digits only
+    /// and rejects anything else with a popup (see ApplyAutoDimSettingsAsync).
+    /// </summary>
     public string AutoDimIdleTimeoutSecondsText
     {
         get => _autoDimIdleTimeoutSecondsText;
-        set => SetField(ref _autoDimIdleTimeoutSecondsText, value);
+        set
+        {
+            if (SetField(ref _autoDimIdleTimeoutSecondsText, value)) RaiseAutoDimDirtyChanged();
+        }
     }
 
     /// <summary>
@@ -98,6 +114,32 @@ public sealed partial class ControlViewModel : ObservableObject
     /// </summary>
     public bool CanEditAutoDimSettings =>
         _autoDimAvailability == AutoDimAvailability.Available && _autoDimPolicy is not null && !_autoDimToggling && !_autoDimFaulted;
+
+    /// <summary>
+    /// Whether the editors hold unsaved changes and Apply may run. Anything that differs from the
+    /// persisted settings counts — including a non-digit timeout text, which must stay clickable
+    /// so Apply can reject it with the digits-only popup instead of stranding the field.
+    /// </summary>
+    public bool CanApplyAutoDimSettings => CanEditAutoDimSettings && IsAutoDimSettingsDirty;
+
+    private bool IsAutoDimSettingsDirty
+    {
+        get
+        {
+            if (_autoDimDimPercent != _autoDimSettings.DimBrightnessPercent) return true;
+
+            var text = _autoDimIdleTimeoutSecondsText.Trim();
+            if (!IsDigitsOnly(text)) return true;
+            return !double.TryParse(text, NumberStyles.Float, CultureInfo.InvariantCulture, out var seconds)
+                || seconds != _autoDimSettings.IdleTimeout.TotalSeconds;
+        }
+    }
+
+    private void RaiseAutoDimDirtyChanged()
+    {
+        OnPropertyChanged(nameof(CanApplyAutoDimSettings));
+        ApplyAutoDimSettingsCommand.RaiseCanExecuteChanged();
+    }
 
     private string LocalizeAutoDimStatus()
     {
@@ -256,27 +298,46 @@ public sealed partial class ControlViewModel : ObservableObject
     /// Validates the editor texts and commits them through the policy (which persists first, then
     /// adopts and, when already enabled, re-applies the dim level to dimmed screens). Invalid input
     /// never reaches the store: the status line names the offending field and its accepted range.
+    /// Values above a field's maximum (24 h timeout) are blocked with a modal popup as well, so
+    /// they can never be saved. The dim level is NOT compared with any brightness here: displays
+    /// have different current brightness, so the per-screen runtime clamp in the gateway
+    /// (min of saved level and that screen's brightness at the dim instant) owns that rule; the
+    /// slider range (0–100) is this field's only Apply-time limit.
     /// </summary>
     private async Task ApplyAutoDimSettingsAsync()
     {
         if (!CanEditAutoDimSettings || _autoDimPolicy is null) return;
 
-        if (!TryParseEditorNumber(_autoDimDimPercentText, AutoDimSettings.MinimumPercent, AutoDimSettings.MaximumPercent, out var dimPercent))
+        // The slider's own 0–100 range makes an over-limit dim percent unreachable from the UI;
+        // clamp defensively anyway so a mirrored out-of-range file value can never be saved back.
+        var dimPercent = Math.Clamp(_autoDimDimPercent, AutoDimSettings.MinimumPercent, AutoDimSettings.MaximumPercent);
+
+        var maxTimeoutSeconds = AutoDimSettings.MaximumIdleTimeout.TotalSeconds;
+        if (!IsDigitsOnly(_autoDimIdleTimeoutSecondsText))
         {
-            _autoDimStatus = "Settings.AutoDimDimPercentRange";
-            _autoDimStatusDetail = "";
-            OnPropertyChanged(nameof(AutoDimStatus));
-            OnPropertyChanged(nameof(HasAutoDimStatus));
+            SetAutoDimRangeStatus("Settings.AutoDimIdleTimeoutRange");
+            await ShowAutoDimLimitAsync("Settings.AutoDimTimeoutDigitsOnly").ConfigureAwait(true);
             return;
         }
 
-        var maxTimeoutSeconds = AutoDimSettings.MaximumIdleTimeout.TotalSeconds;
-        if (!TryParseEditorNumber(_autoDimIdleTimeoutSecondsText, 0, maxTimeoutSeconds, out var timeoutSeconds))
+        if (!TryParseEditorFinite(_autoDimIdleTimeoutSecondsText, out var timeoutSeconds))
         {
-            _autoDimStatus = "Settings.AutoDimIdleTimeoutRange";
-            _autoDimStatusDetail = "";
-            OnPropertyChanged(nameof(AutoDimStatus));
-            OnPropertyChanged(nameof(HasAutoDimStatus));
+            SetAutoDimRangeStatus("Settings.AutoDimIdleTimeoutRange");
+            return;
+        }
+
+        if (timeoutSeconds > maxTimeoutSeconds)
+        {
+            SetAutoDimRangeStatus("Settings.AutoDimIdleTimeoutRange");
+            await ShowAutoDimLimitAsync(
+                "Settings.AutoDimIdleTimeoutExceeds",
+                maxTimeoutSeconds.ToString("0.##", CultureInfo.InvariantCulture)).ConfigureAwait(true);
+            return;
+        }
+
+        if (timeoutSeconds < 0)
+        {
+            SetAutoDimRangeStatus("Settings.AutoDimIdleTimeoutRange");
             return;
         }
 
@@ -312,15 +373,16 @@ public sealed partial class ControlViewModel : ObservableObject
         }
     }
 
-    /// <summary>Adopts policy settings as the mirror and refreshes switch + editor texts from them.</summary>
+    /// <summary>Adopts policy settings as the mirror and refreshes switch + editors from them.</summary>
     private void MirrorAutoDimSettings(AutoDimSettings settings)
     {
         _autoDimSettings = settings;
-        _autoDimDimPercentText = settings.DimBrightnessPercent.ToString("0.##", CultureInfo.InvariantCulture);
+        _autoDimDimPercent = settings.DimBrightnessPercent;
         _autoDimIdleTimeoutSecondsText = settings.IdleTimeout.TotalSeconds.ToString("0.##", CultureInfo.InvariantCulture);
         OnPropertyChanged(nameof(AutoDimEnabled));
-        OnPropertyChanged(nameof(AutoDimDimPercentText));
+        OnPropertyChanged(nameof(AutoDimDimPercent));
         OnPropertyChanged(nameof(AutoDimIdleTimeoutSecondsText));
+        OnPropertyChanged(nameof(CanApplyAutoDimSettings));
     }
 
     private void RaiseAutoDimCommands()
@@ -328,17 +390,44 @@ public sealed partial class ControlViewModel : ObservableObject
         ToggleAutoDimCommand.RaiseCanExecuteChanged();
         ApplyAutoDimSettingsCommand.RaiseCanExecuteChanged();
         OnPropertyChanged(nameof(CanEditAutoDimSettings));
+        OnPropertyChanged(nameof(CanApplyAutoDimSettings));
     }
 
-    private static bool TryParseEditorNumber(string? text, double minimum, double maximum, out double value)
+    private void SetAutoDimRangeStatus(string statusKey)
+    {
+        _autoDimStatus = statusKey;
+        _autoDimStatusDetail = "";
+        OnPropertyChanged(nameof(AutoDimStatus));
+        OnPropertyChanged(nameof(HasAutoDimStatus));
+    }
+
+    /// <summary>Shows the modal limit popup through the window callback; the status line remains.</summary>
+    private async Task ShowAutoDimLimitAsync(string messageKey, params string[] args)
+    {
+        if (ShowAutoDimLimitDialogAsync is not { } show) return;
+        var title = Localize("Settings.AutoDimLimitTitle");
+        var message = LocalizationService.LocalizeFormat(messageKey, args);
+        await show(title, message).ConfigureAwait(true);
+    }
+
+    /// <summary>True when the timeout text is a non-empty run of ASCII digits (whole seconds).</summary>
+    private static bool IsDigitsOnly(string? text)
+    {
+        var trimmed = text?.Trim() ?? "";
+        return trimmed.Length > 0 && trimmed.All(static c => c is >= '0' and <= '9');
+    }
+
+    private static bool TryParseEditorFinite(string? text, out double value)
     {
         // Current culture first (users type decimal commas where that is customary), invariant as
         // fallback for files/values formatted invariantly. NaN/Infinity parse successfully in .NET,
         // so finiteness is checked explicitly — the same trap AutoDimSettings.Validate guards.
+        // Range checks live in the caller so exceeding a maximum can be reported differently
+        // (popup) from a plain unparseable or below-minimum value (status line).
         if (double.TryParse(text, NumberStyles.Float, CultureInfo.CurrentCulture, out value) ||
             double.TryParse(text, NumberStyles.Float, CultureInfo.InvariantCulture, out value))
         {
-            return double.IsFinite(value) && value >= minimum && value <= maximum;
+            return double.IsFinite(value);
         }
 
         value = 0;

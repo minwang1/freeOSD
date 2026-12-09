@@ -9,7 +9,7 @@ Separate user commands from continuously active automation. Manual actions alway
 - Manual commands: control-panel changes, explicit profile application, and ICC/RGB actions from the color panel. These use the typed setting writers directly under the existing per-monitor gate.
 - Automated source 1: foreground-application profile automation.
 - Automated source 2: curve scheduling. A channel is active when its curve channel is enabled and its curve task is running. The automatic/manual curve mode chooses the curve shape; disabling solar mode still schedules the saved manual curve.
-- Reserve priority 0 for inactive-monitor dimming. Do not implement this source in this change.
+- Reserve priority 0 for inactive-monitor dimming. Do not implement this source in this change. (Implemented later via the brightness output override gateway in `BrightnessOutputOverrideGateway`, merged on `integration/arbitration-auto-dim`; see `docs/inactive-monitor-auto-dim-plan.md` §7–§8.)
 - Priority applies per monitor and setting key. A foreground profile suppresses a curve only for keys both sources provide; unrelated keys remain active.
 
 ## State and write flow

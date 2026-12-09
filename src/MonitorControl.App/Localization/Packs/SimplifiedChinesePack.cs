@@ -39,7 +39,7 @@ internal static class SimplifiedChinesePack
         ["Settings.Version"] = "版本",
         // 全局自动变暗：开关、悬停说明与状态提示。
         ["Settings.AutoDim"] = "自动变暗",
-        ["Settings.AutoDimHelp"] = "自动变暗只调整亮度：鼠标所在显示器保持当前来源（手动、预设、自动化或曲线）选出的亮度，其它屏幕在空闲超时后写入较暗的亮度；鼠标回到该屏即清除，恢复此刻仲裁选出的目标。全部显示器共用一档变暗亮度和一个空闲时间。",
+        ["Settings.AutoDimHelp"] = "鼠标所在屏幕的亮度将保持不变，其余屏幕将在超时后自动降为设定的变暗亮度，鼠标移动到变暗屏幕后立刻恢复。",
         ["Settings.AutoDimEnabled"] = "已启用自动变暗。",
         ["Settings.AutoDimDisabled"] = "已关闭自动变暗。",
         ["Settings.AutoDimRuntimeNotConnected"] = "自动变暗偏好已保存；当前版本尚未接入亮度输出仲裁（来源优先级协调器），不会写入显示器。",
@@ -53,6 +53,10 @@ internal static class SimplifiedChinesePack
         ["Settings.AutoDimSettingsSaved"] = "自动变暗设置已保存。",
         ["Settings.AutoDimDimPercentRange"] = "变暗亮度必须是 0 到 100 之间的数值。",
         ["Settings.AutoDimIdleTimeoutRange"] = "空闲超时必须是 0 到 86400 秒之间的数值。",
+        ["Settings.AutoDimTimeoutDigitsOnly"] = "超时只允许输入数字。请清空后重新输入 0–86400 之间的整数秒数。",
+        ["Settings.AutoDimLimitTitle"] = "设置超出上限",
+        ["Settings.AutoDimIdleTimeoutExceeds"] = "空闲超时不能超过 {0} 秒。请将空闲时间设为不超过 {0} 秒的数值。",
+        ["确定"] = "确定",
         ["Settings.AutoDimStoreUnavailable"] = "自动变暗设置存储不可用。",
         // 悬停说明控件的可访问名称。
         ["Settings.HelpLabel"] = "说明",
