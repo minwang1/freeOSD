@@ -115,6 +115,20 @@ internal static class MonitorStableKeyTests
         Check.Equal(before + 2, WindowsMonitorInfoRegistry.MissRefreshCount);
     }
 
+    /// <summary>Concurrent misses for one key refresh exactly once per generation (DCL).</summary>
+    public static void RegistryConcurrentMissesRefreshOnce()
+    {
+        WindowsMonitorInfoRegistry.ReplaceAll([]);
+        var before = WindowsMonitorInfoRegistry.MissRefreshCount;
+
+        System.Threading.Tasks.Parallel.For(0, 8, i =>
+        {
+            WindowsMonitorInfoRegistry.TryGetGdiName("missing-concurrent-key", out var _gdi);
+        });
+
+        Check.Equal(before + 1, WindowsMonitorInfoRegistry.MissRefreshCount);
+    }
+
     /// <summary>The same inputs always derive the same key; different serials never collide here.</summary>
     public static void DerivationIsDeterministic()
     {

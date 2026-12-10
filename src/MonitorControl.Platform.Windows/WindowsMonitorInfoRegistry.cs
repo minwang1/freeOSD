@@ -43,42 +43,38 @@ internal sealed record MonitorInfoEntry(
 /// </summary>
 internal static class WindowsMonitorInfoRegistry
 {
-    private static readonly object Gate = new();
-    private static readonly Dictionary<string, MonitorInfoEntry> Entries = new(StringComparer.OrdinalIgnoreCase);
-    // Stable keys that a targeted refresh already failed to resolve in this discovery
-    // generation (e.g. legacy slot-fallback monitors, which are never registered). Caching
-    // the miss bounds registry sweeps to once per key per generation instead of one full
-    // DisplayConfig+EDID enumeration per HDR/mode call.
-    private static readonly HashSet<string> Misses = new(StringComparer.OrdinalIgnoreCase);
+    // Double-checked locking over an immutable snapshot:
+    //  - reads hit the volatile snapshot with no lock (fast path);
+    //  - a miss takes RefreshGate, re-checks the snapshot (second check), then re-checks
+    //    the per-generation miss cache before paying one full enumeration;
+    //  - ReplaceAll (discovery) also takes RefreshGate and bumps the generation, so a
+    //    refresh that started in the previous generation can never poison the new one.
+    private static readonly object RefreshGate = new();
+    private static volatile IReadOnlyDictionary<string, MonitorInfoEntry> _snapshot =
+        new Dictionary<string, MonitorInfoEntry>(StringComparer.OrdinalIgnoreCase);
+    // Only mutated under RefreshGate; reads there are lock-protected (no volatile long in C#).
+    private static long _generation;
+    private static readonly Dictionary<string, long> MissesByKey = new(StringComparer.OrdinalIgnoreCase);
 
     internal static int MissRefreshCount { get; private set; }
 
     public static void ReplaceAll(IEnumerable<MonitorInfoEntry> entries)
     {
-        lock (Gate)
+        lock (RefreshGate)
         {
-            Entries.Clear();
-            Misses.Clear();
+            var fresh = new Dictionary<string, MonitorInfoEntry>(StringComparer.OrdinalIgnoreCase);
             foreach (var entry in entries)
-                Entries[entry.StableKey] = entry;
+                fresh[entry.StableKey] = entry;
+            _snapshot = fresh;
+            _generation++;
+            MissesByKey.Clear();
         }
     }
 
-    public static MonitorInfoEntry? Find(string stableKey)
-    {
-        lock (Gate)
-        {
-            return Entries.TryGetValue(stableKey, out var entry) ? entry : null;
-        }
-    }
+    public static MonitorInfoEntry? Find(string stableKey) =>
+        _snapshot.TryGetValue(stableKey, out var entry) ? entry : null;
 
-    public static IReadOnlyList<MonitorInfoEntry> Snapshot()
-    {
-        lock (Gate)
-        {
-            return Entries.Values.ToArray();
-        }
-    }
+    public static IReadOnlyList<MonitorInfoEntry> Snapshot() => _snapshot.Values.ToArray();
 
     public static bool TryGetGdiName(string stableKey, out string gdiName)
     {
@@ -88,45 +84,64 @@ internal static class WindowsMonitorInfoRegistry
             return true;
         }
 
-        lock (Gate)
+        lock (RefreshGate)
         {
-            if (Misses.Contains(stableKey))
+            if (Find(stableKey) is { } rechecked)
+            {
+                gdiName = rechecked.GdiName;
+                return true;
+            }
+
+            if (MissesByKey.TryGetValue(stableKey, out var missGeneration) && missGeneration == _generation)
             {
                 gdiName = string.Empty;
                 return false;
             }
-        }
 
-        lock (Gate) MissRefreshCount++;
-        RefreshFromTargets();
-        if (Find(stableKey) is { } refreshed)
-        {
-            gdiName = refreshed.GdiName;
-            return true;
-        }
+            MissRefreshCount++;
+            var targets = WindowsMonitorBackend.ReadActiveTargetInfos();
+            var fresh = new Dictionary<string, MonitorInfoEntry>(StringComparer.OrdinalIgnoreCase);
+            foreach (var pair in ComputeKeys(targets))
+            {
+                var refreshed = ToEntry(pair.Inputs, pair.StableKey, null, null);
+                fresh[refreshed.StableKey] = refreshed;
+            }
 
-        lock (Gate) Misses.Add(stableKey);
-        gdiName = string.Empty;
-        return false;
+            _snapshot = fresh;
+            _generation++;
+            MissesByKey.Clear();
+            if (fresh.TryGetValue(stableKey, out var refreshedEntry))
+            {
+                gdiName = refreshedEntry.GdiName;
+                return true;
+            }
+
+            MissesByKey[stableKey] = _generation;
+            gdiName = string.Empty;
+            return false;
+        }
     }
 
     /// <summary>
-    /// Recomputes keys for every active target and merges in only entries whose key is not
-    /// already registered — a refresh never rewrites an existing key's GDI mapping (discovery
-    /// ReplaceAll remains the authoritative full update).
+    /// Recomputes keys for every active target and replaces the snapshot wholesale
+    /// (the enumeration is the current topology truth, so GDI mappings are corrected
+    /// and vanished entries pruned).
     /// </summary>
     public static void RefreshFromTargets()
     {
-        var targets = WindowsMonitorBackend.ReadActiveTargetInfos();
-        var keyed = ComputeKeys(targets);
-        lock (Gate)
+        lock (RefreshGate)
         {
-            foreach (var pair in keyed)
+            var targets = WindowsMonitorBackend.ReadActiveTargetInfos();
+            var fresh = new Dictionary<string, MonitorInfoEntry>(StringComparer.OrdinalIgnoreCase);
+            foreach (var pair in ComputeKeys(targets))
             {
                 var entry = ToEntry(pair.Inputs, pair.StableKey, null, null);
-                if (!Entries.ContainsKey(entry.StableKey))
-                    Entries[entry.StableKey] = entry;
+                fresh[entry.StableKey] = entry;
             }
+
+            _snapshot = fresh;
+            _generation++;
+            MissesByKey.Clear();
         }
     }
 

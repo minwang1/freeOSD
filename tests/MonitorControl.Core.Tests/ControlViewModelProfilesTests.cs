@@ -338,7 +338,18 @@ internal static class ControlViewModelProfilesTests
 
         harness.Foreground.CurrentExecutablePath = "game.exe";
         harness.Vm.IsAutomationEnabled = true;
-        await harness.WaitForAsync(() => harness.Backend.HasWrittenTo(SlotA), "PA written to A");
+        try
+        {
+            await harness.WaitForAsync(() => harness.Backend.HasWrittenTo(SlotA), "PA written to A");
+        }
+        catch (InvalidOperationException)
+        {
+            var suppressed = (bool)typeof(ControlViewModel).GetField("_suppressProfilesPageWriteBack",
+                System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!.GetValue(harness.Vm)!;
+            throw new InvalidOperationException(
+                $"PA not written: enabled={harness.Vm.IsAutomationEnabled}; suppressed={suppressed}; status={harness.Vm.AutomationStatus}; " +
+                $"selected={harness.Vm.SelectedMonitor?.Id.Value}; rules={harness.Vm.AutomationRules.Count}; writes={harness.Backend.Writes.Count}");
+        }
         Check.False(harness.Backend.HasWrittenTo(SlotB), "PB must not be written to B");
 
         var writesToA = harness.Backend.Writes.Count(write => write.Monitor.Value == SlotA);
@@ -860,6 +871,32 @@ internal static class ControlViewModelProfilesTests
         await harness.InitializeAsync();
         await harness.WaitForAsync(() => !harness.Vm.IsLoading, "initial load finished");
         Check.True(((ICommand)harness.Vm.SaveProfileCommand).CanExecute(null));
+    }
+
+    /// <summary>
+    /// Legacy ownership is decided by the identity recorded in the profiles themselves:
+    /// deleting the profile whose (name, identity) the legacy default resolves to clears
+    /// it, even when the other same-named twin survives — and the survivor is untouched.
+    /// </summary>
+    public static async Task LegacyDefaultClearedWhenOwningProfileDeleted()
+    {
+        var automation = new ApplicationAutomationSettings([], [], false, "Game");
+        using var harness = new VmHarness(
+            profiles: [BrightnessProfile("Game", SlotA, 80), BrightnessProfile("Game", SlotB, 60)],
+            automation: automation);
+        await harness.InitializeAsync();
+        harness.Vm.ConfirmProfileDeletionAsync = _ => Task.FromResult(true);
+
+        // A is selected; deleting A's Game clears the legacy default (its name+identity
+        // record is exactly the deleted profile), while B's Game profile itself remains.
+        ((ICommand)harness.Vm.DeleteProfileCommand).Execute(null);
+        await harness.WaitForAsync(
+            () => harness.Vm.Profiles.All(profile => profile.MonitorIdentity != SlotA),
+            "A Game removed");
+        await harness.WaitForAsync(
+            () => harness.ReloadAutomationAsync().GetAwaiter().GetResult().LegacyDefaultProfileName is null,
+            "legacy default cleared in file");
+        Check.True(harness.Vm.Profiles.Any(profile => profile.Name == "Game" && profile.MonitorIdentity == SlotB));
     }
 
     /// <summary>Construction plus initialization converges to the seeded per-monitor state.</summary>

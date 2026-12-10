@@ -146,12 +146,12 @@ public sealed partial class ControlViewModel : ObservableObject
         // scoped to it, so a same-named profile on another monitor keeps its automation.
         var deletedProfile = SelectedProfile;
         var deletedIdentity = deletedProfile.MonitorIdentity;
-        var deletedMonitor = Monitors.FirstOrDefault(monitor =>
-            string.Equals(monitor.Id.Value, deletedIdentity, StringComparison.OrdinalIgnoreCase));
+        // Legacy ownership is decided directly against the profiles' recorded identities —
+        // the owning monitor need not be currently discovered for the check to be correct.
         var legacyBelongsToDeleted =
             string.Equals(_legacyDefaultProfileName, profileName, StringComparison.OrdinalIgnoreCase) &&
-            FindProfileByName(_legacyDefaultProfileName, deletedMonitor) is { } legacyProfile &&
-            SameMonitorIdentity(legacyProfile.MonitorIdentity, deletedIdentity);
+            Profiles.Any(profile => string.Equals(profile.Name, _legacyDefaultProfileName, StringComparison.OrdinalIgnoreCase) &&
+                                    SameMonitorIdentity(profile.MonitorIdentity, deletedIdentity));
         try
         {
             if (!await _profileStore.DeleteAsync(profileName, deletedProfile.MonitorIdentity))
@@ -802,11 +802,9 @@ public sealed partial class ControlViewModel : ObservableObject
                     _automationDefaults = renamedDefaults;
                     cascaded = true;
                 }
-                var legacyMonitor = Monitors.FirstOrDefault(monitor =>
-                    string.Equals(monitor.Id.Value, draft.MonitorIdentity, StringComparison.OrdinalIgnoreCase));
                 if (string.Equals(_legacyDefaultProfileName, originalName, StringComparison.OrdinalIgnoreCase) &&
-                    FindProfileByName(_legacyDefaultProfileName, legacyMonitor) is { } legacyProfile &&
-                    SameMonitorIdentity(legacyProfile.MonitorIdentity, draft.MonitorIdentity))
+                    Profiles.Any(profile => string.Equals(profile.Name, _legacyDefaultProfileName, StringComparison.OrdinalIgnoreCase) &&
+                                            SameMonitorIdentity(profile.MonitorIdentity, draft.MonitorIdentity)))
                 {
                     _legacyDefaultProfileName = draft.Name;
                     cascaded = true;
@@ -947,6 +945,10 @@ public sealed partial class ControlViewModel : ObservableObject
         RefreshProfilesPageState();
     }
 
+    // Known limitation (accepted, see plan.md TODO): a keyless rule whose named profile is
+    // deleted is not cascade-removed. Resolution is by name through Profiles, so after the
+    // reload it either resolves to nothing or to a same-named survivor twin. Keyed rules
+    // always cascade correctly by their stamped MonitorKey.
     private string? KeyOfRule(ApplicationProfileRule rule)
     {
         if (!string.IsNullOrWhiteSpace(rule.MonitorKey)) return rule.MonitorKey;

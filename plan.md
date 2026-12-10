@@ -260,3 +260,8 @@ P6 发布、性能与旧实现退役
 | .NET 构建 | 已通过 | `$env:AVALONIA_TELEMETRY_OPTOUT = '1'`；`dotnet build .\MonitorControl.sln --no-restore -m:1 -v:minimal`；0 错误，2 个 NU1900 离线警告。 |
 | C# Core 契约检查 | 已通过（无 build 运行） | `dotnet run --project .\tests\MonitorControl.Core.Tests\MonitorControl.Core.Tests.csproj --no-restore --no-build`；111/111 检查通过。精确命令 `dotnet run --project .\tests\MonitorControl.Core.Tests\MonitorControl.Core.Tests.csproj` 在当前 worktree 报 `生成失败。请修复生成错误并重新运行。`（0 错误），未通过；该项目是无第三方测试依赖的控制台检查器，不是 `dotnet test` 项目。 |
 | Windows 实机验证 | 未执行 | 当前尚未检查物理显示器 P/Invoke 和写入行为。 |
+
+## 10. 待办（后续通过交互方法规避）
+
+- 重扫途中报错时清旧控件的判定目前用控件归属作代理（空控件/部分加载会误判），且失败分支不重建预设页状态；切屏途中报错同理。后续改为显式比较扫描前选中与当前选中，并以交互提示（明确失败状态+重新扫描入口）规避，不再用控件代理推断。
+- 无键（遗留形态）自动化规则在档案被删后不被级联清理，与同名双胞胎共存时按名解析到幸存档案——已知限制，见 `KeyOfRule` 注释。

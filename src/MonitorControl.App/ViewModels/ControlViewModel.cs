@@ -97,6 +97,12 @@ public sealed partial class ControlViewModel : ObservableObject
     // selections from clearing collections) into the intent setters below; those must be
     // ignored so a rebuild can never delete stored defaults or selections as a side effect.
     private bool _suppressProfilesPageWriteBack;
+    // Serializes profiles-page rebuilds with public intent setters: a setter arriving while
+    // a background-thread rebuild is in flight waits for it to finish instead of having its
+    // intent silently swallowed by the write-back suppression below. The rebuild itself is
+    // synchronous and never awaits, so the wait is bounded and tiny. Same-thread re-entry
+    // (binding write-back during the rebuild) is still handled by the flag.
+    private readonly object _profilesPageRefreshGate = new();
     private readonly Task _profilesLoadTask;
     private readonly Task _automationLoadTask;
     private Task? _profilesAndAutomationLoadsForTests;
@@ -372,9 +378,12 @@ public sealed partial class ControlViewModel : ObservableObject
                 SetField(ref _isAutomationEnabled, value);
                 return;
             }
-            if (!SetField(ref _isAutomationEnabled, value)) return;
-            _ = SetAutomationEnabledAsync(value);
-            _ = SaveAutomationRulesAsync();
+            lock (_profilesPageRefreshGate)
+            {
+                if (!SetField(ref _isAutomationEnabled, value)) return;
+                _ = SetAutomationEnabledAsync(value);
+                _ = SaveAutomationRulesAsync();
+            }
         }
     }
 
@@ -415,10 +424,13 @@ public sealed partial class ControlViewModel : ObservableObject
         set
         {
             if (_suppressProfilesPageWriteBack) return;
-            if (!SetField(ref _defaultAutomationProfile, value)) return;
-            UpdateAutomationDefaultForCurrentMonitor(value);
-            _ = SaveAutomationRulesAsync();
-            RefreshProfilesPageState();
+            lock (_profilesPageRefreshGate)
+            {
+                if (!SetField(ref _defaultAutomationProfile, value)) return;
+                UpdateAutomationDefaultForCurrentMonitor(value);
+                _ = SaveAutomationRulesAsync();
+                RefreshProfilesPageState();
+            }
         }
     }
 
@@ -480,6 +492,8 @@ public sealed partial class ControlViewModel : ObservableObject
     // user intent only; internal code writes through the Core setters under the write-back guard.
     private void RefreshProfilesPageState(MonitorProfile? preferredSelection = null)
     {
+        lock (_profilesPageRefreshGate)
+        {
         var wasSuppressed = _suppressProfilesPageWriteBack;
         _suppressProfilesPageWriteBack = true;
         try
@@ -550,6 +564,7 @@ public sealed partial class ControlViewModel : ObservableObject
         finally
         {
             _suppressProfilesPageWriteBack = wasSuppressed;
+        }
         }
     }
 
@@ -650,8 +665,11 @@ public sealed partial class ControlViewModel : ObservableObject
             // (the bound list clears its selection mid-rebuild) are ignored; the rebuild
             // itself restores the intended selection through the core setter.
             if (_suppressProfilesPageWriteBack) return;
-            if (!SetField(ref _selectedProfile, value)) return;
-            RefreshProfilesPageState();
+            lock (_profilesPageRefreshGate)
+            {
+                if (!SetField(ref _selectedProfile, value)) return;
+                RefreshProfilesPageState();
+            }
         }
     }
     public string SelectedProfileDisplayName => SelectedProfile?.Name ?? string.Empty;
