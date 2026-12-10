@@ -20,21 +20,21 @@ namespace MonitorControl.App.ViewModels;
 
 public sealed partial class ControlViewModel : ObservableObject
 {
+    /// <summary>Refills the stored profile list only; derived page state is rebuilt by the caller.</summary>
+    private async Task ReloadProfilesAsync()
+    {
+        var profiles = await _profileStore.LoadAllAsync();
+        Profiles.Clear();
+        foreach (var profile in profiles) Profiles.Add(profile);
+    }
+
     private async Task LoadProfilesAsync()
     {
         IsLoadingProfiles = true;
         try
         {
-            var profiles = await _profileStore.LoadAllAsync();
-            Profiles.Clear();
-            foreach (var profile in profiles) Profiles.Add(profile);
-            OnPropertyChanged(nameof(HasProfiles));
-            OnPropertyChanged(nameof(HasNoProfiles));
-            OnPropertyChanged(nameof(HasProfilesOrEditing));
-            RefreshVisibleProfiles();
-            if (SelectedProfile is null && VisibleProfiles.Count > 0) SelectedProfile = VisibleProfiles[0];
-            RefreshDefaultAutomationProfile();
-            RaiseAutomationCommands();
+            await ReloadProfilesAsync();
+            RefreshProfilesPageState();
             ProfileStatus = $"已加载 {VisibleProfiles.Count} 个预设。";
         }
         catch (Exception exception) { ProfileStatus = $"读取预设失败：{exception.Message}"; }
@@ -102,8 +102,8 @@ public sealed partial class ControlViewModel : ObservableObject
                 HdrEnabled: hdrEnabled, RgbGainAdjustment: rgb, ColorProfilePath: colorProfilePath, DisplayMode: displayModePreference);
             await _profileStore.SaveAsync(profile);
             ProfileName = "";
-            await LoadProfilesAsync();
-            SelectedProfile = Profiles.FirstOrDefault(item => string.Equals(item.Name, profile.Name, StringComparison.OrdinalIgnoreCase));
+            await ReloadProfilesAsync();
+            RefreshProfilesPageState(Profiles.FirstOrDefault(item => string.Equals(item.Name, profile.Name, StringComparison.OrdinalIgnoreCase)));
             ProfileStatus = $"已保存预设“{profile.Name}”，包含 {values.Count} 项 VCP 控件" +
                 (profile.HdrEnabled is { } savedHdr ? $"及 HDR（{(savedHdr ? "开启" : "关闭")}）" : "") +
                 (profile.RgbGainAdjustment is { } savedRgb ? $"及 RGB（{savedRgb.RedPercent}/{savedRgb.GreenPercent}/{savedRgb.BluePercent}%）" : "") +
@@ -128,26 +128,31 @@ public sealed partial class ControlViewModel : ObservableObject
         {
             if (!await _profileStore.DeleteAsync(profileName))
                 throw new FileNotFoundException($"找不到预设“{profileName}”对应的文件。请重新加载预设后重试。");
-            SelectedProfile = null;
-            await LoadProfilesAsync();
+            await ReloadProfilesAsync();
+            var cascaded = false;
             var removedRules = AutomationRules.Where(rule => string.Equals(rule.ProfileName, profileName, StringComparison.OrdinalIgnoreCase)).ToArray();
             foreach (var rule in removedRules) AutomationRules.Remove(rule);
-            if (_selectedAutomationRule is not null && removedRules.Contains(_selectedAutomationRule)) SelectedAutomationRule = null;
-            if (removedRules.Length > 0) await SaveAutomationRulesAsync();
-            var removedDefaults = _automationDefaults.Where(entry => string.Equals(entry.ProfileName, profileName, StringComparison.OrdinalIgnoreCase)).ToArray();
-            if (removedDefaults.Length > 0)
+            if (removedRules.Length > 0)
             {
-                _automationDefaults = _automationDefaults.Except(removedDefaults).ToList();
-                await SaveAutomationRulesAsync();
+                cascaded = true;
+                if (_selectedAutomationRule is not null && removedRules.Contains(_selectedAutomationRule)) SelectedAutomationRule = null;
+            }
+            var keptDefaults = _automationDefaults
+                .Where(entry => !string.Equals(entry.ProfileName, profileName, StringComparison.OrdinalIgnoreCase))
+                .ToList();
+            if (keptDefaults.Count != _automationDefaults.Count)
+            {
+                _automationDefaults = keptDefaults;
+                cascaded = true;
             }
             if (string.Equals(_legacyDefaultProfileName, profileName, StringComparison.OrdinalIgnoreCase))
             {
                 _legacyDefaultProfileName = null;
-                await SaveAutomationRulesAsync();
+                cascaded = true;
             }
-            if (string.Equals(DefaultAutomationProfile?.Name, profileName, StringComparison.OrdinalIgnoreCase))
-                DefaultAutomationProfile = null;
-            RefreshVisibleProfiles();
+            if (cascaded) await SaveAutomationRulesAsync();
+            SetSelectedProfileCore(null);
+            RefreshProfilesPageState();
             ProfileStatus = $"已删除预设“{profileName}”。";
         }
         catch (Exception exception) { ProfileStatus = $"删除预设失败：{exception.Message}"; }
@@ -533,7 +538,6 @@ public sealed partial class ControlViewModel : ObservableObject
         foreach (var availableMode in _availableDisplayModes) AvailableProfileDisplayModes.Add(availableMode);
         if (profile is null)
         {
-            OnPropertyChanged(nameof(HasSelectedProfileDisplayMode));
             return;
         }
         // When the selected monitor does not match the preset's monitor, the live controls
@@ -614,7 +618,6 @@ public sealed partial class ControlViewModel : ObservableObject
             hdrSetting.AddOption("关闭", "关闭");
             ProfileSettingItems.Add(hdrSetting);
         }
-        OnPropertyChanged(nameof(HasSelectedProfileDisplayMode));
     }
 
     private bool SelectedMonitorIsMismatched(MonitorProfile profile) =>
@@ -662,7 +665,7 @@ public sealed partial class ControlViewModel : ObservableObject
         if (!editingAllowedForProfile)
             ProfileStatus = $"所选预设属于另一台显示器（{profile.MonitorIdentity}），当前显示器不可编辑其设置；仅可重命名。";
         IsEditingProfile = true;
-        RaiseProfileCommands();
+        NotifyProfilesPageDerivedState();
     }
 
     private async Task SaveProfileEditsAsync()
@@ -716,58 +719,48 @@ public sealed partial class ControlViewModel : ObservableObject
             if (!string.Equals(draft.Name, SelectedProfile?.Name, StringComparison.OrdinalIgnoreCase) && Profiles.Any(item => string.Equals(item.Name, draft.Name, StringComparison.OrdinalIgnoreCase)))
             { ProfileStatus = "已有同名预设，请更换名称。"; return; }
             await _profileStore.SaveAsync(draft);
-            if (SelectedProfile is { } original)
+            var cascaded = false;
+            if (SelectedProfile is { } original &&
+                !string.Equals(original.Name, draft.Name, StringComparison.OrdinalIgnoreCase))
             {
-                if (!string.Equals(original.Name, draft.Name, StringComparison.OrdinalIgnoreCase))
+                if (!await _profileStore.DeleteAsync(original.Name))
+                    throw new FileNotFoundException($"已另存为“{draft.Name}”，但无法移除旧名称“{original.Name}”的文件。");
+                foreach (var oldRule in AutomationRules.Where(rule => string.Equals(rule.ProfileName, original.Name, StringComparison.OrdinalIgnoreCase)).ToArray())
                 {
-                    if (!await _profileStore.DeleteAsync(original.Name))
-                        throw new FileNotFoundException($"预设已另存为“{draft.Name}”，但无法移除旧名称“{original.Name}”的文件。");
-                    foreach (var oldRule in AutomationRules.Where(rule => string.Equals(rule.ProfileName, original.Name, StringComparison.OrdinalIgnoreCase)).ToArray())
-                    {
-                        var ruleIndex = AutomationRules.IndexOf(oldRule);
-                        AutomationRules[ruleIndex] = oldRule with { ProfileName = draft.Name };
-                        if (ReferenceEquals(SelectedAutomationRule, oldRule)) SelectedAutomationRule = AutomationRules[ruleIndex];
-                    }
-                    if (AutomationRules.Any(rule => string.Equals(rule.ProfileName, draft.Name, StringComparison.OrdinalIgnoreCase)))
-                        await SaveAutomationRulesAsync();
+                    var ruleIndex = AutomationRules.IndexOf(oldRule);
+                    AutomationRules[ruleIndex] = oldRule with { ProfileName = draft.Name };
+                    if (ReferenceEquals(SelectedAutomationRule, oldRule)) SelectedAutomationRule = AutomationRules[ruleIndex];
+                    cascaded = true;
                 }
-                if (!string.Equals(original.Name, draft.Name, StringComparison.OrdinalIgnoreCase))
+                // Per-monitor defaults and the legacy slot reference profiles by name too;
+                // rename them in place (their monitor keys do not change with the name).
+                var renamedDefaults = _automationDefaults
+                    .Select(entry => string.Equals(entry.ProfileName, original.Name, StringComparison.OrdinalIgnoreCase)
+                        ? entry with { ProfileName = draft.Name }
+                        : entry)
+                    .ToList();
+                if (renamedDefaults.Zip(_automationDefaults).Any(pair => !ReferenceEquals(pair.First, pair.Second)))
                 {
-                    // Per-monitor defaults and the legacy slot reference profiles by name too;
-                    // rename them in place (their monitor keys do not change with the name).
-                    var renamedDefaults = _automationDefaults
-                        .Select(entry => string.Equals(entry.ProfileName, original.Name, StringComparison.OrdinalIgnoreCase)
-                            ? entry with { ProfileName = draft.Name }
-                            : entry)
-                        .ToList();
-                    if (renamedDefaults.Zip(_automationDefaults).Any(pair => !ReferenceEquals(pair.First, pair.Second)))
-                    {
-                        _automationDefaults = renamedDefaults;
-                        await SaveAutomationRulesAsync();
-                    }
-                    if (string.Equals(_legacyDefaultProfileName, original.Name, StringComparison.OrdinalIgnoreCase))
-                    {
-                        _legacyDefaultProfileName = draft.Name;
-                        await SaveAutomationRulesAsync();
-                    }
+                    _automationDefaults = renamedDefaults;
+                    cascaded = true;
+                }
+                if (string.Equals(_legacyDefaultProfileName, original.Name, StringComparison.OrdinalIgnoreCase))
+                {
+                    _legacyDefaultProfileName = draft.Name;
+                    cascaded = true;
                 }
             }
+            if (cascaded) await SaveAutomationRulesAsync();
+
             var oldIndex = SelectedProfile is { } old ? Profiles.IndexOf(old) : -1;
             if (oldIndex >= 0) Profiles[oldIndex] = draft; else Profiles.Add(draft);
-            // Rebuild the visible list from the updated records first (it still holds the
-            // pre-edit object), then recompute the fallback picker against the new names.
-            RefreshVisibleProfiles();
-            RefreshDefaultAutomationProfile();
-            OnPropertyChanged(nameof(HasProfiles));
-            OnPropertyChanged(nameof(HasNoProfiles));
-            OnPropertyChanged(nameof(HasProfilesOrEditing));
             foreach (var item in ProfileSettingItems) item.CanEdit = false;
+            // Leave editing mode before the rebuild so the setting items are regenerated from
+            // the saved draft (the rebuild early-returns while editing to protect the draft).
             IsEditingProfile = false;
             _draftProfile = null;
-            SelectedProfile = draft;
+            RefreshProfilesPageState(draft);
             ProfileStatus = $"已保存预设“{draft.Name}”的修改。";
-            RaiseProfileCommands();
-            RaiseAutomationCommands();
         }
         catch (Exception exception) { ProfileStatus = $"保存预设失败：{exception.Message}"; }
     }
@@ -831,10 +824,8 @@ public sealed partial class ControlViewModel : ObservableObject
     {
         IsEditingProfile = false;
         _draftProfile = null;
-        OnPropertyChanged(nameof(CanAutomateSelectedProfileDisplayMode));
         if (SelectedProfile is { } profile) DraftProfileName = profile.Name;
-        RebuildProfileSettingItems(SelectedProfile);
-        RaiseProfileCommands();
+        RefreshProfilesPageState();
         return Task.CompletedTask;
     }
 
@@ -848,10 +839,10 @@ public sealed partial class ControlViewModel : ObservableObject
             foreach (var rule in settings.Rules) AutomationRules.Add(rule);
             _automationDefaults = settings.Defaults;
             _legacyDefaultProfileName = settings.LegacyDefaultProfileName;
-            RefreshDefaultAutomationProfile();
-            _isAutomationEnabled = settings.IsEnabled && IsAutomationSupported;
-            OnPropertyChanged(nameof(IsAutomationEnabled));
-            OnPropertyChanged(nameof(CanAutomateSelectedProfileDisplayMode));
+            if (_selectedAutomationRule is not null && !AutomationRules.Contains(_selectedAutomationRule))
+                _selectedAutomationRule = null;
+            SetAutomationEnabledCore(settings.IsEnabled && IsAutomationSupported);
+            RefreshProfilesPageState();
             AutomationStatus = IsAutomationSupported
                 ? $"已加载 {AutomationRules.Count} 条应用规则。自动切换{(_isAutomationEnabled ? "已启用" : "已关闭")}。"
                 : "此平台暂不支持前台应用监控。";

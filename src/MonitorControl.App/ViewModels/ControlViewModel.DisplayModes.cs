@@ -297,7 +297,11 @@ public sealed partial class ControlViewModel : ObservableObject
     {
         _availableDisplayModesMonitorId = null;
         _availableDisplayModes = [];
-        if (SelectedProfile is not null || IsEditingProfile) RebuildProfileSettingItems(SelectedProfile);
+        if (SelectedProfile is not null || IsEditingProfile)
+        {
+            RebuildProfileSettingItems(SelectedProfile);
+            NotifyProfilesPageDerivedState();
+        }
         IsLoadingRefreshRates = false;
         RefreshRateModes.Clear();
         ResolutionModes.Clear();

@@ -350,7 +350,8 @@ internal static class ControlViewModelProfilesTests
 
         ((ICommand)harness.Vm.DeleteProfileCommand).Execute(null);
         await harness.WaitForAsync(
-            () => harness.Vm.Profiles.All(profile => profile.Name != "PA"),
+            () => harness.Vm.Profiles.All(profile => profile.Name != "PA") &&
+                  harness.Vm.VisibleProfiles.All(profile => profile.Name != "PA"),
             "profile removed");
 
         Check.False(harness.Vm.VisibleProfiles.Any(profile => profile.Name == "PA"));
@@ -375,6 +376,132 @@ internal static class ControlViewModelProfilesTests
         harness.SelectMonitor(SlotB);
         Check.Equal("PB", harness.Vm.SelectedProfile?.Name);
         Check.Equal("60", harness.Vm.ProfileSettingItems.First(item => item.Key == "vcp:10").Value);
+    }
+
+    /// <summary>Refreshing the default raises the DefaultAutomationProfile notification itself.</summary>
+    public static async Task DefaultAutomationProfileRaisesOwnNotification()
+    {
+        var automation = new ApplicationAutomationSettings(
+            [], [new MonitorProfileDefault(SlotA, "PA")], false);
+        using var harness = new VmHarness(automation: automation);
+        await harness.InitializeAsync();
+
+        var raised = new List<string?>();
+        harness.Vm.PropertyChanged += (_, args) => raised.Add(args.PropertyName);
+        harness.SelectMonitor(SlotB);
+        harness.SelectMonitor(SlotA);
+        Check.True(raised.Contains(nameof(ControlViewModel.DefaultAutomationProfile)),
+            "expected a DefaultAutomationProfile PropertyChanged notification after monitor switches");
+    }
+
+    /// <summary>A same-Id descriptor refresh does not lose the selection or its detail rows.</summary>
+    public static async Task SelectionPreservedAcrossMonitorInstanceRefresh()
+    {
+        using var harness = new VmHarness();
+        await harness.InitializeAsync();
+        Check.Equal("PA", harness.Vm.SelectedProfile?.Name);
+
+        harness.Vm.SelectedMonitor = new MonitorDescriptor(new MonitorId(SlotA), "DELL U2415");
+        Check.Equal("PA", harness.Vm.SelectedProfile?.Name);
+        Check.Equal("80", harness.Vm.ProfileSettingItems.First(item => item.Key == "vcp:10").Value);
+    }
+
+    /// <summary>Switching monitors no longer overwrites a status produced by a failed save.</summary>
+    public static async Task ProfileStatusNotOverwrittenByMonitorSwitch()
+    {
+        using var harness = new VmHarness();
+        await harness.InitializeAsync();
+
+        harness.Vm.ProfileName = "PA";
+        ((ICommand)harness.Vm.SaveProfileCommand).Execute(null);
+        await harness.WaitForAsync(
+            () => harness.Vm.ProfileStatus.Contains("已存在", StringComparison.Ordinal),
+            "duplicate-name status");
+        var status = harness.Vm.ProfileStatus;
+
+        harness.SelectMonitor(SlotB);
+        Check.Equal(status, harness.Vm.ProfileStatus);
+    }
+
+    /// <summary>Loads finishing before initialization still converge to the seeded state.</summary>
+    public static async Task LoadOrderConvergesWithoutMonitorSwitch()
+    {
+        var automation = new ApplicationAutomationSettings(
+            [], [new MonitorProfileDefault(SlotA, "PA")], false);
+        using var harness = new VmHarness(automation: automation);
+        await harness.WaitForLoadsAsync();
+        await harness.Vm.InitializeAsync();
+
+        Check.Equal(SlotA, harness.Vm.SelectedMonitor!.Id.Value);
+        Check.Equal("PA", harness.Vm.SelectedProfile?.Name);
+        Check.Equal("PA", harness.Vm.DefaultAutomationProfile?.Name);
+    }
+
+    /// <summary>An in-progress edit draft survives a same-Id monitor refresh.</summary>
+    public static async Task EditDraftSurvivesRefreshWhileEditing()
+    {
+        using var harness = new VmHarness();
+        await harness.InitializeAsync();
+
+        ((ICommand)harness.Vm.EditProfileCommand).Execute(null);
+        await harness.WaitForAsync(() => harness.Vm.IsEditingProfile, "editing started");
+        harness.Vm.ProfileSettingItems.First(item => item.Key == "vcp:10").Value = "70";
+
+        harness.Vm.SelectedMonitor = new MonitorDescriptor(new MonitorId(SlotA), "DELL U2415");
+        Check.True(harness.Vm.IsEditingProfile);
+        Check.Equal("70", harness.Vm.ProfileSettingItems.First(item => item.Key == "vcp:10").Value);
+    }
+
+    /// <summary>Deleting the default profile clears it everywhere; switching away and back stays cleared.</summary>
+    public static async Task DeleteDefaultProfileDoesNotResurrect()
+    {
+        var automation = new ApplicationAutomationSettings(
+            [], [new MonitorProfileDefault(SlotA, "PA")], false);
+        using var harness = new VmHarness(automation: automation);
+        await harness.InitializeAsync();
+        Check.Equal("PA", harness.Vm.DefaultAutomationProfile?.Name);
+        harness.Vm.ConfirmProfileDeletionAsync = _ => Task.FromResult(true);
+
+        ((ICommand)harness.Vm.DeleteProfileCommand).Execute(null);
+        await harness.WaitForAsync(
+            () => harness.Vm.Profiles.All(profile => profile.Name != "PA") &&
+                  harness.Vm.DefaultAutomationProfile is null,
+            "profile and default removed");
+        harness.SelectMonitor(SlotB);
+        harness.SelectMonitor(SlotA);
+        Check.Equal(null, harness.Vm.DefaultAutomationProfile?.Name);
+        Check.False(harness.ReloadAutomationAsync().GetAwaiter().GetResult().Defaults
+            .Any(entry => entry.ProfileName == "PA"));
+    }
+
+    /// <summary>An unmatched foreground app with no default revokes without writing anything new.</summary>
+    public static async Task ForegroundUnmatchedRevokesWithoutWrites()
+    {
+        var automation = new ApplicationAutomationSettings(
+            [new ApplicationProfileRule("game.exe", "PA", MonitorKey: SlotA)],
+            [], false);
+        using var harness = new VmHarness(automation: automation);
+        await harness.InitializeAsync();
+
+        harness.Foreground.CurrentExecutablePath = "game.exe";
+        harness.Vm.IsAutomationEnabled = true;
+        await harness.WaitForAsync(() => harness.Backend.HasWrittenTo(SlotA), "PA written to A");
+        await Task.Delay(300);
+        var writeCount = harness.Backend.Writes.Count;
+
+        harness.Foreground.CurrentExecutablePath = "unmatched.exe";
+        harness.Vm.IsAutomationEnabled = false;
+        await harness.WaitForAsync(
+            () => harness.Vm.AutomationStatus.Contains("撤销", StringComparison.Ordinal),
+            $"candidates revoked (status={harness.Vm.AutomationStatus})");
+        harness.Vm.IsAutomationEnabled = true;
+        // Re-enabling re-runs the unmatched foreground path; with nothing left to revoke it
+        // must settle without producing any new backend writes.
+        await harness.WaitForAsync(
+            () => harness.Vm.AutomationStatus.Contains("已启用", StringComparison.Ordinal),
+            $"re-enabled (status={harness.Vm.AutomationStatus})");
+        await Task.Delay(500);
+        Check.Equal(writeCount, harness.Backend.Writes.Count);
     }
 
     /// <summary>Construction plus initialization converges to the seeded per-monitor state.</summary>
