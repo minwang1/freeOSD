@@ -1102,11 +1102,22 @@ public sealed partial class ControlViewModel : ObservableObject
             if (loadVersion == Volatile.Read(ref _loadVersion))
             {
                 HasScanError = true;
-                // Preserve existing monitor data and controls when a background refresh fails.
-                if (SelectedMonitor is null) ClearControls();
-                StatusText = SelectedMonitor is null
-                    ? $"扫描显示器失败：{exception.Message}"
-                    : $"刷新失败，仍显示上次读取的数据：{exception.Message}";
+                if (SelectedMonitor is { } currentMonitor && !ControlsBelongTo(currentMonitor.Id))
+                {
+                    // The rescan switched the selection to a different physical monitor and
+                    // its load failed: the on-screen controls belong to the previous one.
+                    ClearControls();
+                    ClearRefreshRateModes();
+                    StatusText = $"刷新 {currentMonitor.Name} 失败：{exception.Message}。未保留上次读取的数据，请重新扫描。";
+                }
+                else
+                {
+                    // Preserve existing monitor data and controls when a background refresh fails.
+                    if (SelectedMonitor is null) ClearControls();
+                    StatusText = SelectedMonitor is null
+                        ? $"扫描显示器失败：{exception.Message}"
+                        : $"刷新失败，仍显示上次读取的数据：{exception.Message}";
+                }
             }
         }
         finally
@@ -1114,10 +1125,21 @@ public sealed partial class ControlViewModel : ObservableObject
             if (loadVersion == Volatile.Read(ref _loadVersion))
             {
                 IsLoading = false;
+                // Command gates include !IsLoading (save) — re-evaluate after clearing it,
+                // or profile commands would stay disabled until an unrelated setter runs.
+                RaiseProfileCommands();
+                RaiseAutomationCommands();
             }
             IsScanning = false;
             IsRefreshing = false;
         }
+    }
+
+    /// <summary>True when the on-screen controls were built for the given monitor (non-empty and all owned by it).</summary>
+    private bool ControlsBelongTo(MonitorId monitorId)
+    {
+        var controls = ContinuousControls.Concat(DiscreteControls).ToArray();
+        return controls.Length > 0 && controls.All(control => control.MonitorId == monitorId);
     }
 
     private async Task LoadSelectedMonitorAsync(MonitorDescriptor monitor, Stopwatch selectionClock)

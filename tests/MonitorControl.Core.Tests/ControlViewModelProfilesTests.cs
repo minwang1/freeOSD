@@ -770,6 +770,98 @@ internal static class ControlViewModelProfilesTests
         Check.False(harness.Vm.Profiles.Any(profile => profile.Name == "during"));
     }
 
+    /// <summary>
+    /// Deleting one monitor's same-named profile removes only that monitor's automation
+    /// references; the other monitor's rule and default survive.
+    /// </summary>
+    public static async Task DeleteSameNameOtherMonitorRulesSurvive()
+    {
+        var automation = new ApplicationAutomationSettings(
+            [
+                new ApplicationProfileRule("game-a.exe", "Game", MonitorKey: SlotA),
+                new ApplicationProfileRule("game-b.exe", "Game", MonitorKey: SlotB)
+            ],
+            [new MonitorProfileDefault(SlotA, "Game"), new MonitorProfileDefault(SlotB, "Game")], false);
+        using var harness = new VmHarness(
+            profiles: [BrightnessProfile("Game", SlotA, 80), BrightnessProfile("Game", SlotB, 60)],
+            automation: automation);
+        await harness.InitializeAsync();
+        harness.Vm.ConfirmProfileDeletionAsync = _ => Task.FromResult(true);
+
+        ((ICommand)harness.Vm.DeleteProfileCommand).Execute(null);
+        await harness.WaitForAsync(
+            () => harness.Vm.Profiles.All(profile => profile.MonitorIdentity != SlotA),
+            "A Game removed");
+
+        Check.True(harness.Vm.Profiles.Any(profile => profile.Name == "Game" && profile.MonitorIdentity == SlotB));
+        var settings = harness.ReloadAutomationAsync().GetAwaiter().GetResult();
+        Check.Equal(1, settings.Rules.Count);
+        Check.Equal(SlotB, settings.Rules[0].MonitorKey);
+        Check.Equal(1, settings.Defaults.Count);
+        Check.Equal(SlotB, settings.Defaults[0].MonitorKey);
+    }
+
+    /// <summary>Renaming one monitor's same-named profile leaves the other monitor's references alone.</summary>
+    public static async Task RenameSameNameOtherMonitorRulesUntouched()
+    {
+        var automation = new ApplicationAutomationSettings(
+            [
+                new ApplicationProfileRule("game-a.exe", "Game", MonitorKey: SlotA),
+                new ApplicationProfileRule("game-b.exe", "Game", MonitorKey: SlotB)
+            ],
+            [new MonitorProfileDefault(SlotA, "Game"), new MonitorProfileDefault(SlotB, "Game")], false);
+        using var harness = new VmHarness(
+            profiles: [BrightnessProfile("Game", SlotA, 80), BrightnessProfile("Game", SlotB, 60)],
+            automation: automation);
+        await harness.InitializeAsync();
+
+        ((ICommand)harness.Vm.EditProfileCommand).Execute(null);
+        await harness.WaitForAsync(() => harness.Vm.IsEditingProfile, "editing started");
+        harness.Vm.DraftProfileName = "GameA";
+        ((ICommand)harness.Vm.SaveProfileEditsCommand).Execute(null);
+        await harness.WaitForAsync(() => !harness.Vm.IsEditingProfile, "editing finished");
+
+        await harness.WaitForAsync(
+            () => harness.ReloadAutomationAsync().GetAwaiter().GetResult().Rules
+                .Any(rule => rule.ProfileName == "GameA"),
+            "A rename cascaded");
+        var settings = harness.ReloadAutomationAsync().GetAwaiter().GetResult();
+        Check.True(settings.Rules.Any(rule => rule.ProfileName == "Game" && rule.MonitorKey == SlotB));
+        Check.True(settings.Defaults.Any(entry => entry.ProfileName == "Game" && entry.MonitorKey == SlotB));
+        Check.True(settings.Defaults.Any(entry => entry.ProfileName == "GameA" && entry.MonitorKey == SlotA));
+        Check.True(harness.Vm.Profiles.Any(profile => profile.Name == "Game" && profile.MonitorIdentity == SlotB));
+    }
+
+    /// <summary>A rescan that switches selection and then fails must not leave the old monitor's controls on screen.</summary>
+    public static async Task RescanFailureDoesNotShowForeignControls()
+    {
+        using var harness = new VmHarness();
+        await harness.InitializeAsync();
+        Check.True(harness.Vm.ContinuousControls.Any(control => control.MonitorId.Value == SlotA));
+
+        harness.Backend.CapabilitiesGate = monitor =>
+            monitor.Value == SlotB ? throw new InvalidOperationException("simulated DDC failure") : Task.CompletedTask;
+        harness.Backend.ReplaceMonitors(
+        [
+            new MonitorDescriptor(new MonitorId(SlotB), "Mi Monitor", ConnectionDescription: @"\\.\DISPLAY1")
+        ]);
+        await harness.Vm.InitializeAsync();
+
+        var shown = harness.Vm.ContinuousControls.Concat(harness.Vm.DiscreteControls).ToArray();
+        Check.True(shown.All(control => control.MonitorId.Value == SlotB),
+            "no foreign controls from the previous monitor may remain displayed");
+    }
+
+    /// <summary>After the initial scan completes, profile commands are enabled without further input.</summary>
+    public static async Task RescanCompletionReEnablesSaveCommand()
+    {
+        using var harness = new VmHarness();
+        harness.Vm.ProfileName = "early";
+        await harness.InitializeAsync();
+        await harness.WaitForAsync(() => !harness.Vm.IsLoading, "initial load finished");
+        Check.True(((ICommand)harness.Vm.SaveProfileCommand).CanExecute(null));
+    }
+
     /// <summary>Construction plus initialization converges to the seeded per-monitor state.</summary>
     public static async Task LoadConvergesAfterInit()
     {

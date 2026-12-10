@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Linq;
 using MonitorControl.Core.Services;
 using MonitorControl.Platform.Windows;
@@ -97,6 +98,21 @@ internal static class MonitorStableKeyTests
         Check.Equal(forward[0].StableKey, reversed[1].StableKey);
         Check.Equal(forward[1].StableKey, reversed[0].StableKey);
         Check.True(forward.Select(pair => pair.StableKey).Distinct().Count() == 2);
+    }
+
+    /// <summary>A registry miss is refreshed once per discovery generation, then negatively cached.</summary>
+    public static void RegistryMissIsCachedWithinGeneration()
+    {
+        WindowsMonitorInfoRegistry.ReplaceAll([]);
+        var before = WindowsMonitorInfoRegistry.MissRefreshCount;
+
+        Check.False(WindowsMonitorInfoRegistry.TryGetGdiName("missing-stable-key", out _));
+        Check.False(WindowsMonitorInfoRegistry.TryGetGdiName("missing-stable-key", out _));
+        Check.Equal(before + 1, WindowsMonitorInfoRegistry.MissRefreshCount);
+
+        WindowsMonitorInfoRegistry.ReplaceAll([]);
+        Check.False(WindowsMonitorInfoRegistry.TryGetGdiName("missing-stable-key", out _));
+        Check.Equal(before + 2, WindowsMonitorInfoRegistry.MissRefreshCount);
     }
 
     /// <summary>The same inputs always derive the same key; different serials never collide here.</summary>

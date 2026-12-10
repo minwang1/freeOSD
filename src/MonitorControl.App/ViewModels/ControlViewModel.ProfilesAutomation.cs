@@ -142,13 +142,27 @@ public sealed partial class ControlViewModel : ObservableObject
             ProfileStatus = $"所选预设已变化，未删除预设“{profileName}”。请重新选择后重试。";
             return;
         }
+        // Capture the deleted profile's identity before the reload: cascades below are
+        // scoped to it, so a same-named profile on another monitor keeps its automation.
+        var deletedProfile = SelectedProfile;
+        var deletedIdentity = deletedProfile.MonitorIdentity;
+        var deletedMonitor = Monitors.FirstOrDefault(monitor =>
+            string.Equals(monitor.Id.Value, deletedIdentity, StringComparison.OrdinalIgnoreCase));
+        var legacyBelongsToDeleted =
+            string.Equals(_legacyDefaultProfileName, profileName, StringComparison.OrdinalIgnoreCase) &&
+            FindProfileByName(_legacyDefaultProfileName, deletedMonitor) is { } legacyProfile &&
+            SameMonitorIdentity(legacyProfile.MonitorIdentity, deletedIdentity);
         try
         {
-            if (!await _profileStore.DeleteAsync(profileName, SelectedProfile.MonitorIdentity))
+            if (!await _profileStore.DeleteAsync(profileName, deletedProfile.MonitorIdentity))
                 throw new FileNotFoundException($"找不到预设“{profileName}”对应的文件。请重新加载预设后重试。");
             await ReloadProfilesAsync();
             var cascaded = false;
-            var removedRules = AutomationRules.Where(rule => string.Equals(rule.ProfileName, profileName, StringComparison.OrdinalIgnoreCase)).ToArray();
+            // Keyless rules resolve their owning identity through the named profile (KeyOfRule);
+            // with same-named twins that resolution is inherently name-based, matching the resolver.
+            var removedRules = AutomationRules.Where(rule =>
+                string.Equals(rule.ProfileName, profileName, StringComparison.OrdinalIgnoreCase) &&
+                SameMonitorIdentity(KeyOfRule(rule), deletedIdentity)).ToArray();
             foreach (var rule in removedRules) AutomationRules.Remove(rule);
             if (removedRules.Length > 0)
             {
@@ -156,14 +170,15 @@ public sealed partial class ControlViewModel : ObservableObject
                 if (_selectedAutomationRule is not null && removedRules.Contains(_selectedAutomationRule)) SelectedAutomationRule = null;
             }
             var keptDefaults = _automationDefaults
-                .Where(entry => !string.Equals(entry.ProfileName, profileName, StringComparison.OrdinalIgnoreCase))
+                .Where(entry => !(string.Equals(entry.ProfileName, profileName, StringComparison.OrdinalIgnoreCase) &&
+                                  SameMonitorIdentity(entry.MonitorKey, deletedIdentity)))
                 .ToList();
             if (keptDefaults.Count != _automationDefaults.Count)
             {
                 _automationDefaults = keptDefaults;
                 cascaded = true;
             }
-            if (string.Equals(_legacyDefaultProfileName, profileName, StringComparison.OrdinalIgnoreCase))
+            if (legacyBelongsToDeleted)
             {
                 _legacyDefaultProfileName = null;
                 cascaded = true;
@@ -765,7 +780,9 @@ public sealed partial class ControlViewModel : ObservableObject
                 if (!ProfileStore.ShareProfileFile(originalName, draft.Name) &&
                     !await _profileStore.DeleteAsync(originalName, draft.MonitorIdentity))
                     throw new FileNotFoundException($"已另存为“{draft.Name}”，但无法移除旧名称“{originalName}”的文件。");
-                foreach (var oldRule in AutomationRules.Where(rule => string.Equals(rule.ProfileName, originalName, StringComparison.OrdinalIgnoreCase)).ToArray())
+                foreach (var oldRule in AutomationRules.Where(rule =>
+                    string.Equals(rule.ProfileName, originalName, StringComparison.OrdinalIgnoreCase) &&
+                    SameMonitorIdentity(KeyOfRule(rule), draft.MonitorIdentity)).ToArray())
                 {
                     var ruleIndex = AutomationRules.IndexOf(oldRule);
                     AutomationRules[ruleIndex] = oldRule with { ProfileName = draft.Name };
@@ -775,7 +792,8 @@ public sealed partial class ControlViewModel : ObservableObject
                 // Per-monitor defaults and the legacy slot reference profiles by name too;
                 // rename them in place (their monitor keys do not change with the name).
                 var renamedDefaults = _automationDefaults
-                    .Select(entry => string.Equals(entry.ProfileName, originalName, StringComparison.OrdinalIgnoreCase)
+                    .Select(entry => string.Equals(entry.ProfileName, originalName, StringComparison.OrdinalIgnoreCase) &&
+                                     SameMonitorIdentity(entry.MonitorKey, draft.MonitorIdentity)
                         ? entry with { ProfileName = draft.Name }
                         : entry)
                     .ToList();
@@ -784,7 +802,11 @@ public sealed partial class ControlViewModel : ObservableObject
                     _automationDefaults = renamedDefaults;
                     cascaded = true;
                 }
-                if (string.Equals(_legacyDefaultProfileName, originalName, StringComparison.OrdinalIgnoreCase))
+                var legacyMonitor = Monitors.FirstOrDefault(monitor =>
+                    string.Equals(monitor.Id.Value, draft.MonitorIdentity, StringComparison.OrdinalIgnoreCase));
+                if (string.Equals(_legacyDefaultProfileName, originalName, StringComparison.OrdinalIgnoreCase) &&
+                    FindProfileByName(_legacyDefaultProfileName, legacyMonitor) is { } legacyProfile &&
+                    SameMonitorIdentity(legacyProfile.MonitorIdentity, draft.MonitorIdentity))
                 {
                     _legacyDefaultProfileName = draft.Name;
                     cascaded = true;

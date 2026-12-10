@@ -45,12 +45,20 @@ internal static class WindowsMonitorInfoRegistry
 {
     private static readonly object Gate = new();
     private static readonly Dictionary<string, MonitorInfoEntry> Entries = new(StringComparer.OrdinalIgnoreCase);
+    // Stable keys that a targeted refresh already failed to resolve in this discovery
+    // generation (e.g. legacy slot-fallback monitors, which are never registered). Caching
+    // the miss bounds registry sweeps to once per key per generation instead of one full
+    // DisplayConfig+EDID enumeration per HDR/mode call.
+    private static readonly HashSet<string> Misses = new(StringComparer.OrdinalIgnoreCase);
+
+    internal static int MissRefreshCount { get; private set; }
 
     public static void ReplaceAll(IEnumerable<MonitorInfoEntry> entries)
     {
         lock (Gate)
         {
             Entries.Clear();
+            Misses.Clear();
             foreach (var entry in entries)
                 Entries[entry.StableKey] = entry;
         }
@@ -80,6 +88,16 @@ internal static class WindowsMonitorInfoRegistry
             return true;
         }
 
+        lock (Gate)
+        {
+            if (Misses.Contains(stableKey))
+            {
+                gdiName = string.Empty;
+                return false;
+            }
+        }
+
+        lock (Gate) MissRefreshCount++;
         RefreshFromTargets();
         if (Find(stableKey) is { } refreshed)
         {
@@ -87,16 +105,29 @@ internal static class WindowsMonitorInfoRegistry
             return true;
         }
 
+        lock (Gate) Misses.Add(stableKey);
         gdiName = string.Empty;
         return false;
     }
 
-    /// <summary>Recomputes keys for every active target and replaces the registry snapshot.</summary>
+    /// <summary>
+    /// Recomputes keys for every active target and merges in only entries whose key is not
+    /// already registered — a refresh never rewrites an existing key's GDI mapping (discovery
+    /// ReplaceAll remains the authoritative full update).
+    /// </summary>
     public static void RefreshFromTargets()
     {
         var targets = WindowsMonitorBackend.ReadActiveTargetInfos();
         var keyed = ComputeKeys(targets);
-        ReplaceAll(keyed.Select(pair => ToEntry(pair.Inputs, pair.StableKey, null, null)));
+        lock (Gate)
+        {
+            foreach (var pair in keyed)
+            {
+                var entry = ToEntry(pair.Inputs, pair.StableKey, null, null);
+                if (!Entries.ContainsKey(entry.StableKey))
+                    Entries[entry.StableKey] = entry;
+            }
+        }
     }
 
     internal static MonitorInfoEntry ToEntry(TargetKeyInputs inputs, string stableKey, string? description, int? index)
