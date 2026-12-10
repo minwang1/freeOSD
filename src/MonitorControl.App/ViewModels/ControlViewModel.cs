@@ -174,7 +174,7 @@ public sealed partial class ControlViewModel : ObservableObject
         RetryRefreshRateRestoreCommand = new AsyncCommand(RetryRefreshRateRestoreAsync,
             () => _restoreFailureTrialId is not null);
         ToggleHdrCommand = new AsyncCommand(ToggleHdrAsync, () => IsHdrSupported && SelectedMonitor is not null);
-        SaveProfileCommand = new AsyncCommand(SaveProfileAsync, () => SelectedMonitor is not null && !string.IsNullOrWhiteSpace(ProfileName) && !IsEditingProfile);
+        SaveProfileCommand = new AsyncCommand(SaveProfileAsync, () => SelectedMonitor is not null && !string.IsNullOrWhiteSpace(ProfileName) && !IsEditingProfile && !IsLoading);
         ApplyProfileCommand = new AsyncCommand(ApplyProfileAsync, () => SelectedMonitor is { } monitor && SelectedProfile is { } profile && !IsLoading && !IsEditingProfile && ProfileMonitorMatching.Matches(profile, monitor));
         DeleteProfileCommand = new AsyncCommand(RequestDeleteProfileAsync, () => SelectedProfile is not null && !IsEditingProfile);
         EditProfileCommand = new AsyncCommand(BeginEditProfileAsync, () => SelectedProfile is not null && SelectedMonitor is not null && !IsEditingProfile);

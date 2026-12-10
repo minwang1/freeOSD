@@ -45,6 +45,11 @@ public sealed partial class ControlViewModel : ObservableObject
     {
         var monitor = SelectedMonitor;
         if (monitor is null || string.IsNullOrWhiteSpace(ProfileName)) return;
+        if (IsLoading)
+        {
+            ProfileStatus = "显示器正在读取中，暂不能保存预设。";
+            return;
+        }
         // Duplicate checks are scoped to this monitor: the same name may exist on other
         // monitors (profiles are stored per monitor identity).
         if (Profiles.Any(profile => string.Equals(profile.Name, ProfileName.Trim(), StringComparison.OrdinalIgnoreCase) &&
@@ -61,7 +66,7 @@ public sealed partial class ControlViewModel : ObservableObject
         }
         var values = new Dictionary<byte, uint>();
         foreach (var control in ContinuousControls.Concat(DiscreteControls))
-            if (control.TryGetConfirmedValue(out var value)) values[control.Code] = value;
+            if (control.MonitorId == monitor.Id && control.TryGetConfirmedValue(out var value)) values[control.Code] = value;
         try
         {
             var activeMode = string.Equals(_availableDisplayModesMonitorId, monitor.Id.Value, StringComparison.OrdinalIgnoreCase)
@@ -109,10 +114,14 @@ public sealed partial class ControlViewModel : ObservableObject
             var profile = new MonitorProfile(ProfileStore.CurrentSchemaVersion, ProfileName.Trim(), DateTimeOffset.UtcNow,
                 monitor.Id.Value, values, new Dictionary<string, IdentifiedControlMetadata>(),
                 HdrEnabled: hdrEnabled, RgbGainAdjustment: rgb, ColorProfilePath: colorProfilePath, DisplayMode: displayModePreference);
+            var switchedDuringSave = SelectedMonitor?.Id != monitor.Id;
             await _profileStore.SaveAsync(profile);
             ProfileName = "";
             await ReloadProfilesAsync();
             RefreshProfilesPageState(FindProfileByName(profile.Name, monitor));
+            if (switchedDuringSave)
+                ProfileStatus = $"已保存预设“{profile.Name}”到“{monitor.Name}”（保存期间已切换到其他显示器）。";
+            else
             ProfileStatus = $"已保存预设“{profile.Name}”，包含 {values.Count} 项 VCP 控件" +
                 (profile.HdrEnabled is { } savedHdr ? $"及 HDR（{(savedHdr ? "开启" : "关闭")}）" : "") +
                 (profile.RgbGainAdjustment is { } savedRgb ? $"及 RGB（{savedRgb.RedPercent}/{savedRgb.GreenPercent}/{savedRgb.BluePercent}%）" : "") +

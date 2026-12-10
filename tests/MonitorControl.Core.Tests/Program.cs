@@ -121,6 +121,7 @@ internal static class Program
             (nameof(ControlViewModelProfilesTests.RemoveRuleFromFilteredViewKeepsOtherMonitorsRules), ControlViewModelProfilesTests.RemoveRuleFromFilteredViewKeepsOtherMonitorsRules),
             (nameof(ControlViewModelProfilesTests.SwitchSetsLoadingStatusSynchronously), ControlViewModelProfilesTests.SwitchSetsLoadingStatusSynchronously),
             (nameof(ControlViewModelProfilesTests.PostLoadProfileItemsUseNewMonitorState), ControlViewModelProfilesTests.PostLoadProfileItemsUseNewMonitorState),
+            (nameof(ControlViewModelProfilesTests.SaveDuringLoadIsRefused), ControlViewModelProfilesTests.SaveDuringLoadIsRefused),
             (nameof(ControlViewModelProfilesTests.DefaultAutomationProfileRaisesOwnNotification), ControlViewModelProfilesTests.DefaultAutomationProfileRaisesOwnNotification),
             (nameof(ControlViewModelProfilesTests.SelectionPreservedAcrossMonitorInstanceRefresh), ControlViewModelProfilesTests.SelectionPreservedAcrossMonitorInstanceRefresh),
             (nameof(ControlViewModelProfilesTests.ProfileStatusNotOverwrittenByMonitorSwitch), ControlViewModelProfilesTests.ProfileStatusNotOverwrittenByMonitorSwitch),

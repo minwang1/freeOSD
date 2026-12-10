@@ -753,6 +753,23 @@ internal static class ControlViewModelProfilesTests
             "profile items rebuilt with B maximum");
     }
 
+    /// <summary>Saving while the new monitor is still loading is refused instead of capturing stale controls.</summary>
+    public static async Task SaveDuringLoadIsRefused()
+    {
+        using var harness = new VmHarness();
+        await harness.InitializeAsync();
+
+        var gate = new TaskCompletionSource();
+        harness.Backend.CapabilitiesGate = _ => gate.Task;
+        harness.SelectMonitor(SlotB);
+        harness.Vm.ProfileName = "during";
+        ((ICommand)harness.Vm.SaveProfileCommand).Execute(null);
+        gate.SetResult();
+        await harness.WaitForAsync(() => !harness.Vm.IsLoading, "B load finished");
+
+        Check.False(harness.Vm.Profiles.Any(profile => profile.Name == "during"));
+    }
+
     /// <summary>Construction plus initialization converges to the seeded per-monitor state.</summary>
     public static async Task LoadConvergesAfterInit()
     {
