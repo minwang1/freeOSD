@@ -36,7 +36,12 @@ public sealed class ProfileStore
         {
             Directory.CreateDirectory(_directory);
             var profiles = new List<MonitorProfile>();
-            foreach (var path in Directory.EnumerateFiles(_directory, "*.json", SearchOption.TopDirectoryOnly))
+            // Root holds legacy flat files; each immediate subdirectory is one monitor
+            // identity bucket. Deeper nesting is not profile storage.
+            var candidateFiles = Directory.EnumerateFiles(_directory, "*.json", SearchOption.TopDirectoryOnly)
+                .Concat(Directory.EnumerateDirectories(_directory)
+                    .SelectMany(subdirectory => Directory.EnumerateFiles(subdirectory, "*.json", SearchOption.TopDirectoryOnly)));
+            foreach (var path in candidateFiles)
             {
                 cancellationToken.ThrowIfCancellationRequested();
                 await using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read, 4096, true);
@@ -48,7 +53,10 @@ public sealed class ProfileStore
                     throw new InvalidDataException($"Profile file '{Path.GetFileName(path)}' has no name.");
                 profiles.Add(document.Profile);
             }
-            return profiles.OrderBy(profile => profile.Name, StringComparer.CurrentCultureIgnoreCase).ToArray();
+            return profiles
+                .OrderBy(profile => profile.Name, StringComparer.CurrentCultureIgnoreCase)
+                .ThenBy(profile => profile.MonitorIdentity, StringComparer.OrdinalIgnoreCase)
+                .ToArray();
         }
         finally { _gate.Release(); }
     }
@@ -61,8 +69,8 @@ public sealed class ProfileStore
         await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            Directory.CreateDirectory(_directory);
-            var destination = GetProfilePath(normalized.Name);
+            var destination = GetProfilePath(normalized);
+            Directory.CreateDirectory(Path.GetDirectoryName(destination)!);
             var temp = destination + ".tmp";
             await using (var stream = new FileStream(temp, FileMode.Create, FileAccess.Write, FileShare.None, 4096, true))
             {
@@ -71,24 +79,33 @@ public sealed class ProfileStore
                 await stream.FlushAsync(cancellationToken).ConfigureAwait(false);
             }
             File.Move(temp, destination, overwrite: true);
+            DeleteLegacyFlatCopy(normalized);
         }
         finally { _gate.Release(); }
     }
 
-    public async Task<bool> DeleteAsync(string profileName, CancellationToken cancellationToken = default)
+    /// <summary>
+    /// Deletes the profile file for one monitor identity. Same-named profiles on different
+    /// monitors live in different subdirectories and are deleted independently; the legacy
+    /// flat file is removed only when its stored identity matches.
+    /// </summary>
+    public async Task<bool> DeleteAsync(string profileName, string? monitorIdentity, CancellationToken cancellationToken = default)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(profileName);
         await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
             var normalizedName = profileName.Trim();
-            var exactPath = GetProfilePath(normalizedName);
-            var path = File.Exists(exactPath)
-                ? exactPath
-                : Directory.Exists(_directory)
-                    ? Directory.EnumerateFiles(_directory, "*.json", SearchOption.TopDirectoryOnly)
-                        .FirstOrDefault(candidate => string.Equals(ReadProfileName(candidate), normalizedName, StringComparison.OrdinalIgnoreCase))
+            var candidate = new MonitorProfile(CurrentSchemaVersion, normalizedName, default, monitorIdentity,
+                new Dictionary<byte, uint>(), new Dictionary<string, IdentifiedControlMetadata>());
+            var path = GetProfilePath(candidate);
+            if (!File.Exists(path))
+            {
+                var flatPath = GetLegacyFlatPath(normalizedName);
+                path = File.Exists(flatPath) && string.Equals(ReadProfileIdentity(flatPath), monitorIdentity, StringComparison.OrdinalIgnoreCase)
+                    ? flatPath
                     : null;
+            }
             if (path is null || !File.Exists(path)) return false;
             File.Delete(path);
             return true;
@@ -113,7 +130,50 @@ public sealed class ProfileStore
         return string.IsNullOrWhiteSpace(safe) ? "profile" : safe;
     }
 
-    private string GetProfilePath(string name) => Path.Combine(_directory, MakeFileName(name) + ".json");
+    /// <summary>
+    /// Per-monitor storage layout: <c>Profiles/&lt;identity-dir&gt;/&lt;name&gt;.json</c> so the same
+    /// profile name can be saved independently on different monitors. Identity-less profiles
+    /// (hand-edited files) live in the <c>_unassigned</c> bucket.
+    /// </summary>
+    private string GetProfilePath(MonitorProfile profile) =>
+        Path.Combine(_directory, MakeIdentityDirectory(profile.MonitorIdentity), MakeFileName(profile.Name) + ".json");
+
+    private string GetLegacyFlatPath(string name) => Path.Combine(_directory, MakeFileName(name) + ".json");
+
+    private static string MakeIdentityDirectory(string? monitorIdentity)
+    {
+        if (string.IsNullOrWhiteSpace(monitorIdentity)) return "_unassigned";
+        var safe = new string(monitorIdentity.Select(character =>
+            char.IsAsciiLetterOrDigit(character) || character == '-' ? character : '_').ToArray()).Trim('_', '.');
+        if (safe.Length == 0) return "_unassigned";
+        return safe.Length <= 80 ? safe : safe[..80];
+    }
+
+    private static string? ReadProfileIdentity(string path)
+    {
+        try
+        {
+            using var stream = File.OpenRead(path);
+            return JsonSerializer.Deserialize<ProfileDocument>(stream, JsonOptions)?.Profile.MonitorIdentity;
+        }
+        catch (JsonException) { return null; }
+    }
+
+    /// <summary>
+    /// After a save into the identity subdirectory, removes the same-name legacy flat file
+    /// only when it stored this profile's identity (a flat file belonging to another
+    /// monitor's same-named profile must survive).
+    /// </summary>
+    private void DeleteLegacyFlatCopy(MonitorProfile profile)
+    {
+        var flatPath = GetLegacyFlatPath(profile.Name);
+        if (string.Equals(Path.GetDirectoryName(GetProfilePath(profile)), _directory, StringComparison.OrdinalIgnoreCase)) return;
+        if (File.Exists(flatPath) &&
+            string.Equals(ReadProfileIdentity(flatPath), profile.MonitorIdentity, StringComparison.OrdinalIgnoreCase))
+        {
+            File.Delete(flatPath);
+        }
+    }
 
     /// <summary>
     /// True when two distinct profile names sanitize to the same file (e.g. differ only in

@@ -48,12 +48,17 @@ public static class AutomationTargetResolver
     {
         var monitorKey = ProfileMonitorMatching.KeyOf(monitor);
 
-        // Exact-case first: on case-sensitive filesystems two profiles can differ only by
-        // name casing, and the ignore-case fallback must not steal the other monitor's.
-        MonitorProfile? ByName(string? name) => name is null
-            ? null
-            : profiles.FirstOrDefault(profile => string.Equals(profile.Name, name, StringComparison.Ordinal)) ??
-              profiles.FirstOrDefault(profile => string.Equals(profile.Name, name, StringComparison.OrdinalIgnoreCase));
+        // Same-named profiles may coexist on different monitors: prefer the instance this
+        // monitor owns (exact case first, then ignore-case), and only then fall back to any
+        // same-named profile (which the Matches gates below will reject for this monitor).
+        MonitorProfile? ByName(string? name)
+        {
+            if (name is null) return null;
+            MonitorProfile? Pick(bool exactCase, bool requireMatch) => profiles.FirstOrDefault(profile =>
+                string.Equals(profile.Name, name, exactCase ? StringComparison.Ordinal : StringComparison.OrdinalIgnoreCase) &&
+                (!requireMatch || ProfileMonitorMatching.Matches(profile, monitor)));
+            return Pick(true, true) ?? Pick(false, true) ?? Pick(true, false) ?? Pick(false, false);
+        }
 
         // 1. An enabled rule for this executable that addresses this monitor: either scoped
         //    to the monitor's key, or keyless and naming a profile this monitor owns.

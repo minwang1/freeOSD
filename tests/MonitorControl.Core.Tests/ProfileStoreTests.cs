@@ -42,9 +42,54 @@ internal static class ProfileStoreTests
             Check.Equal(Sample().MonitorIdentity, loaded[0].MonitorIdentity);
             Check.Equal(80u, loaded[0].VcpValues[0x10]);
 
-            var file = Directory.GetFiles(directory, "*.json")[0];
+            var file = Directory.GetFiles(directory, "*.json", SearchOption.AllDirectories)[0];
             using var document = JsonDocument.Parse(await File.ReadAllTextAsync(file));
             Check.Equal(1, document.RootElement.GetProperty("SchemaVersion").GetInt32());
+        }
+        finally { Directory.Delete(directory, recursive: true); }
+    }
+
+    /// <summary>Same-named profiles for different monitors coexist in separate files.</summary>
+    public static async Task SameNameProfilesCoexistPerMonitorAsync()
+    {
+        var directory = NewTempDir();
+        try
+        {
+            var store = new ProfileStore(directory);
+            var onA = Sample() with { MonitorIdentity = "key-a" };
+            var onB = Sample() with { MonitorIdentity = "key-b" };
+            await store.SaveAsync(onA);
+            await store.SaveAsync(onB);
+
+            var loaded = await store.LoadAllAsync();
+            Check.Equal(2, loaded.Count);
+            Check.True(loaded.Any(profile => profile.MonitorIdentity == "key-a"));
+            Check.True(loaded.Any(profile => profile.MonitorIdentity == "key-b"));
+
+            Check.True(await store.DeleteAsync("FPS", "key-a"));
+            var remaining = await store.LoadAllAsync();
+            Check.Equal(1, remaining.Count);
+            Check.Equal("key-b", remaining[0].MonitorIdentity);
+        }
+        finally { Directory.Delete(directory, recursive: true); }
+    }
+
+    /// <summary>A legacy flat file for the same identity is folded into the subdir on save.</summary>
+    public static async Task LegacyFlatFileIsFoldedOnSaveAsync()
+    {
+        var directory = NewTempDir();
+        try
+        {
+            var store = new ProfileStore(directory);
+            await store.SaveAsync(Sample());
+            var saved = Directory.GetFiles(directory, "*.json", SearchOption.AllDirectories)[0];
+            var flatPath = Path.Combine(directory, Path.GetFileName(saved));
+            File.Move(saved, flatPath);
+            Check.Equal(1, (await store.LoadAllAsync()).Count);
+
+            await store.SaveAsync(Sample());
+            Check.False(File.Exists(flatPath), "legacy flat copy should be removed after fold-in save");
+            Check.Equal(1, (await store.LoadAllAsync()).Count);
         }
         finally { Directory.Delete(directory, recursive: true); }
     }

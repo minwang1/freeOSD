@@ -376,7 +376,7 @@
                                           IsChecked="{Binding IsAutomationEnabled, Mode=TwoWay}"
                                           IsEnabled="{Binding IsAutomationSupported}" VerticalAlignment="Center" />
                                 <TextBlock Grid.Row="0" Grid.Column="1" Text="{loc:Loc '应用规则'}" />
-                                <arc:Combobox x:Name="AutomationRulePicker" Grid.Row="1" Grid.Column="1" Classes="field-picker" ItemsSource="{Binding AutomationRules}"
+                                <arc:Combobox x:Name="AutomationRulePicker" Grid.Row="1" Grid.Column="1" Classes="field-picker" ItemsSource="{Binding VisibleAutomationRules}"
                                           SelectedItem="{Binding SelectedAutomationRule, Mode=TwoWay}"
                                           Placeholder="{loc:Loc '暂无应用规则'}">
                                     <arc:Combobox.ItemTemplate>
@@ -404,7 +404,7 @@
                             <TextBlock Text="{loc:Loc '添加规则时可搜索已安装程序，或使用上一个前台程序。程序规则优先匹配；未命中时应用默认预设。删除预设会同步移除关联规则，自动应用会跳过输入源设置。'}"
                                        Foreground="{arc:ArcDesignTokenResource TextSecondary}" TextWrapping="Wrap" />
                             <TextBlock Text="{loc:Loc '还没有已保存的预设。请先在上方保存预设，再创建应用规则。'}"
-                                       Foreground="{arc:ArcDesignTokenResource TextSecondary}" IsVisible="{Binding HasNoProfiles}" TextWrapping="Wrap" />
+                                       Foreground="{arc:ArcDesignTokenResource TextSecondary}" IsVisible="{Binding HasNoVisibleProfiles}" TextWrapping="Wrap" />
                             <TextBlock Text="{Binding AutomationStatus}" Foreground="{arc:ArcDesignTokenResource TextSecondary}" TextWrapping="Wrap" />
                         </StackPanel>
                     </Border>

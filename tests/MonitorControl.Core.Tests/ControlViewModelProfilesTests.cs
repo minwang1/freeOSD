@@ -47,14 +47,25 @@ internal static class ControlViewModelProfilesTests
         public ValueTask<IReadOnlyList<MonitorDescriptor>> DiscoverMonitorsAsync(CancellationToken cancellationToken = default)
             => ValueTask.FromResult(_monitors);
 
-        public ValueTask<MonitorCapabilities> GetCapabilitiesAsync(MonitorId monitorId, CancellationToken cancellationToken = default)
-            => ValueTask.FromResult(new MonitorCapabilities(
-                [new VcpFeature(0x10, "Brightness", VcpFeatureKind.Continuous, MaximumValue: 100)]));
+        public Dictionary<MonitorId, MonitorCapabilities> CapabilitiesByMonitor { get; } = new();
+        public Func<MonitorId, Task>? CapabilitiesGate { get; set; }
+
+        public async ValueTask<MonitorCapabilities> GetCapabilitiesAsync(MonitorId monitorId, CancellationToken cancellationToken = default)
+        {
+            if (CapabilitiesGate is not null) await CapabilitiesGate(monitorId);
+            return CapabilitiesByMonitor.TryGetValue(monitorId, out var capabilities)
+                ? capabilities
+                : new MonitorCapabilities(
+                    [new VcpFeature(0x10, "Brightness", VcpFeatureKind.Continuous, MaximumValue: 100)]);
+        }
 
         public ValueTask<VcpValue> ReadVcpAsync(MonitorId monitorId, byte code, CancellationToken cancellationToken = default)
         {
             var current = _values.TryGetValue((monitorId, code), out var value) ? value : 50u;
-            return ValueTask.FromResult(new VcpValue(code, current, 100));
+            var maximum = CapabilitiesByMonitor.TryGetValue(monitorId, out var capabilities)
+                ? capabilities.VcpFeatures.FirstOrDefault(feature => feature.Code == code)?.MaximumValue ?? 100u
+                : 100u;
+            return ValueTask.FromResult(new VcpValue(code, current, maximum));
         }
 
         public ValueTask WriteVcpAsync(MonitorId monitorId, byte code, uint value, CancellationToken cancellationToken = default)
@@ -109,11 +120,10 @@ internal static class ControlViewModelProfilesTests
             IPlatformDisplaySettingsBackend? displaySettings = null)
         {
             _directory = Path.Combine(Path.GetTempPath(), "freeosd-vm-tests-" + Guid.NewGuid().ToString("N"));
-            Directory.CreateDirectory(_directory);
-            Profiles = new ProfileStore(_directory);
-            // The rules file must live outside the profile directory: LoadAll enumerates every
-            // top-level *.json there and rejects the schema-5 rules document as a profile.
-            Rules = new AutomationRuleStore(Path.Combine(_directory, "automation", "automation-rules.json"));
+            Profiles = new ProfileStore(Path.Combine(_directory, "Profiles"));
+            // The rules file lives outside the profile directory, mirroring the production
+            // layout: LoadAll treats every JSON under Profiles/ as a profile document.
+            Rules = new AutomationRuleStore(Path.Combine(_directory, "automation-rules.json"));
 
             foreach (var profile in profiles ?? [ProfileA(), ProfileB()])
                 Profiles.SaveAsync(profile).GetAwaiter().GetResult();
@@ -129,7 +139,7 @@ internal static class ControlViewModelProfilesTests
                 Backend,
                 displaySettingsBackend: displaySettings,
                 profileStore: Profiles,
-                curveStore: new CurveSettingsStore(_directory),
+                curveStore: new CurveSettingsStore(Path.Combine(_directory, "Curves")),
                 automationRuleStore: Rules,
                 foregroundApplicationMonitor: Foreground);
         }
@@ -630,6 +640,117 @@ internal static class ControlViewModelProfilesTests
         harness.SelectMonitor(SlotA);
         Check.Equal("PA", string.Join(",", harness.Vm.VisibleProfiles.Select(profile => profile.Name)));
         Check.Equal("PA", harness.Vm.SelectedProfile?.Name);
+    }
+
+    /// <summary>
+    /// The same profile name can be saved independently on two monitors: both files exist,
+    /// each monitor's list shows its own, and saving the second is not refused as a duplicate.
+    /// </summary>
+    public static async Task SameNameProfileSavedOnSecondMonitor()
+    {
+        using var harness = new VmHarness();
+        await harness.InitializeAsync();
+
+        harness.Vm.ProfileName = "new";
+        ((ICommand)harness.Vm.SaveProfileCommand).Execute(null);
+        await harness.WaitForAsync(
+            () => harness.Vm.Profiles.Any(profile => profile.Name == "new" && profile.MonitorIdentity == SlotA),
+            "new saved on A");
+
+        harness.SelectMonitor(SlotB);
+        await harness.WaitForAsync(() => !harness.Vm.IsLoading, "B load settled");
+        harness.Vm.ProfileName = "new";
+        ((ICommand)harness.Vm.SaveProfileCommand).Execute(null);
+        await harness.WaitForAsync(
+            () => harness.Vm.Profiles.Any(profile => profile.Name == "new" && profile.MonitorIdentity == SlotB),
+            "new saved on B");
+
+        Check.Equal(2, harness.Vm.Profiles.Count(profile => profile.Name == "new"));
+        Check.Equal(1, harness.Vm.VisibleProfiles.Count(profile => profile.Name == "new"));
+        Check.Equal(SlotB, harness.Vm.VisibleProfiles.First(profile => profile.Name == "new").MonitorIdentity);
+    }
+
+    /// <summary>The automation rule picker shows only the selected monitor's rules.</summary>
+    public static async Task VisibleRulesFollowSelectedMonitor()
+    {
+        var automation = new ApplicationAutomationSettings(
+            [
+                new ApplicationProfileRule("game.exe", "PA", MonitorKey: SlotA),
+                new ApplicationProfileRule("other.exe", "PB", MonitorKey: SlotB),
+                new ApplicationProfileRule("legacy.exe", "PA")
+            ], [], false);
+        using var harness = new VmHarness(automation: automation);
+        await harness.InitializeAsync();
+
+        // PA's keyless legacy rule belongs to A through its profile.
+        Check.Equal("game.exe,legacy.exe",
+            string.Join(",", harness.Vm.VisibleAutomationRules.Select(rule => Path.GetFileName(rule.ExecutablePath))));
+
+        harness.SelectMonitor(SlotB);
+        Check.Equal("other.exe",
+            string.Join(",", harness.Vm.VisibleAutomationRules.Select(rule => Path.GetFileName(rule.ExecutablePath))));
+
+        harness.Vm.SelectedMonitor = null;
+        Check.Equal(3, harness.Vm.VisibleAutomationRules.Count);
+    }
+
+    /// <summary>Removing a rule from the filtered view leaves the other monitor's rules intact on disk.</summary>
+    public static async Task RemoveRuleFromFilteredViewKeepsOtherMonitorsRules()
+    {
+        var automation = new ApplicationAutomationSettings(
+            [
+                new ApplicationProfileRule("game.exe", "PA", MonitorKey: SlotA),
+                new ApplicationProfileRule("other.exe", "PB", MonitorKey: SlotB)
+            ], [], false);
+        using var harness = new VmHarness(automation: automation);
+        await harness.InitializeAsync();
+        harness.SelectMonitor(SlotB);
+        harness.Vm.SelectedAutomationRule = harness.Vm.VisibleAutomationRules[0];
+
+        ((ICommand)harness.Vm.RemoveAutomationRuleCommand).Execute(null);
+        await harness.WaitForAsync(
+            () => harness.ReloadAutomationAsync().GetAwaiter().GetResult().Rules.Count == 1,
+            "B rule removed from file");
+
+        var remaining = harness.ReloadAutomationAsync().GetAwaiter().GetResult();
+        Check.Equal(SlotA, remaining.Rules[0].MonitorKey);
+        Check.Equal(0, harness.Vm.VisibleAutomationRules.Count);
+        harness.SelectMonitor(SlotA);
+        Check.Equal(1, harness.Vm.VisibleAutomationRules.Count);
+    }
+
+    /// <summary>Switching monitors shows the loading status synchronously, before any load stage runs.</summary>
+    public static async Task SwitchSetsLoadingStatusSynchronously()
+    {
+        using var harness = new VmHarness();
+        await harness.InitializeAsync();
+
+        var gate = new TaskCompletionSource();
+        harness.Backend.CapabilitiesGate = _ => gate.Task;
+        harness.SelectMonitor(SlotB);
+
+        Check.True(harness.Vm.IsLoading, "IsLoading must be set synchronously by the setter");
+        Check.True(harness.Vm.StatusText.Contains("Mi Monitor", StringComparison.Ordinal),
+            $"status should name the new monitor, got '{harness.Vm.StatusText}'");
+
+        gate.SetResult();
+        await harness.WaitForAsync(() => !harness.Vm.IsLoading, "B load finished");
+        Check.Equal("PB", string.Join(",", harness.Vm.VisibleProfiles.Select(profile => profile.Name)));
+    }
+
+    /// <summary>After a switch completes, profile setting items are rebuilt from the new monitor's hardware state.</summary>
+    public static async Task PostLoadProfileItemsUseNewMonitorState()
+    {
+        using var harness = new VmHarness();
+        harness.Backend.CapabilitiesByMonitor[new MonitorId(SlotB)] = new MonitorCapabilities(
+            [new VcpFeature(0x10, "Brightness", VcpFeatureKind.Continuous, MaximumValue: 80)]);
+        await harness.InitializeAsync();
+        Check.Equal(100u, harness.Vm.ProfileSettingItems.First(item => item.Key == "vcp:10").VcpMaximum);
+
+        harness.SelectMonitor(SlotB);
+        await harness.WaitForAsync(
+            () => harness.Vm.ProfileSettingItems.Any(item => item.Key == "vcp:10" && item.VcpMaximum == 80),
+            "profile items rebuilt with B maximum");
     }
 
     /// <summary>Construction plus initialization converges to the seeded per-monitor state.</summary>

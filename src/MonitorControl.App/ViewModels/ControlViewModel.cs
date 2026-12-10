@@ -303,6 +303,8 @@ public sealed partial class ControlViewModel : ObservableObject
     public ICommand SaveProfileEditsCommand { get; }
     public ICommand CancelProfileEditsCommand { get; }
     public ObservableCollection<ApplicationProfileRule> AutomationRules { get; } = [];
+    /// <summary>Only the selected monitor's own rules; this is what the rule picker shows.</summary>
+    public ObservableCollection<ApplicationProfileRule> VisibleAutomationRules { get; } = [];
     public ICommand AddAutomationRuleCommand { get; }
     public ICommand RemoveAutomationRuleCommand { get; }
     public ObservableCollection<DisplayColorProfile> DisplayColorProfiles { get; } = [];
@@ -384,7 +386,22 @@ public sealed partial class ControlViewModel : ObservableObject
     public bool HasSelectedProfileDisplayMode => ProfileSettingItems.Any(item => item.Key == "display-mode");
     public bool HasSelectedProfile => SelectedProfile is not null;
     public string AutomationStatus { get => Localize(_automationStatus); private set => SetField(ref _automationStatus, value); }
-    public ApplicationProfileRule? SelectedAutomationRule { get => _selectedAutomationRule; set { if (SetField(ref _selectedAutomationRule, value) && RemoveAutomationRuleCommand is AsyncCommand command) command.RaiseCanExecuteChanged(); } }
+    public ApplicationProfileRule? SelectedAutomationRule
+    {
+        get => _selectedAutomationRule;
+        set
+        {
+            if (_suppressProfilesPageWriteBack) return;
+            SetSelectedAutomationRuleCore(value);
+        }
+    }
+
+    /// <summary>Internal write path for rule selection: backing field + Remove command re-eval, no other effects.</summary>
+    private void SetSelectedAutomationRuleCore(ApplicationProfileRule? value)
+    {
+        if (!SetField(ref _selectedAutomationRule, value, nameof(SelectedAutomationRule))) return;
+        if (RemoveAutomationRuleCommand is AsyncCommand command) command.RaiseCanExecuteChanged();
+    }
     /// <summary>
     /// The fallback profile for the currently selected monitor. Setting it records a
     /// per-monitor default keyed by that monitor's slot id; the legacy global default
@@ -424,7 +441,7 @@ public sealed partial class ControlViewModel : ObservableObject
         if (profile is not null)
             _automationDefaults = [.. _automationDefaults, new MonitorProfileDefault(key, profile.Name)];
         else if (SelectedMonitor is { } current &&
-                 Profiles.FirstOrDefault(item => string.Equals(item.Name, _legacyDefaultProfileName, StringComparison.OrdinalIgnoreCase)) is { } legacy &&
+                 FindProfileByName(_legacyDefaultProfileName, current) is { } legacy &&
                  ProfileMonitorMatching.Matches(legacy, current))
         {
             // Clearing the picker on the legacy profile's own monitor clears the legacy
@@ -432,6 +449,24 @@ public sealed partial class ControlViewModel : ObservableObject
             _legacyDefaultProfileName = null;
         }
     }
+
+    /// <summary>
+    /// Finds a profile by name preferring the instance belonging to <paramref name="monitor"/>:
+    /// same-named profiles can now coexist on different monitors, so a bare name lookup must
+    /// never silently return the other monitor's twin.
+    /// </summary>
+    private MonitorProfile? FindProfileByName(string? name, MonitorDescriptor? monitor = null)
+    {
+        if (name is null) return null;
+        MonitorProfile? Pick(bool exactCase, bool requireMatch) => Profiles.FirstOrDefault(profile =>
+            string.Equals(profile.Name, name, exactCase ? StringComparison.Ordinal : StringComparison.OrdinalIgnoreCase) &&
+            (monitor is null || !requireMatch || ProfileMonitorMatching.Matches(profile, monitor)));
+        return Pick(true, true) ?? Pick(false, true) ?? Pick(true, false) ?? Pick(false, false);
+    }
+
+    private static bool SameMonitorIdentity(string? first, string? second) =>
+        !string.IsNullOrWhiteSpace(first) && !string.IsNullOrWhiteSpace(second) &&
+        string.Equals(first, second, StringComparison.OrdinalIgnoreCase);
 
     /// <summary>Internal write path for selection: backing field only; derived state is rebuilt by the refresh.</summary>
     private void SetSelectedProfileCore(MonitorProfile? value) =>
@@ -451,7 +486,10 @@ public sealed partial class ControlViewModel : ObservableObject
         {
             var desired = preferredSelection ??
                 (IsEditingProfile
-                    ? Profiles.FirstOrDefault(profile => string.Equals(profile.Name, _draftProfile?.Name, StringComparison.OrdinalIgnoreCase))
+                    ? Profiles.FirstOrDefault(profile =>
+                        string.Equals(profile.Name, _draftProfile?.Name, StringComparison.OrdinalIgnoreCase) &&
+                        SameMonitorIdentity(profile.MonitorIdentity, _draftProfile?.MonitorIdentity)) ??
+                      FindProfileByName(_draftProfile?.Name)
                     : _selectedProfile);
 
             VisibleProfiles.Clear();
@@ -459,6 +497,15 @@ public sealed partial class ControlViewModel : ObservableObject
             {
                 if (SelectedMonitor is null || ProfileMonitorMatching.Matches(profile, SelectedMonitor))
                     VisibleProfiles.Add(profile);
+            }
+
+            VisibleAutomationRules.Clear();
+            foreach (var rule in AutomationRules)
+            {
+                if (SelectedMonitor is null ||
+                    (ProfileMonitorMatching.KeyOf(SelectedMonitor) is { } monitorKey &&
+                     string.Equals(KeyOfRule(rule), monitorKey, StringComparison.OrdinalIgnoreCase)))
+                    VisibleAutomationRules.Add(rule);
             }
 
             MonitorProfile? resolvedDefault = null;
@@ -469,12 +516,12 @@ public sealed partial class ControlViewModel : ObservableObject
                     ? null
                     : _automationDefaults.FirstOrDefault(item => string.Equals(item.MonitorKey, key, StringComparison.OrdinalIgnoreCase));
                 var candidate = entry is not null
-                    ? Profiles.FirstOrDefault(item => string.Equals(item.Name, entry.ProfileName, StringComparison.OrdinalIgnoreCase))
+                    ? FindProfileByName(entry.ProfileName, monitor)
                     : null;
                 // Fall through to the legacy candidate when the per-monitor entry is stale,
                 // exactly like the resolver's precedence — picker and automation must agree.
                 if (candidate is null || !ProfileMonitorMatching.Matches(candidate, monitor))
-                    candidate = Profiles.FirstOrDefault(item => string.Equals(item.Name, _legacyDefaultProfileName, StringComparison.OrdinalIgnoreCase));
+                    candidate = FindProfileByName(_legacyDefaultProfileName, monitor);
                 if (candidate is not null && ProfileMonitorMatching.Matches(candidate, monitor))
                     resolvedDefault = candidate;
             }
@@ -489,6 +536,11 @@ public sealed partial class ControlViewModel : ObservableObject
                     ? desired
                     : VisibleProfiles.FirstOrDefault();
             SetSelectedProfileCore(target);
+
+            var ruleTarget = _selectedAutomationRule is not null && VisibleAutomationRules.Contains(_selectedAutomationRule)
+                ? _selectedAutomationRule
+                : VisibleAutomationRules.FirstOrDefault();
+            SetSelectedAutomationRuleCore(ruleTarget);
 
             if (!IsEditingProfile)
                 RebuildProfileSettingItems(_selectedProfile);
@@ -776,9 +828,25 @@ public sealed partial class ControlViewModel : ObservableObject
             // 选择只改变界面展示/编辑哪一台：已发布的多显示器任务快照集合保持有效，
             // 其他显示器的曲线继续被调度。这里只重新发布一次（选中任务会在载入后同步）。
             RebuildAndPublishCurveSet();
+            // Show the loading state synchronously: until the flush below completes nothing
+            // else touches StatusText/IsLoading, and the header must not claim "connected"
+            // for the new monitor while its data is still the previous monitor's.
+            if (!_settingSelectionInternally && value is not null)
+            {
+                IsLoading = true;
+                StatusText = $"正在读取 {value.Name}…";
+            }
             RaiseSelectionProperties();
             OnPropertyChanged(nameof(CanChangeMonitorSelection));
-            RefreshProfilesPageState();
+            try
+            {
+                RefreshProfilesPageState();
+            }
+            catch (Exception exception)
+            {
+                // A profiles-page rebuild failure must never prevent the monitor load below.
+                DiagnosticLog.Write("ERROR", "profiles.refresh.failed", $"monitor={value?.Id.Value}; error={exception.Message}");
+            }
             RaiseProfileCommands();
             OnPropertyChanged(nameof(CanAutomateSelectedProfileDisplayMode));
             if (ApplyRgbAdjustmentCommand is AsyncCommand rgbCommand) rgbCommand.RaiseCanExecuteChanged();
@@ -1023,6 +1091,8 @@ public sealed partial class ControlViewModel : ObservableObject
                 await LoadRefreshRateModesAsync(selected, loadVersion);
                 scanStage = "color-profile-load";
                 await LoadDisplayColorProfilesAsync();
+                if (loadVersion == Volatile.Read(ref _loadVersion))
+                    RefreshProfilesPageState();
             }
         }
         catch (Exception exception)
@@ -1057,15 +1127,33 @@ public sealed partial class ControlViewModel : ObservableObject
         StatusText = $"正在读取 {monitor.Name}…";
         try
         {
-            await LoadMonitorDataAsync(monitor, loadVersion);
-            await LoadRefreshRateModesAsync(monitor, loadVersion);
-            await LoadDisplayColorProfilesAsync();
-        }
-        catch (Exception exception)
-        {
+            try
+            {
+                await LoadMonitorDataAsync(monitor, loadVersion);
+            }
+            catch (Exception exception)
+            {
+                // After a switch, preserved controls belong to a different physical monitor:
+                // clear them instead of presenting them under the new monitor's name.
+                if (loadVersion == Volatile.Read(ref _loadVersion))
+                {
+                    ClearControls();
+                    ClearRefreshRateModes();
+                    StatusText = $"刷新 {monitor.Name} 失败：{exception.Message}。未保留上次读取的数据，请重新扫描。";
+                }
+            }
             if (loadVersion == Volatile.Read(ref _loadVersion))
             {
-                StatusText = $"刷新 {monitor.Name} 失败，仍显示上次读取的数据：{exception.Message}";
+                await LoadRefreshRateModesAsync(monitor, loadVersion);
+                try
+                {
+                    await LoadDisplayColorProfilesAsync();
+                }
+                catch (Exception exception)
+                {
+                    DiagnosticLog.Write("WARN", "monitor.colorprofiles.load.failed",
+                        $"monitor={monitor.Id.Value}; error={exception.Message}");
+                }
             }
         }
         finally
@@ -1073,6 +1161,8 @@ public sealed partial class ControlViewModel : ObservableObject
             if (loadVersion == Volatile.Read(ref _loadVersion))
             {
                 IsLoading = false;
+                if (SelectedMonitor?.Id == monitor.Id)
+                    RefreshProfilesPageState();
             }
 
             // 总时长：从 SelectedMonitor 赋值（含旧曲线落盘）到三个阶段全部结束。
@@ -1090,13 +1180,26 @@ public sealed partial class ControlViewModel : ObservableObject
         var flushClock = Stopwatch.StartNew();
         try
         {
-            await FlushCurvesAsync();
+            // A stuck curve flush (locked file) must not brick monitor switching forever:
+            // after 5s we stop waiting (the save itself is never cancelled and still
+            // completes in the background) and proceed with the load.
+            await FlushCurvesAsync().WaitAsync(TimeSpan.FromSeconds(5));
         }
-        catch
+        catch (TimeoutException)
+        {
+            DiagnosticLog.Write("WARN", "monitor.selection.curves_flush_timeout",
+                $"monitor={monitor.Id.Value}; elapsedMs={flushClock.ElapsedMilliseconds}; timeoutMs=5000");
+        }
+        catch (Exception exception)
         {
             // 落盘失败同样输出耗时，然后原样抛出：切换流程的失败语义保持不变。
             DiagnosticLog.Write("WARN", "monitor.selection.curves_flush_failed",
                 $"monitor={monitor.Id.Value}; elapsedMs={flushClock.ElapsedMilliseconds}");
+            if (SelectedMonitor?.Id == monitor.Id)
+            {
+                StatusText = $"切换失败：{exception.Message}";
+                IsLoading = false;
+            }
             throw;
         }
         DiagnosticLog.Write("INFO", "monitor.selection.curves_flushed",
@@ -1123,6 +1226,7 @@ public sealed partial class ControlViewModel : ObservableObject
         await FlushCurvesAsync();
         // flush 期间用户可能已重新选择显示器，或发生了其他操作（Rescan 等），过期清理直接放弃。
         if (SelectedMonitor is not null || _loadVersion != generation) return;
+        IsLoading = false;
         ClearControls();
         ClearRefreshRateModes();
         ClearCurvePageView("未选择显示器，曲线页只显示当前配置；其他显示器的后台曲线任务继续运行。");
@@ -1391,6 +1495,9 @@ public sealed partial class ControlViewModel : ObservableObject
 
     private async Task LoadRefreshRateModesAsync(MonitorDescriptor monitor, long loadVersion)
     {
+        // Guard BEFORE clearing: a superseded invocation must not wipe the winning
+        // selection's already-populated modes (rapid A->B->C switches).
+        if (loadVersion != Volatile.Read(ref _loadVersion) || SelectedMonitor?.Id != monitor.Id) return;
         var stageClock = Stopwatch.StartNew();
         ClearRefreshRateModes();
         if (_displaySettingsBackend is null)

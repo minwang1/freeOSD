@@ -45,12 +45,16 @@ public sealed partial class ControlViewModel : ObservableObject
     {
         var monitor = SelectedMonitor;
         if (monitor is null || string.IsNullOrWhiteSpace(ProfileName)) return;
-        if (Profiles.Any(profile => string.Equals(profile.Name, ProfileName.Trim(), StringComparison.OrdinalIgnoreCase)))
+        // Duplicate checks are scoped to this monitor: the same name may exist on other
+        // monitors (profiles are stored per monitor identity).
+        if (Profiles.Any(profile => string.Equals(profile.Name, ProfileName.Trim(), StringComparison.OrdinalIgnoreCase) &&
+                                    SameMonitorIdentity(profile.MonitorIdentity, monitor.Id.Value)))
         {
             ProfileStatus = $"预设“{ProfileName.Trim()}”已存在，请选择它并使用“修改预设”。";
             return;
         }
-        if (Profiles.Any(profile => ProfileStore.ShareProfileFile(profile.Name, ProfileName.Trim())))
+        if (Profiles.Any(profile => SameMonitorIdentity(profile.MonitorIdentity, monitor.Id.Value) &&
+                                    ProfileStore.ShareProfileFile(profile.Name, ProfileName.Trim())))
         {
             ProfileStatus = $"预设“{ProfileName.Trim()}”与已有预设的文件名冲突，请更换名称。";
             return;
@@ -108,7 +112,7 @@ public sealed partial class ControlViewModel : ObservableObject
             await _profileStore.SaveAsync(profile);
             ProfileName = "";
             await ReloadProfilesAsync();
-            RefreshProfilesPageState(Profiles.FirstOrDefault(item => string.Equals(item.Name, profile.Name, StringComparison.OrdinalIgnoreCase)));
+            RefreshProfilesPageState(FindProfileByName(profile.Name, monitor));
             ProfileStatus = $"已保存预设“{profile.Name}”，包含 {values.Count} 项 VCP 控件" +
                 (profile.HdrEnabled is { } savedHdr ? $"及 HDR（{(savedHdr ? "开启" : "关闭")}）" : "") +
                 (profile.RgbGainAdjustment is { } savedRgb ? $"及 RGB（{savedRgb.RedPercent}/{savedRgb.GreenPercent}/{savedRgb.BluePercent}%）" : "") +
@@ -131,7 +135,7 @@ public sealed partial class ControlViewModel : ObservableObject
         }
         try
         {
-            if (!await _profileStore.DeleteAsync(profileName))
+            if (!await _profileStore.DeleteAsync(profileName, SelectedProfile.MonitorIdentity))
                 throw new FileNotFoundException($"找不到预设“{profileName}”对应的文件。请重新加载预设后重试。");
             await ReloadProfilesAsync();
             var cascaded = false;
@@ -739,7 +743,9 @@ public sealed partial class ControlViewModel : ObservableObject
                 ColorProfileEnabled = ProfileSettingItems.FirstOrDefault(item => item.Key == "icc")?.IsEnabled ?? draft.ColorProfileEnabled,
                 ApplyDisplayModeAutomatically = ProfileSettingItems.FirstOrDefault(item => item.Key == "display-mode")?.IsEnabled ?? draft.ApplyDisplayModeAutomatically
             };
-            if (!string.Equals(draft.Name, originalName, StringComparison.OrdinalIgnoreCase) && Profiles.Any(item => string.Equals(item.Name, draft.Name, StringComparison.OrdinalIgnoreCase)))
+            if (!string.Equals(draft.Name, originalName, StringComparison.OrdinalIgnoreCase) &&
+                Profiles.Any(item => string.Equals(item.Name, draft.Name, StringComparison.OrdinalIgnoreCase) &&
+                                     SameMonitorIdentity(item.MonitorIdentity, draft.MonitorIdentity)))
             { ProfileStatus = "已有同名预设，请更换名称。"; return; }
             await _profileStore.SaveAsync(draft);
             var cascaded = false;
@@ -748,7 +754,7 @@ public sealed partial class ControlViewModel : ObservableObject
                 // Names that sanitize to the same file share it: the save above already
                 // rewrote that file, so deleting the "old" name would delete the new draft.
                 if (!ProfileStore.ShareProfileFile(originalName, draft.Name) &&
-                    !await _profileStore.DeleteAsync(originalName))
+                    !await _profileStore.DeleteAsync(originalName, draft.MonitorIdentity))
                     throw new FileNotFoundException($"已另存为“{draft.Name}”，但无法移除旧名称“{originalName}”的文件。");
                 foreach (var oldRule in AutomationRules.Where(rule => string.Equals(rule.ProfileName, originalName, StringComparison.OrdinalIgnoreCase)).ToArray())
                 {
@@ -777,7 +783,9 @@ public sealed partial class ControlViewModel : ObservableObject
             }
             if (cascaded) await SaveAutomationRulesAsync();
 
-            var oldProfile = Profiles.FirstOrDefault(item => string.Equals(item.Name, originalName, StringComparison.OrdinalIgnoreCase));
+            var oldProfile = Profiles.FirstOrDefault(item =>
+                string.Equals(item.Name, originalName, StringComparison.OrdinalIgnoreCase) &&
+                SameMonitorIdentity(item.MonitorIdentity, draft.MonitorIdentity));
             var oldIndex = oldProfile is not null ? Profiles.IndexOf(oldProfile) : -1;
             if (oldIndex >= 0) Profiles[oldIndex] = draft; else Profiles.Add(draft);
             foreach (var item in ProfileSettingItems) item.CanEdit = false;
@@ -882,7 +890,7 @@ public sealed partial class ControlViewModel : ObservableObject
         if (AddAutomationRuleDialogAsync is null || VisibleProfiles.Count == 0) return;
         var selection = await AddAutomationRuleDialogAsync(VisibleProfiles.ToArray(), DefaultAutomationProfile?.Name);
         if (selection is null || string.IsNullOrWhiteSpace(selection.Value.ExecutablePath) || string.IsNullOrWhiteSpace(selection.Value.ProfileName)) return;
-        var profile = Profiles.FirstOrDefault(item => string.Equals(item.Name, selection.Value.ProfileName, StringComparison.OrdinalIgnoreCase));
+        var profile = FindProfileByName(selection.Value.ProfileName, SelectedMonitor);
         if (profile is null) return;
         ReplaceAutomationRule(selection.Value.ExecutablePath, profile);
         await SaveAutomationRulesAsync();
@@ -904,13 +912,15 @@ public sealed partial class ControlViewModel : ObservableObject
         if (existing is not null) AutomationRules.Remove(existing);
         var rule = new ApplicationProfileRule(path, profile.Name, MonitorKey: monitorKey);
         AutomationRules.Add(rule);
-        SelectedAutomationRule = rule;
+        SetSelectedAutomationRuleCore(rule);
+        RefreshProfilesPageState();
     }
 
     private string? KeyOfRule(ApplicationProfileRule rule)
     {
         if (!string.IsNullOrWhiteSpace(rule.MonitorKey)) return rule.MonitorKey;
-        var profile = Profiles.FirstOrDefault(item => string.Equals(item.Name, rule.ProfileName, StringComparison.OrdinalIgnoreCase));
+        var profile = Profiles.FirstOrDefault(item => string.Equals(item.Name, rule.ProfileName, StringComparison.Ordinal)) ??
+                      Profiles.FirstOrDefault(item => string.Equals(item.Name, rule.ProfileName, StringComparison.OrdinalIgnoreCase));
         return profile?.MonitorIdentity;
     }
 
@@ -918,8 +928,8 @@ public sealed partial class ControlViewModel : ObservableObject
     {
         if (SelectedAutomationRule is not { } rule) return;
         AutomationRules.Remove(rule);
-        SelectedAutomationRule = null;
         await SaveAutomationRulesAsync();
+        RefreshProfilesPageState();
         AutomationStatus = $"已删除应用规则“{rule.ExecutablePath}”。";
     }
 
