@@ -480,9 +480,14 @@ public sealed partial class ControlViewModel : ObservableObject
             }
             SetDefaultAutomationProfileCore(resolvedDefault);
 
-            var target = desired is not null && VisibleProfiles.Contains(desired)
+            // While editing, the draft's profile stays selected even when a monitor switch
+            // makes it invisible here — the save path operates on that original profile, and
+            // silently repointing the selection would make it edit the wrong preset.
+            var target = IsEditingProfile && desired is not null
                 ? desired
-                : VisibleProfiles.FirstOrDefault();
+                : desired is not null && VisibleProfiles.Contains(desired)
+                    ? desired
+                    : VisibleProfiles.FirstOrDefault();
             SetSelectedProfileCore(target);
 
             if (!IsEditingProfile)

@@ -166,11 +166,11 @@ public sealed partial class ControlViewModel
     private void StartCurveAutoClock()
     {
         if (_curveClockTimer is not null) return;
-        // Without a running Avalonia application (headless tests) there is no dispatcher loop
-        // to tick on, and touching Dispatcher.UIThread would install its synchronization
-        // context on the calling thread and strand every ConfigureAwait(true) continuation.
-        // The clock is a UI-thread concern only; HookCurveAuto retries on its next call once
-        // an application exists.
+        // Production precondition: the view model is created by the Avalonia application, so
+        // a dispatcher exists. Without one (headless tests) there is no loop to tick on, and
+        // touching Dispatcher.UIThread would install its synchronization context on the
+        // calling thread and strand every ConfigureAwait(true) continuation — such a view
+        // model intentionally never runs the curve-auto clock.
         if (Avalonia.Application.Current is null) return;
 
         // A dispatcher timer (not the scheduler's background timer) is used because a regeneration

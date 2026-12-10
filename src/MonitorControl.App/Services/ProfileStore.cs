@@ -115,5 +115,13 @@ public sealed class ProfileStore
 
     private string GetProfilePath(string name) => Path.Combine(_directory, MakeFileName(name) + ".json");
 
+    /// <summary>
+    /// True when two distinct profile names sanitize to the same file (e.g. differ only in
+    /// filename-invalid characters). Callers renaming profiles must not delete the old file
+    /// in that case — it IS the newly saved file.
+    /// </summary>
+    internal static bool ShareProfileFile(string firstName, string secondName) =>
+        string.Equals(MakeFileName(firstName), MakeFileName(secondName), StringComparison.OrdinalIgnoreCase);
+
     private sealed record ProfileDocument(int SchemaVersion, MonitorProfile Profile);
 }

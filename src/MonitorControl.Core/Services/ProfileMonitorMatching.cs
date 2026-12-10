@@ -36,10 +36,4 @@ public static class ProfileMonitorMatching
         return !string.IsNullOrWhiteSpace(profile.MonitorIdentity) &&
                string.Equals(profile.MonitorIdentity, monitor.Id.Value, StringComparison.OrdinalIgnoreCase);
     }
-
-    /// <summary>True when the profile's stamped identity equals <paramref name="key"/>.</summary>
-    public static bool MatchesKey(MonitorProfile profile, string? key) =>
-        !string.IsNullOrWhiteSpace(key) &&
-        !string.IsNullOrWhiteSpace(profile.MonitorIdentity) &&
-        string.Equals(profile.MonitorIdentity, key, StringComparison.OrdinalIgnoreCase);
 }

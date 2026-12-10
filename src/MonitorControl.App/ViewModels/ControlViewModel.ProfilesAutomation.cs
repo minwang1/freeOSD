@@ -50,6 +50,11 @@ public sealed partial class ControlViewModel : ObservableObject
             ProfileStatus = $"预设“{ProfileName.Trim()}”已存在，请选择它并使用“修改预设”。";
             return;
         }
+        if (Profiles.Any(profile => ProfileStore.ShareProfileFile(profile.Name, ProfileName.Trim())))
+        {
+            ProfileStatus = $"预设“{ProfileName.Trim()}”与已有预设的文件名冲突，请更换名称。";
+            return;
+        }
         var values = new Dictionary<byte, uint>();
         foreach (var control in ContinuousControls.Concat(DiscreteControls))
             if (control.TryGetConfirmedValue(out var value)) values[control.Code] = value;
@@ -259,13 +264,6 @@ public sealed partial class ControlViewModel : ObservableObject
         }
         if (profile.HdrEnabled is { } hdrEnabled)
         {
-            // HDR support is per monitor: IsHdrSupported describes the selected monitor only,
-            // so a background target is queried through the backend for its own monitor.
-            var hdrSupportedForTarget = _displaySettingsBackend is null
-                ? false
-                : IsTargetSelected()
-                    ? IsHdrSupported
-                    : (await _displaySettingsBackend.GetHdrStateAsync(monitor.Id).ConfigureAwait(true)).IsSupported;
             if (!profile.HdrApplyEnabled)
             {
                 DiagnosticLog.Write("INFO", "profile.hdr.apply.skipped", $"profile={profile.Name}; reason=setting-disabled");
@@ -274,16 +272,37 @@ public sealed partial class ControlViewModel : ObservableObject
             {
                 issues.Add("HDR 预设属于另一台显示器，已跳过以避免误应用。");
             }
-            else if (!hdrSupportedForTarget)
-            {
-                issues.Add("当前平台不支持 HDR 控制，已跳过预设中的 HDR 设置。");
-            }
             else
             {
-                var key = new SettingKey(monitor.Id, SettingId.Hdr);
-                candidates.Add(new SettingCandidate(key, SettingValue.Toggle(hdrEnabled)));
-                labels[key] = "HDR";
-                DiagnosticLog.Write("INFO", "profile.hdr.apply.started", $"profile={profile.Name}; hdr={hdrEnabled}; automation={skipInputSource}");
+                // HDR support is per monitor: IsHdrSupported describes the selected monitor
+                // only, so a background target is queried through the backend for its own
+                // monitor. The probe runs only when HDR will actually be applied, and a
+                // failing probe (asleep/disconnected display) degrades to "unsupported"
+                // instead of aborting the whole apply.
+                bool hdrSupportedForTarget;
+                try
+                {
+                    hdrSupportedForTarget = _displaySettingsBackend is not null &&
+                        (IsTargetSelected()
+                            ? IsHdrSupported
+                            : (await _displaySettingsBackend.GetHdrStateAsync(monitor.Id).ConfigureAwait(true)).IsSupported);
+                }
+                catch (Exception exception)
+                {
+                    hdrSupportedForTarget = false;
+                    DiagnosticLog.Write("WARN", "profile.hdr.probe.failed", $"profile={profile.Name}; monitor={monitor.Id.Value}; error={exception.Message}");
+                }
+                if (!hdrSupportedForTarget)
+                {
+                    issues.Add("当前平台不支持 HDR 控制，已跳过预设中的 HDR 设置。");
+                }
+                else
+                {
+                    var key = new SettingKey(monitor.Id, SettingId.Hdr);
+                    candidates.Add(new SettingCandidate(key, SettingValue.Toggle(hdrEnabled)));
+                    labels[key] = "HDR";
+                    DiagnosticLog.Write("INFO", "profile.hdr.apply.started", $"profile={profile.Name}; hdr={hdrEnabled}; automation={skipInputSource}");
+                }
             }
         }
         if (!identityMatches)
@@ -671,6 +690,10 @@ public sealed partial class ControlViewModel : ObservableObject
     private async Task SaveProfileEditsAsync()
     {
         if (_draftProfile is not { } draft || string.IsNullOrWhiteSpace(DraftProfileName)) return;
+        // The edit's original profile is the draft captured at BeginEdit, identified by name.
+        // SelectedProfile is deliberately not consulted here: a monitor switch mid-edit may
+        // have repointed the selection, and saving must still operate on this profile.
+        var originalName = draft.Name;
         // When the selected monitor doesn't match the preset's monitor, live controls belong to
         // a different device; skip option/range validation and preserve saved values as-is.
         var monitorMismatch = SelectedMonitorIsMismatched(draft);
@@ -716,16 +739,18 @@ public sealed partial class ControlViewModel : ObservableObject
                 ColorProfileEnabled = ProfileSettingItems.FirstOrDefault(item => item.Key == "icc")?.IsEnabled ?? draft.ColorProfileEnabled,
                 ApplyDisplayModeAutomatically = ProfileSettingItems.FirstOrDefault(item => item.Key == "display-mode")?.IsEnabled ?? draft.ApplyDisplayModeAutomatically
             };
-            if (!string.Equals(draft.Name, SelectedProfile?.Name, StringComparison.OrdinalIgnoreCase) && Profiles.Any(item => string.Equals(item.Name, draft.Name, StringComparison.OrdinalIgnoreCase)))
+            if (!string.Equals(draft.Name, originalName, StringComparison.OrdinalIgnoreCase) && Profiles.Any(item => string.Equals(item.Name, draft.Name, StringComparison.OrdinalIgnoreCase)))
             { ProfileStatus = "已有同名预设，请更换名称。"; return; }
             await _profileStore.SaveAsync(draft);
             var cascaded = false;
-            if (SelectedProfile is { } original &&
-                !string.Equals(original.Name, draft.Name, StringComparison.OrdinalIgnoreCase))
+            if (!string.Equals(originalName, draft.Name, StringComparison.OrdinalIgnoreCase))
             {
-                if (!await _profileStore.DeleteAsync(original.Name))
-                    throw new FileNotFoundException($"已另存为“{draft.Name}”，但无法移除旧名称“{original.Name}”的文件。");
-                foreach (var oldRule in AutomationRules.Where(rule => string.Equals(rule.ProfileName, original.Name, StringComparison.OrdinalIgnoreCase)).ToArray())
+                // Names that sanitize to the same file share it: the save above already
+                // rewrote that file, so deleting the "old" name would delete the new draft.
+                if (!ProfileStore.ShareProfileFile(originalName, draft.Name) &&
+                    !await _profileStore.DeleteAsync(originalName))
+                    throw new FileNotFoundException($"已另存为“{draft.Name}”，但无法移除旧名称“{originalName}”的文件。");
+                foreach (var oldRule in AutomationRules.Where(rule => string.Equals(rule.ProfileName, originalName, StringComparison.OrdinalIgnoreCase)).ToArray())
                 {
                     var ruleIndex = AutomationRules.IndexOf(oldRule);
                     AutomationRules[ruleIndex] = oldRule with { ProfileName = draft.Name };
@@ -735,7 +760,7 @@ public sealed partial class ControlViewModel : ObservableObject
                 // Per-monitor defaults and the legacy slot reference profiles by name too;
                 // rename them in place (their monitor keys do not change with the name).
                 var renamedDefaults = _automationDefaults
-                    .Select(entry => string.Equals(entry.ProfileName, original.Name, StringComparison.OrdinalIgnoreCase)
+                    .Select(entry => string.Equals(entry.ProfileName, originalName, StringComparison.OrdinalIgnoreCase)
                         ? entry with { ProfileName = draft.Name }
                         : entry)
                     .ToList();
@@ -744,7 +769,7 @@ public sealed partial class ControlViewModel : ObservableObject
                     _automationDefaults = renamedDefaults;
                     cascaded = true;
                 }
-                if (string.Equals(_legacyDefaultProfileName, original.Name, StringComparison.OrdinalIgnoreCase))
+                if (string.Equals(_legacyDefaultProfileName, originalName, StringComparison.OrdinalIgnoreCase))
                 {
                     _legacyDefaultProfileName = draft.Name;
                     cascaded = true;
@@ -752,7 +777,8 @@ public sealed partial class ControlViewModel : ObservableObject
             }
             if (cascaded) await SaveAutomationRulesAsync();
 
-            var oldIndex = SelectedProfile is { } old ? Profiles.IndexOf(old) : -1;
+            var oldProfile = Profiles.FirstOrDefault(item => string.Equals(item.Name, originalName, StringComparison.OrdinalIgnoreCase));
+            var oldIndex = oldProfile is not null ? Profiles.IndexOf(oldProfile) : -1;
             if (oldIndex >= 0) Profiles[oldIndex] = draft; else Profiles.Add(draft);
             foreach (var item in ProfileSettingItems) item.CanEdit = false;
             // Leave editing mode before the rebuild so the setting items are regenerated from
@@ -1079,7 +1105,14 @@ public sealed partial class ControlViewModel : ObservableObject
         // Monitors that held automation candidates but are not targets of this event must
         // fall back instead of keeping last event's preset.
         var targetIds = targets.Select(target => target.Monitor.Id).ToHashSet();
-        var staleIds = Monitors.Select(monitor => monitor.Id).Where(id => !targetIds.Contains(id)).ToArray();
+        // Same monitor universe the revoke itself enumerates, so a monitor removed from the
+        // discovered list (unplugged) still gets its stale automation candidates revoked.
+        var staleIds = Monitors.Select(monitor => monitor.Id)
+            .Concat(_monitorGates.Keys)
+            .Concat(_settings.ResolvedSnapshot.Keys.Select(key => key.MonitorId))
+            .Distinct()
+            .Where(id => !targetIds.Contains(id))
+            .ToArray();
         if (staleIds.Length > 0)
         {
             await RevokeAutomationCandidatesAsync("automation-retargeted", staleIds).ConfigureAwait(true);

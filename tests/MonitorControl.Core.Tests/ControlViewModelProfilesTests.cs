@@ -100,7 +100,8 @@ internal static class ControlViewModelProfilesTests
 
         public VmHarness(
             IReadOnlyList<MonitorProfile>? profiles = null,
-            ApplicationAutomationSettings? automation = null)
+            ApplicationAutomationSettings? automation = null,
+            IPlatformDisplaySettingsBackend? displaySettings = null)
         {
             _directory = Path.Combine(Path.GetTempPath(), "freeosd-vm-tests-" + Guid.NewGuid().ToString("N"));
             Directory.CreateDirectory(_directory);
@@ -121,6 +122,7 @@ internal static class ControlViewModelProfilesTests
             ]);
             Vm = new ControlViewModel(
                 Backend,
+                displaySettingsBackend: displaySettings,
                 profileStore: Profiles,
                 curveStore: new CurveSettingsStore(_directory),
                 automationRuleStore: Rules,
@@ -168,6 +170,34 @@ internal static class ControlViewModelProfilesTests
             Vm.Dispose();
             try { Directory.Delete(_directory, recursive: true); } catch (IOException) { }
         }
+    }
+
+    private sealed class ThrowingHdrDisplaySettingsBackend : IPlatformDisplaySettingsBackend
+    {
+        public ValueTask<PlatformDisplayCapabilities> GetCapabilitiesAsync(MonitorId monitorId, CancellationToken cancellationToken = default)
+            => ValueTask.FromResult(new PlatformDisplayCapabilities(
+                CapabilityAvailability.Unsupported, CapabilityAvailability.Unsupported,
+                CapabilityAvailability.Unsupported, CapabilityAvailability.Unsupported,
+                CapabilityAvailability.Unsupported));
+
+        public ValueTask<IReadOnlyList<DisplayMode>> GetAvailableModesAsync(MonitorId monitorId, CancellationToken cancellationToken = default)
+            => ValueTask.FromResult<IReadOnlyList<DisplayMode>>(Array.Empty<DisplayMode>());
+
+        public ValueTask<DisplayModeTrial> ApplyDisplayModeTrialAsync(
+            string trialId, MonitorId monitorId, DisplayMode requestedMode,
+            DisplayModeChangeKind changeKind, CancellationToken cancellationToken = default)
+            => throw new NotSupportedException("unused in this check");
+
+        public ValueTask ConfirmDisplayModeTrialAsync(string trialId, CancellationToken cancellationToken = default)
+            => ValueTask.CompletedTask;
+
+        public ValueTask RestoreDisplayModeTrialAsync(string trialId) => ValueTask.CompletedTask;
+
+        public ValueTask<HdrState> GetHdrStateAsync(MonitorId monitorId, CancellationToken cancellationToken = default)
+            => throw new InvalidOperationException("display path query failed (simulated)");
+
+        public ValueTask SetHdrStateAsync(MonitorId monitorId, bool enabled, CancellationToken cancellationToken = default)
+            => ValueTask.CompletedTask;
     }
 
     // --- Tests ----------------------------------------------------------------
@@ -502,6 +532,54 @@ internal static class ControlViewModelProfilesTests
             $"re-enabled (status={harness.Vm.AutomationStatus})");
         await Task.Delay(500);
         Check.Equal(writeCount, harness.Backend.Writes.Count);
+    }
+
+    /// <summary>
+    /// Regression: switching monitors mid-edit (programmatically, bypassing the picker guard)
+    /// must keep the edited profile selected, and saving must operate on that profile — the
+    /// other monitor's same-named slot profile stays byte-for-byte intact.
+    /// </summary>
+    public static async Task EditSurvivesMonitorSwitchDuringEdit()
+    {
+        using var harness = new VmHarness();
+        await harness.InitializeAsync();
+
+        ((ICommand)harness.Vm.EditProfileCommand).Execute(null);
+        await harness.WaitForAsync(() => harness.Vm.IsEditingProfile, "editing started");
+        harness.Vm.DraftProfileName = "PA2";
+
+        harness.SelectMonitor(SlotB);
+        Check.Equal("PA", harness.Vm.SelectedProfile?.Name);
+
+        ((ICommand)harness.Vm.SaveProfileEditsCommand).Execute(null);
+        await harness.WaitForAsync(() => !harness.Vm.IsEditingProfile, "editing finished");
+        // After saving, selection settles on the current monitor's first visible profile.
+        Check.Equal("PB", harness.Vm.SelectedProfile?.Name);
+        Check.True(harness.Vm.Profiles.Any(profile => profile.Name == "PB"), "PB must survive the PA edit-save");
+        Check.False(harness.Vm.Profiles.Any(profile => profile.Name == "PA"), "PA file must be replaced by PA2");
+    }
+
+    /// <summary>
+    /// Regression: a background target whose HDR probe throws still receives its VCP writes;
+    /// only the HDR field is skipped.
+    /// </summary>
+    public static async Task HdrProbeFailureDoesNotAbortApply()
+    {
+        var profileBWithHdr = BrightnessProfile("PB", SlotB, 60) with { HdrEnabled = true };
+        var automation = new ApplicationAutomationSettings(
+            [new ApplicationProfileRule("game.exe", "PB", MonitorKey: SlotB)],
+            [], false);
+        using var harness = new VmHarness(
+            profiles: [ProfileA(), profileBWithHdr],
+            automation: automation,
+            displaySettings: new ThrowingHdrDisplaySettingsBackend());
+        await harness.InitializeAsync();
+        Check.Equal(SlotA, harness.Vm.SelectedMonitor!.Id.Value);
+
+        harness.Foreground.CurrentExecutablePath = "game.exe";
+        harness.Vm.IsAutomationEnabled = true;
+        await harness.WaitForAsync(() => harness.Backend.HasWrittenTo(SlotB), "VCP written to B despite HDR probe failure");
+        Check.False(harness.Backend.HasWrittenTo(SlotA));
     }
 
     /// <summary>Construction plus initialization converges to the seeded per-monitor state.</summary>

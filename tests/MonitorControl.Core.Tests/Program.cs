@@ -110,6 +110,8 @@ internal static class Program
             (nameof(ControlViewModelProfilesTests.EditDraftSurvivesRefreshWhileEditing), ControlViewModelProfilesTests.EditDraftSurvivesRefreshWhileEditing),
             (nameof(ControlViewModelProfilesTests.DeleteDefaultProfileDoesNotResurrect), ControlViewModelProfilesTests.DeleteDefaultProfileDoesNotResurrect),
             (nameof(ControlViewModelProfilesTests.ForegroundUnmatchedRevokesWithoutWrites), ControlViewModelProfilesTests.ForegroundUnmatchedRevokesWithoutWrites),
+            (nameof(ControlViewModelProfilesTests.EditSurvivesMonitorSwitchDuringEdit), ControlViewModelProfilesTests.EditSurvivesMonitorSwitchDuringEdit),
+            (nameof(ControlViewModelProfilesTests.HdrProbeFailureDoesNotAbortApply), ControlViewModelProfilesTests.HdrProbeFailureDoesNotAbortApply),
             (nameof(MonitorCapabilityModelTests.ExampleResponseYieldsTheModel), Sync(MonitorCapabilityModelTests.ExampleResponseYieldsTheModel)),
             (nameof(MonitorCapabilityModelTests.LabelIsOptionalAndCaseInsensitive), Sync(MonitorCapabilityModelTests.LabelIsOptionalAndCaseInsensitive)),
             (nameof(MonitorCapabilityModelTests.WhitespaceIsIgnored), Sync(MonitorCapabilityModelTests.WhitespaceIsIgnored)),
