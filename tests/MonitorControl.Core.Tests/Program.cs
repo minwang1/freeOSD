@@ -2,7 +2,7 @@ namespace MonitorControl.Core.Tests;
 
 internal static class Program
 {
-    private static async Task<int> Main()
+    private static async Task<int> Main(string[] args)
     {
         var checks = new (string Name, Func<Task> Run)[]
         {
@@ -92,6 +92,17 @@ internal static class Program
             (nameof(AutomationRuleStoreTests.Schema5RoundTripAsync), AutomationRuleStoreTests.Schema5RoundTripAsync),
             (nameof(AutomationRuleStoreTests.SavingOverLegacyFileCreatesBackupAsync), AutomationRuleStoreTests.SavingOverLegacyFileCreatesBackupAsync),
             (nameof(AutomationRuleStoreTests.UnsupportedVersionThrowsAsync), AutomationRuleStoreTests.UnsupportedVersionThrowsAsync),
+            (nameof(ControlViewModelProfilesTests.MonitorSwitchFiltersVisibleProfiles), ControlViewModelProfilesTests.MonitorSwitchFiltersVisibleProfiles),
+            (nameof(ControlViewModelProfilesTests.SelectionRestoredAfterFilterRebuild), ControlViewModelProfilesTests.SelectionRestoredAfterFilterRebuild),
+            (nameof(ControlViewModelProfilesTests.DefaultPickerSetPersistsPerMonitor), ControlViewModelProfilesTests.DefaultPickerSetPersistsPerMonitor),
+            (nameof(ControlViewModelProfilesTests.DefaultPickerClearPersistsAndClearsLegacy), ControlViewModelProfilesTests.DefaultPickerClearPersistsAndClearsLegacy),
+            (nameof(ControlViewModelProfilesTests.DefaultsForTwoMonitorsCoexist), ControlViewModelProfilesTests.DefaultsForTwoMonitorsCoexist),
+            (nameof(ControlViewModelProfilesTests.AutomationEnabledTogglePersists), ControlViewModelProfilesTests.AutomationEnabledTogglePersists),
+            (nameof(ControlViewModelProfilesTests.ForegroundEnableAppliesRuleToOwningMonitorOnly), ControlViewModelProfilesTests.ForegroundEnableAppliesRuleToOwningMonitorOnly),
+            (nameof(ControlViewModelProfilesTests.EditSaveRenameCascades), ControlViewModelProfilesTests.EditSaveRenameCascades),
+            (nameof(ControlViewModelProfilesTests.DeleteCascadesAndClearsReferences), ControlViewModelProfilesTests.DeleteCascadesAndClearsReferences),
+            (nameof(ControlViewModelProfilesTests.SettingItemsReflectSelection), ControlViewModelProfilesTests.SettingItemsReflectSelection),
+            (nameof(ControlViewModelProfilesTests.LoadConvergesAfterInit), ControlViewModelProfilesTests.LoadConvergesAfterInit),
             (nameof(MonitorCapabilityModelTests.ExampleResponseYieldsTheModel), Sync(MonitorCapabilityModelTests.ExampleResponseYieldsTheModel)),
             (nameof(MonitorCapabilityModelTests.LabelIsOptionalAndCaseInsensitive), Sync(MonitorCapabilityModelTests.LabelIsOptionalAndCaseInsensitive)),
             (nameof(MonitorCapabilityModelTests.WhitespaceIsIgnored), Sync(MonitorCapabilityModelTests.WhitespaceIsIgnored)),
@@ -168,9 +179,14 @@ internal static class Program
             (nameof(BrightnessOutputOverrideGatewayTests.ClearWithoutSnapshotDoesNotTouchCoordinator), BrightnessOutputOverrideGatewayTests.ClearWithoutSnapshotDoesNotTouchCoordinator)
         };
 
+        // Optional substring filter (first CLI arg) so a single check can be run while debugging.
+        var filter = args.Length > 0 ? args[0] : null;
         var failures = 0;
+        var ran = 0;
         foreach (var check in checks)
         {
+            if (filter is not null && !check.Name.Contains(filter, StringComparison.OrdinalIgnoreCase)) continue;
+            ran++;
             try
             {
                 await check.Run();
@@ -183,7 +199,7 @@ internal static class Program
             }
         }
 
-        Console.WriteLine($"{checks.Length - failures}/{checks.Length} contract checks passed.");
+        Console.WriteLine($"{ran - failures}/{ran} contract checks passed.");
         return failures == 0 ? 0 : 1;
     }
 

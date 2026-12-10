@@ -93,6 +93,12 @@ public sealed partial class ControlViewModel : ObservableObject
     private string? _legacyDefaultProfileName;
     private readonly IInstalledApplicationCatalog? _installedApplicationCatalog;
     private bool _isLoadingAutomationSettings;
+    private readonly Task _profilesLoadTask;
+    private readonly Task _automationLoadTask;
+    private Task? _profilesAndAutomationLoadsForTests;
+    /// <summary>Test seam: completion of the constructor's profile/rule loads (fire-and-forget in production).</summary>
+    internal Task ProfilesAndAutomationLoadsForTests =>
+        _profilesAndAutomationLoadsForTests ??= Task.WhenAll(_profilesLoadTask, _automationLoadTask);
     private readonly HashSet<string> _lastAutomationKeys = new(StringComparer.OrdinalIgnoreCase);
     private bool _isLoadingRefreshRates;
     private bool _canSetRefreshRate;
@@ -184,8 +190,8 @@ public sealed partial class ControlViewModel : ObservableObject
             _foregroundApplicationMonitor.ForegroundApplicationChanged += OnForegroundApplicationChanged;
             _ = StartForegroundTrackingAsync();
         }
-        _ = LoadProfilesAsync();
-        _ = LoadAutomationRulesAsync();
+        _profilesLoadTask = LoadProfilesAsync();
+        _automationLoadTask = LoadAutomationRulesAsync();
 
         // 曲线调度器随应用生命周期启停，不由页面标签页拥有，因而窗口隐藏到托盘后
         // 调度仍继续，进程退出时随 ViewModel 一并释放。
