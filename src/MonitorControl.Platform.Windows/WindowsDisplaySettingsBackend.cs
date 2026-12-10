@@ -446,13 +446,11 @@ public sealed class WindowsDisplaySettingsBackend : IPlatformDisplaySettingsBack
 
     private static string ResolveDisplayName(MonitorId monitorId)
     {
-        var value = monitorId.Value;
-        var separator = value.IndexOf('|');
-        var displayName = separator >= 0 ? value[..separator] : value;
-        if (displayName.StartsWith(@"\\.", StringComparison.OrdinalIgnoreCase) &&
-            displayName.Contains("DISPLAY", StringComparison.OrdinalIgnoreCase))
+        // The id is now an opaque stable key; the GDI name is current topology state and is
+        // looked up in the registry populated at discovery (refreshing once on a miss).
+        if (WindowsMonitorInfoRegistry.TryGetGdiName(monitorId.Value, out var displayName))
             return displayName;
-        throw new BackendOperationException(BackendErrorKind.Disconnected, "The monitor ID does not contain a valid Windows display device name.", monitorId);
+        throw new BackendOperationException(BackendErrorKind.Disconnected, "No active display matches the requested monitor.", monitorId);
     }
 
     private TrialEntry GetTrial(string trialId)

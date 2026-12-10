@@ -63,23 +63,10 @@ public sealed class CurveSettingsStore : ICurveSettingsStore
 {
     /// <summary>
     /// Schema 6: <see cref="CurveDocument.AutoEnabled"/> is the authoritative <strong>per-monitor</strong>
-    /// automatic/manual source mode. Schemas 1–5 are still readable but are migrated with
-    /// <c>AutoEnabled = false</c> (the old app-level switch is not inherited by any monitor); the
-    /// caller persists the migrated document back as schema 6.
+    /// automatic/manual source mode. Only schema 6 documents are readable; anything else is
+    /// reported as an unsupported version and the file is left untouched.
     /// </summary>
     public const int CurrentSchemaVersion = 6;
-
-    /// <summary>Schema written before the automatic curve existed; still readable.</summary>
-    public const int LegacySchemaVersion = 1;
-
-    /// <summary>Schema that introduced the automatic recipe and per-curve provenance (the switch field arrived in schema 3).</summary>
-    public const int AutoSchemaVersion = 2;
-
-    /// <summary>Schema that introduced the legacy per-monitor switch field (schema 6 is authoritative).</summary>
-    public const int LegacyAutoEnabledSchemaVersion = 3;
-
-    /// <summary>Schema that split the manual and automatic curves into separate per-channel slots.</summary>
-    public const int AutoSlotSchemaVersion = 4;
 
     private static readonly JsonSerializerOptions JsonOptions = new()
     {
@@ -285,9 +272,8 @@ public sealed class CurveSettingsStore : ICurveSettingsStore
 
         if (document is null) return CurveLoadResult.Failed("empty-document", CurveLoadFailure.Damaged);
 
-        // 高于 CurrentSchemaVersion 是更新版本的 app 写的文档——那不是损坏，覆盖它等于降级并丢数据。
-        // 低于 LegacySchemaVersion 是更早、不认识的格式，同样是读不懂而不是坏掉，一并保留。
-        if (document.SchemaVersion < LegacySchemaVersion || document.SchemaVersion > CurrentSchemaVersion)
+        // 不是当前 schema 的文档（更老或更新版本所写）都不是损坏：覆盖它等于丢数据，一律保留原件。
+        if (document.SchemaVersion != CurrentSchemaVersion)
         {
             DiagnosticLog.Write("WARN", "curve.settings.load.unsupported-version",
                 $"monitor={monitorIdentity}; schemaVersion={document.SchemaVersion}; supported={CurrentSchemaVersion}");
@@ -312,14 +298,8 @@ public sealed class CurveSettingsStore : ICurveSettingsStore
             return CurveLoadResult.Failed("incomplete-document", CurveLoadFailure.Damaged);
         }
 
-        // Schema 6 is the authoritative per-monitor source mode. Schemas 1–5 are migrated to false:
-        // the old app-level switch must not be inherited by any monitor, while every anchor, recipe and
-        // per-channel selection is preserved. `migrated` tells the caller to persist the document back
-        // as schema 6; a failed migration write keeps the original file untouched and is logged.
-        var hasAuto = document.SchemaVersion >= AutoSchemaVersion;
-        var auto = hasAuto ? document.Auto : null;
-        var migrated = document.SchemaVersion < CurrentSchemaVersion;
-        var autoEnabled = !migrated && document.AutoEnabled;
+        var auto = document.Auto;
+        var autoEnabled = document.AutoEnabled;
 
         // 自动曲线槽的可空性同样不参与 STJ 校验：槽在、曲线却是 null 时必须当作残缺文档，
         // 否则界面会拿一条空曲线去显示，并把这份残缺内容原样写回。
@@ -330,24 +310,10 @@ public sealed class CurveSettingsStore : ICurveSettingsStore
             return CurveLoadResult.Failed("incomplete-auto-slot", CurveLoadFailure.Damaged);
         }
 
-        CurveAutoSlot? autoBrightness;
-        CurveAutoSlot? autoColorTemperature;
+        var autoBrightness = document.AutoBrightness;
+        var autoColorTemperature = document.AutoColorTemperature;
         CurveSettings brightness = document.Brightness;
         CurveSettings colorTemperature = document.ColorTemperature;
-        if (document.SchemaVersion >= AutoSlotSchemaVersion)
-        {
-            autoBrightness = document.AutoBrightness;
-            autoColorTemperature = document.AutoColorTemperature;
-        }
-        else
-        {
-            // 迁移：旧文档每条通道只有一条曲线，没有独立的手动曲线。来源是 AutoSolar 且自动开关
-            // 打开时，这条只能进自动槽，同时复制一份进手动槽——否则丢掉这份形状就是静默的数据丢失
-            // （复制只发生这一次）；自动开关关闭或来源本来就是 Manual 时，它就是手动曲线，自动槽留空
-            // （null = 从未生成），等用户下次开启自动模式时再真正生成。
-            (autoBrightness, brightness) = SplitLegacySlot(document.Brightness, autoEnabled);
-            (autoColorTemperature, colorTemperature) = SplitLegacySlot(document.ColorTemperature, autoEnabled);
-        }
 
         // 两个必填通道是文件格式里最老的部分，先按通道名放进同一张表，后面的通道走同一条路。
         var stored = new Dictionary<CurveControlKind, CurveChannelDocument>
@@ -396,27 +362,7 @@ public sealed class CurveSettingsStore : ICurveSettingsStore
 
         return CurveLoadResult.Loaded(
             new MonitorCurveSettings(document.MonitorIdentity, slots, auto, autoEnabled),
-            migrated,
             document.SchemaVersion);
-    }
-
-    /// <summary>
-    /// Splits one channel of a pre-schema-4 document into its automatic slot and its manual curve.
-    /// A channel that was not running on the automatic curve keeps its anchors as the manual curve and
-    /// gets no automatic slot at all.
-    /// </summary>
-    private static (CurveAutoSlot? Auto, CurveSettings Manual) SplitLegacySlot(CurveSettings stored, bool autoEnabled)
-    {
-        if (stored.Source != CurveSource.AutoSolar || !autoEnabled)
-        {
-            return (null, stored.Source == CurveSource.AutoSolar
-                ? new CurveSettings(stored.IsEnabled, stored.BaseValue, stored.Points, CurveSource.Manual)
-                : stored);
-        }
-
-        // 手动槽保留启用状态与基准值，锚点形状与自动槽相同：这是旧格式能给出的最好近似。
-        var manual = new CurveSettings(stored.IsEnabled, stored.BaseValue, stored.Points, CurveSource.Manual);
-        return (new CurveAutoSlot(Selected: true, stored), manual);
     }
 
     /// <summary>

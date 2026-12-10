@@ -15,7 +15,7 @@ internal static class MonitorEdidTests
     private const int DescriptorLength = 18;
     private const int FirstDescriptorOffset = 54;
 
-    private static byte[] CreateEdid(string? monitorName = null, string? manufacturer = "DEL", int productCode = 0x4123)
+    private static byte[] CreateEdid(string? monitorName = null, string? manufacturer = "DEL", int productCode = 0x4123, string? serial = null, uint numericSerial = 0)
     {
         var edid = new byte[MonitorEdid.BlockLength];
         edid[0] = 0x00;
@@ -34,10 +34,19 @@ internal static class MonitorEdidTests
 
         edid[10] = (byte)(productCode & 0xFF);
         edid[11] = (byte)(productCode >> 8);
+        edid[12] = (byte)(numericSerial & 0xFF);
+        edid[13] = (byte)((numericSerial >> 8) & 0xFF);
+        edid[14] = (byte)((numericSerial >> 16) & 0xFF);
+        edid[15] = (byte)((numericSerial >> 24) & 0xFF);
 
         if (monitorName is not null)
         {
             WriteDescriptor(edid, FirstDescriptorOffset, 0xFC, monitorName);
+        }
+
+        if (serial is not null)
+        {
+            WriteDescriptor(edid, FirstDescriptorOffset + DescriptorLength, 0xFF, serial);
         }
 
         return edid;
@@ -134,6 +143,24 @@ internal static class MonitorEdidTests
         Check.False(MonitorEdid.TryReadIdentity(edid, out var manufacturer, out var product));
         Check.Equal(null, manufacturer);
         Check.Equal(null, product);
+    }
+
+    /// <summary>The 0xFF descriptor serial is decoded raw (validity is the key algorithm's job).</summary>
+    public static void DescriptorSerialIsRead()
+    {
+        Check.True(MonitorEdid.TryReadDescriptorSerial(CreateEdid(serial: "CN0X91K47"), out var serial));
+        Check.Equal("CN0X91K47", serial);
+        Check.False(MonitorEdid.TryReadDescriptorSerial(CreateEdid(), out _));
+    }
+
+    /// <summary>The numeric serial is bytes 12–15 little-endian, read regardless of placeholder shape.</summary>
+    public static void NumericSerialIsRead()
+    {
+        Check.True(MonitorEdid.TryReadNumericSerial(CreateEdid(numericSerial: 0x0A3F9C21), out var serial));
+        Check.Equal(0x0A3F9C21u, serial);
+        Check.True(MonitorEdid.TryReadNumericSerial(CreateEdid(), out var zero));
+        Check.Equal(0u, zero);
+        Check.False(MonitorEdid.TryReadNumericSerial(CreateEdid()[..96], out _));
     }
 
     /// <summary>Bad headers, short blobs and non-printable descriptor text are all rejected.</summary>

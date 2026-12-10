@@ -40,25 +40,22 @@ public sealed class WindowsMonitorBackend : IMonitorBackend, IMonitorLayoutProvi
         cancellationToken.ThrowIfCancellationRequested();
         return await Task.Run<IReadOnlyList<MonitorDescriptor>>(() =>
         {
-            var discovered = EnumeratePhysicalMonitors(cancellationToken);
+            var enumerated = EnumerateWithStableKeys(cancellationToken);
             try
             {
-                // Identity metadata is a best-effort enrichment: a failed or ambiguous
-                // DisplayConfig query must never fail monitor discovery.
-                var identities = TryReadDisplayIdentities();
                 var routes = new Dictionary<MonitorId, MonitorRoute>();
                 var descriptors = new List<MonitorDescriptor>();
-                foreach (var item in discovered)
+                foreach (var (item, stableKey, target) in enumerated)
                 {
                     cancellationToken.ThrowIfCancellationRequested();
-                    var id = new MonitorId($"{item.DisplayName}|{item.Index}|{item.Description}");
+                    var id = new MonitorId(stableKey);
                     routes[id] = new MonitorRoute(item.DisplayName, item.Index, item.Description);
-                    DisplayIdentity? identity = identities.TryGetValue(item.DisplayName, out var found) ? found : null;
                     descriptors.Add(new MonitorDescriptor(
                         id,
                         item.Description,
-                        Manufacturer: identity?.Manufacturer,
-                        Model: identity?.Model,
+                        Manufacturer: target?.Manufacturer,
+                        Model: target?.Model,
+                        SerialNumber: MonitorStableKey.SelectSerial(target?.DescriptorSerial, target?.NumericSerial)?.Serial,
                         ConnectionDescription: item.DisplayName));
                 }
                 lock (_sync)
@@ -75,7 +72,7 @@ public sealed class WindowsMonitorBackend : IMonitorBackend, IMonitorLayoutProvi
             }
             finally
             {
-                foreach (var item in discovered) item.Handle.Dispose();
+                foreach (var (item, _, _) in enumerated) item.Handle.Dispose();
             }
         }, cancellationToken).ConfigureAwait(false);
     }
@@ -91,15 +88,15 @@ public sealed class WindowsMonitorBackend : IMonitorBackend, IMonitorLayoutProvi
         cancellationToken.ThrowIfCancellationRequested();
         return await Task.Run<IReadOnlyList<MonitorPlacement>>(() =>
         {
-            var discovered = EnumeratePhysicalMonitors(cancellationToken);
+            var enumerated = EnumerateWithStableKeys(cancellationToken);
             try
             {
-                var placements = new List<MonitorPlacement>(discovered.Count);
-                foreach (var item in discovered)
+                var placements = new List<MonitorPlacement>(enumerated.Count);
+                foreach (var (item, stableKey, _) in enumerated)
                 {
                     cancellationToken.ThrowIfCancellationRequested();
                     placements.Add(new MonitorPlacement(
-                        new MonitorId($"{item.DisplayName}|{item.Index}|{item.Description}"),
+                        new MonitorId(stableKey),
                         item.DisplayName,
                         item.Index,
                         item.Left,
@@ -112,7 +109,7 @@ public sealed class WindowsMonitorBackend : IMonitorBackend, IMonitorLayoutProvi
             }
             finally
             {
-                foreach (var item in discovered) item.Handle.Dispose();
+                foreach (var (item, _, _) in enumerated) item.Handle.Dispose();
             }
         }, cancellationToken).ConfigureAwait(false);
     }
@@ -489,78 +486,136 @@ public sealed class WindowsMonitorBackend : IMonitorBackend, IMonitorLayoutProvi
     }
 
     /// <summary>
-    /// Reads monitorFriendlyDeviceName plus the manufacturer/product codes from the active
-    /// DisplayConfig paths, keyed by GDI display name. A source that maps to zero or several
-    /// targets (a mirrored/clone group) is left out on purpose: in that layout the DXVA2
-    /// description is the only unambiguous name, so the descriptor keeps it as its name.
-    /// When the friendly name is missing or a generic placeholder, the monitor's EDID is read
-    /// from the device instance to recover the real model name.
+    /// Captures key-generation inputs for every active DisplayConfig target, one per physical
+    /// target (cloned/mirrored targets included — each computes its own stable key). EDID is
+    /// read for every target now, not only when the model is missing, because the serial
+    /// tiers need it. Best-effort: any failure yields whatever was captured (possibly empty)
+    /// and discovery continues on DXVA2 data alone.
     /// </summary>
-    private static IReadOnlyDictionary<string, DisplayIdentity> TryReadDisplayIdentities()
+    internal static IReadOnlyList<TargetKeyInputs> ReadActiveTargetInfos()
     {
-        var identities = new Dictionary<string, DisplayIdentity>(StringComparer.OrdinalIgnoreCase);
-        var ambiguous = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var result = new List<TargetKeyInputs>();
         try
         {
             foreach (var path in ReadActiveDisplayPaths())
             {
                 if (!TryGetSourceDeviceName(path.Source, out var gdiDeviceName)) continue;
-                if (ambiguous.Contains(gdiDeviceName)) continue;
                 if (!TryGetTargetDeviceName(path.Target, out var targetName)) continue;
-                if (identities.ContainsKey(gdiDeviceName))
+
+                string? edidName = null, edidManufacturer = null, edidProduct = null, descriptorSerial = null;
+                uint? numericSerial = null;
+                if (TryReadMonitorEdid(targetName.DevicePath) is { } edid)
                 {
-                    // Several targets share this GDI source: no single identity can be attributed.
-                    identities.Remove(gdiDeviceName);
-                    ambiguous.Add(gdiDeviceName);
-                    continue;
+                    if (MonitorEdid.TryReadMonitorName(edid, out var decodedName))
+                        edidName = decodedName;
+                    if (MonitorEdid.TryReadIdentity(edid, out var mfg, out var prod))
+                    {
+                        edidManufacturer = mfg;
+                        edidProduct = prod;
+                    }
+                    if (MonitorEdid.TryReadDescriptorSerial(edid, out var serial))
+                        descriptorSerial = serial;
+                    if (MonitorEdid.TryReadNumericSerial(edid, out var numeric))
+                        numericSerial = numeric;
                 }
 
-                var identity = ResolveIdentity(targetName);
-                identities[gdiDeviceName] = identity;
+                var model = MonitorModelName.Resolve(targetName.FriendlyName) ??
+                            (edidName is not null ? MonitorModelName.Resolve(edidName) : null);
+                result.Add(new TargetKeyInputs(
+                    gdiDeviceName,
+                    targetName.FriendlyName,
+                    edidName,
+                    edidManufacturer ?? targetName.Manufacturer,
+                    edidProduct ?? targetName.Product,
+                    descriptorSerial,
+                    numericSerial,
+                    targetName.DevicePath,
+                    targetName.AdapterLuidText,
+                    targetName.TargetId,
+                    targetName.ConnectorInstance,
+                    model));
                 Trace.TraceInformation(
-                    $"monitor.identity.resolved display={gdiDeviceName} friendly={targetName.FriendlyName ?? "<none>"} model={identity.Model ?? "<none>"} modelSource={(MonitorModelName.Resolve(targetName.FriendlyName) is not null ? "display-config" : identity.Model is not null ? "edid" : "none")}");
+                    $"monitor.identity.resolved stableKeyPending display={gdiDeviceName} friendly={targetName.FriendlyName ?? "<none>"} model={model ?? "<none>"}");
             }
         }
         catch (Exception exception)
         {
             Trace.TraceWarning($"monitor.identity.unavailable error={exception.Message}");
-            return new Dictionary<string, DisplayIdentity>(StringComparer.OrdinalIgnoreCase);
         }
 
-        return identities;
+        return result;
     }
 
     /// <summary>
-    /// Prefers the Windows friendly name and falls back to the EDID monitor-name descriptor when
-    /// the friendly name is empty or a placeholder such as "Generic PnP Monitor". EDID access is
-    /// best-effort: a registry failure leaves the identity without a model, never a failed scan.
+    /// Enumerates DXVA2 physical monitors and joins each one to a DisplayConfig target to
+    /// obtain its stable key. Join order within a GDI group: exact name match first (DXVA2
+    /// description vs friendly/EDID/model name), then adapter/target/connector order against
+    /// the physical index order. A physical monitor with no target falls back to the legacy
+    /// slot string for this session only (it has no DisplayConfig presence for HDR/mode
+    /// operations anyway) and the registry simply does not contain it.
     /// </summary>
-    private static DisplayIdentity ResolveIdentity(TargetDeviceName target)
+    private static List<(DiscoveredMonitor Monitor, string StableKey, TargetKeyInputs? Target)> EnumerateWithStableKeys(
+        CancellationToken token)
     {
-        var model = MonitorModelName.Resolve(target.FriendlyName);
-        var manufacturer = target.Manufacturer;
-        var product = target.Product;
-
-        if (model is null || manufacturer is null || product is null)
+        var discovered = EnumeratePhysicalMonitors(token);
+        try
         {
-            if (TryReadMonitorEdid(target.DevicePath) is { } edid)
+            var keyedTargets = WindowsMonitorInfoRegistry.ComputeKeys(ReadActiveTargetInfos());
+            var byGdiName = keyedTargets
+                .GroupBy(pair => pair.Inputs.GdiName, StringComparer.OrdinalIgnoreCase)
+                .ToDictionary(group => group.Key, group => group.ToList(), StringComparer.OrdinalIgnoreCase);
+            var used = new HashSet<TargetKeyInputs>();
+            var result = new List<(DiscoveredMonitor, string, TargetKeyInputs?)>();
+            var entries = new List<MonitorInfoEntry>();
+
+            foreach (var physical in discovered)
             {
-                if (model is null && MonitorEdid.TryReadMonitorName(edid, out var edidName))
+                token.ThrowIfCancellationRequested();
+                var candidates = byGdiName.TryGetValue(physical.DisplayName, out var group)
+                    ? group.Where(pair => !used.Contains(pair.Inputs)).ToList()
+                    : [];
+                var match = candidates.FirstOrDefault(pair => NameMatches(pair.Inputs, physical.Description));
+                if (match.Inputs is null)
                 {
-                    model = MonitorModelName.Resolve(edidName);
-                    if (model is not null)
-                        Trace.TraceInformation($"monitor.identity.edid.name model={model}");
+                    match = candidates
+                        .OrderBy(pair => pair.Inputs.AdapterLuidText, StringComparer.Ordinal)
+                        .ThenBy(pair => pair.Inputs.TargetId)
+                        .ThenBy(pair => pair.Inputs.ConnectorInstance)
+                        .FirstOrDefault();
+                }
+                if (match.Inputs is null)
+                {
+                    var legacySlotId = $"{physical.DisplayName}|{physical.Index}|{physical.Description}";
+                    Trace.TraceWarning($"monitor.identity.unmatched display={physical.DisplayName} index={physical.Index} falling back to session slot id");
+                    result.Add((physical, legacySlotId, null));
+                    continue;
                 }
 
-                if (MonitorEdid.TryReadIdentity(edid, out var edidManufacturer, out var edidProduct))
-                {
-                    manufacturer ??= edidManufacturer;
-                    product ??= edidProduct;
-                }
+                used.Add(match.Inputs);
+                result.Add((physical, match.StableKey, match.Inputs));
+                entries.Add(WindowsMonitorInfoRegistry.ToEntry(match.Inputs, match.StableKey, physical.Description, physical.Index));
+                var serial = MonitorStableKey.SelectSerial(match.Inputs.DescriptorSerial, match.Inputs.NumericSerial);
+                Trace.TraceInformation(
+                    $"monitor.identity.resolved stableKey={match.StableKey} tier={(serial?.Tier is { } tier ? tier.ToString() : "none")} display={physical.DisplayName} index={physical.Index} join={(NameMatches(match.Inputs, physical.Description) ? "name" : "order")}");
             }
-        }
 
-        return new DisplayIdentity(manufacturer, model);
+            WindowsMonitorInfoRegistry.ReplaceAll(entries);
+            return result;
+        }
+        catch
+        {
+            foreach (var item in discovered) item.Handle.Dispose();
+            throw;
+        }
+    }
+
+    private static bool NameMatches(TargetKeyInputs target, string description)
+    {
+        var trimmed = description.Trim();
+        if (trimmed.Length == 0) return false;
+        return string.Equals(trimmed, target.FriendlyName?.Trim(), StringComparison.OrdinalIgnoreCase) ||
+               string.Equals(trimmed, target.EdidName?.Trim(), StringComparison.OrdinalIgnoreCase) ||
+               string.Equals(trimmed, target.Model?.Trim(), StringComparison.OrdinalIgnoreCase);
     }
 
     /// <summary>
@@ -666,17 +721,20 @@ public sealed class WindowsMonitorBackend : IMonitorBackend, IMonitorLayoutProvi
         };
         if (Native.DisplayConfigGetDeviceInfo(ref packet) != 0)
         {
-            targetName = new TargetDeviceName(null, null, null, null);
+            targetName = new TargetDeviceName(null, null, null, null, 0, string.Empty, target.Id);
             return false;
         }
 
         ParseMonitorDevicePath(packet.MonitorDevicePath, out var manufacturer, out var product);
         // The friendly name is kept raw: it is frequently the "Generic PnP Monitor" placeholder,
-        // which ResolveIdentity rejects before it can reach the UI.
+        // which model resolution rejects before it can reach the UI.
         var friendlyName = string.IsNullOrWhiteSpace(packet.MonitorFriendlyDeviceName)
             ? null
             : packet.MonitorFriendlyDeviceName.Trim();
-        targetName = new TargetDeviceName(manufacturer, friendlyName, product, packet.MonitorDevicePath);
+        var adapterLuidText = $"{packet.Header.AdapterId.LowPart:X8}:{packet.Header.AdapterId.HighPart:X8}";
+        targetName = new TargetDeviceName(
+            manufacturer, friendlyName, product, packet.MonitorDevicePath,
+            packet.ConnectorInstance, adapterLuidText, target.Id);
         return true;
     }
 
@@ -834,9 +892,15 @@ public sealed class WindowsMonitorBackend : IMonitorBackend, IMonitorLayoutProvi
     private sealed record ActiveDisplayPath(Native.PathSourceInfo Source, Native.PathTargetInfo Target);
 
     /// <summary>Friendly name, product code and device instance path of one display target.</summary>
-    private sealed record TargetDeviceName(string? Manufacturer, string? FriendlyName, string? Product, string? DevicePath);
+    private sealed record TargetDeviceName(
+        string? Manufacturer,
+        string? FriendlyName,
+        string? Product,
+        string? DevicePath,
+        uint ConnectorInstance,
+        string AdapterLuidText,
+        uint TargetId);
 
-    private sealed record DisplayIdentity(string? Manufacturer, string? Model);
 
     private sealed class SafePhysicalMonitorHandle : SafeHandleZeroOrMinusOneIsInvalid
     {

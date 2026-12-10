@@ -23,8 +23,8 @@ namespace MonitorControl.Core.Tests;
 /// </summary>
 internal static class ControlViewModelProfilesTests
 {
-    private const string SlotA = @"\\.\DISPLAY1|0|DELL U2415";
-    private const string SlotB = @"\\.\DISPLAY2|0|Mi Monitor";
+    private const string SlotA = "eaebfa67-ad10-5240-91a2-803b9b4015ea";
+    private const string SlotB = "fd99a37c-5111-5db5-86a7-21707034d82b";
 
     private static MonitorProfile BrightnessProfile(string name, string slot, uint value) =>
         new(1, name, DateTimeOffset.UnixEpoch, slot,
@@ -38,7 +38,7 @@ internal static class ControlViewModelProfilesTests
 
     private sealed class FakeMonitorBackend : IMonitorBackend
     {
-        private readonly IReadOnlyList<MonitorDescriptor> _monitors;
+        private IReadOnlyList<MonitorDescriptor> _monitors;
         private readonly Dictionary<(MonitorId, byte), uint> _values = [];
         public List<(MonitorId Monitor, byte Code, uint Value)> Writes { get; } = [];
 
@@ -62,6 +62,11 @@ internal static class ControlViewModelProfilesTests
             lock (Writes) Writes.Add((monitorId, code, value));
             _values[(monitorId, code)] = value;
             return ValueTask.CompletedTask;
+        }
+
+        public void ReplaceMonitors(IReadOnlyList<MonitorDescriptor> monitors)
+        {
+            lock (Writes) _monitors = monitors;
         }
 
         public bool HasWrittenTo(string slotId)
@@ -580,6 +585,51 @@ internal static class ControlViewModelProfilesTests
         harness.Vm.IsAutomationEnabled = true;
         await harness.WaitForAsync(() => harness.Backend.HasWrittenTo(SlotB), "VCP written to B despite HDR probe failure");
         Check.False(harness.Backend.HasWrittenTo(SlotA));
+    }
+
+    /// <summary>
+    /// Topology invariance: the same physical monitors rediscovered under different GDI
+    /// names/indexes (duplicate mode, second-screen-only, replug) keep their profiles,
+    /// defaults and selection because identity is the stable key, not the slot.
+    /// </summary>
+    public static async Task TopologyChangeKeepsAttachments()
+    {
+        var automation = new ApplicationAutomationSettings(
+            [new ApplicationProfileRule("game.exe", "PA", MonitorKey: SlotA)],
+            [new MonitorProfileDefault(SlotA, "PA")], false);
+        using var harness = new VmHarness(automation: automation);
+        await harness.InitializeAsync();
+        Check.Equal("PA", harness.Vm.SelectedProfile?.Name);
+
+        // Same panels, new topology assignments: GDI names and friendly names all change.
+        harness.Backend.ReplaceMonitors(
+        [
+            new MonitorDescriptor(new MonitorId(SlotA), "Renamed Dell", ConnectionDescription: @"\\.\DISPLAY7"),
+            new MonitorDescriptor(new MonitorId(SlotB), "Renamed Other", ConnectionDescription: @"\\.\DISPLAY3")
+        ]);
+        await harness.Vm.InitializeAsync();
+        Check.Equal(SlotA, harness.Vm.SelectedMonitor!.Id.Value);
+        Check.Equal("PA", string.Join(",", harness.Vm.VisibleProfiles.Select(profile => profile.Name)));
+        Check.Equal("PA", harness.Vm.SelectedProfile?.Name);
+        Check.Equal("PA", harness.Vm.DefaultAutomationProfile?.Name);
+
+        // Monitor A powered off for one scan, then back: attachments survive the gap.
+        harness.Backend.ReplaceMonitors(
+        [
+            new MonitorDescriptor(new MonitorId(SlotB), "Mi Monitor", ConnectionDescription: @"\\.\DISPLAY1")
+        ]);
+        await harness.Vm.InitializeAsync();
+        Check.Equal("PB", string.Join(",", harness.Vm.VisibleProfiles.Select(profile => profile.Name)));
+
+        harness.Backend.ReplaceMonitors(
+        [
+            new MonitorDescriptor(new MonitorId(SlotA), "DELL U2415", ConnectionDescription: @"\\.\DISPLAY2"),
+            new MonitorDescriptor(new MonitorId(SlotB), "Mi Monitor", ConnectionDescription: @"\\.\DISPLAY1")
+        ]);
+        await harness.Vm.InitializeAsync();
+        harness.SelectMonitor(SlotA);
+        Check.Equal("PA", string.Join(",", harness.Vm.VisibleProfiles.Select(profile => profile.Name)));
+        Check.Equal("PA", harness.Vm.SelectedProfile?.Name);
     }
 
     /// <summary>Construction plus initialization converges to the seeded per-monitor state.</summary>

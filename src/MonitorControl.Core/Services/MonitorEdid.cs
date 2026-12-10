@@ -1,4 +1,5 @@
 using System;
+using System.Buffers.Binary;
 using System.Text;
 
 namespace MonitorControl.Core.Services;
@@ -19,6 +20,7 @@ public static class MonitorEdid
     private const int DescriptorLength = 18;
     private const int DescriptorTextLength = 13;
     private const byte MonitorNameTag = 0xFC;
+    private const byte SerialNumberTag = 0xFF;
     private static readonly byte[] Header = [0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00];
 
     /// <summary>Header, version and length checks shared by every reader in this class.</summary>
@@ -31,17 +33,40 @@ public static class MonitorEdid
     /// Reads the first monitor-name descriptor (<c>0xFC</c>). Descriptor text is 13 bytes, padded
     /// with <c>0x0A</c> and terminated by <c>0x00</c>; only printable ASCII is accepted.
     /// </summary>
-    public static bool TryReadMonitorName(ReadOnlySpan<byte> edid, out string name)
+    public static bool TryReadMonitorName(ReadOnlySpan<byte> edid, out string name) =>
+        TryReadDescriptor(edid, MonitorNameTag, out name);
+
+    /// <summary>
+    /// Reads the first serial-number descriptor (<c>0xFF</c>) raw (trimmed by the decoder).
+    /// Placeholder judgment belongs to <see cref="MonitorStableKey"/>; this reader only
+    /// guarantees a decodable printable-ASCII descriptor existed.
+    /// </summary>
+    public static bool TryReadDescriptorSerial(ReadOnlySpan<byte> edid, out string serial) =>
+        TryReadDescriptor(edid, SerialNumberTag, out serial);
+
+    /// <summary>
+    /// Reads the numeric serial from bytes 12–15 as a little-endian uint32. Returns the raw
+    /// value (including 0); placeholder rejection belongs to <see cref="MonitorStableKey"/>.
+    /// </summary>
+    public static bool TryReadNumericSerial(ReadOnlySpan<byte> edid, out uint serial)
     {
-        name = string.Empty;
+        serial = 0;
+        if (!IsValid(edid)) return false;
+        serial = BinaryPrimitives.ReadUInt32LittleEndian(edid.Slice(12, 4));
+        return true;
+    }
+
+    private static bool TryReadDescriptor(ReadOnlySpan<byte> edid, byte tag, out string text)
+    {
+        text = string.Empty;
         if (!IsValid(edid)) return false;
 
         for (var offset = FirstDescriptorOffset; offset + DescriptorLength <= BlockLength; offset += DescriptorLength)
         {
-            if (edid[offset] != 0x00 || edid[offset + 1] != MonitorNameTag) continue;
+            if (edid[offset] != 0x00 || edid[offset + 1] != tag) continue;
             if (!TryDecodeDescriptorText(edid[(offset + 2)..(offset + 2 + DescriptorTextLength)], out var decoded)) continue;
 
-            name = decoded;
+            text = decoded;
             return true;
         }
 

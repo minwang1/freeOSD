@@ -16,8 +16,8 @@ internal static class ProfileMonitorMatchingTests
 {
     // --- Mock underlying data -------------------------------------------------
 
-    private const string SlotA = @"\\.\DISPLAY1|0|DELL U2415";
-    private const string SlotB = @"\\.\DISPLAY2|0|Mi Monitor";
+    private const string SlotA = "eaebfa67-ad10-5240-91a2-803b9b4015ea";
+    private const string SlotB = "fd99a37c-5111-5db5-86a7-21707034d82b";
 
     private static MonitorDescriptor Monitor(string slotId) =>
         new(new MonitorId(slotId), $"Mock {slotId}");
@@ -118,7 +118,7 @@ internal static class ProfileMonitorMatchingTests
     /// <summary>A rule whose monitor is currently absent resolves to no target, silently.</summary>
     public static void RuleForAbsentMonitorResolvesNowhere()
     {
-        var settings = Settings(rules: [new("game.exe", "PA", MonitorKey: @"\\.\DISPLAY9|0|Other")]);
+        var settings = Settings(rules: [new("game.exe", "PA", MonitorKey: "00000000-0000-5000-8000-000000000009")]);
         Check.Equal("", string.Join(",", ResolveNames(settings)));
     }
 

@@ -8,4 +8,9 @@
   <ItemGroup>
     <ProjectReference Include="..\MonitorControl.Core\MonitorControl.Core.csproj" />
   </ItemGroup>
+  <ItemGroup>
+    <AssemblyAttribute Include="System.Runtime.CompilerServices.InternalsVisibleTo">
+      <_Parameter1>MonitorControl.Core.Tests</_Parameter1>
+    </AssemblyAttribute>
+  </ItemGroup>
 </Project>

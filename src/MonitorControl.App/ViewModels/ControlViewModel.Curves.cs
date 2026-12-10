@@ -308,10 +308,9 @@ public sealed partial class ControlViewModel : ObservableObject
             refreshed = true;
         }
 
-        // 需要写回磁盘的两种情况：首次生成的当天曲线，以及 schema 1–5 → 6 的迁移结果。
-        // 标记为 Dirty 让持久化 Effect 排队保存；失败只记录，原文件保持不变，下次读取会再试。
-        var migrated = usable && load.MigratedFromLegacySchema;
-        if (refreshed || migrated)
+        // 首次生成的当天曲线需要写回磁盘：标记为 Dirty 让持久化 Effect 排队保存；
+        // 失败只记录，原文件保持不变，下次读取会再试。
+        if (refreshed)
         {
             state = state with { SaveStatus = CurveSaveStatus.Dirty, Revision = state.Revision + 1 };
         }

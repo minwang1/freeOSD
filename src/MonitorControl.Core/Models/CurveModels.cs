@@ -333,11 +333,6 @@ public enum CurveLoadFailure
 /// before telling the user their anchors were kept: a copy that was never written would make that
 /// promise a lie. False also covers "the file could not be read at all", where there is nothing to copy.
 /// </param>
-/// <param name="MigratedFromLegacySchema">
-/// True when a usable document written by schema 1–5 was loaded and its per-monitor mode was set to
-/// false by the schema 6 migration. The caller must persist the document back as schema 6; a failed
-/// migration write keeps the original file untouched and is logged.
-/// </param>
 /// <param name="SourceSchemaVersion">
 /// The schema version read from the document (0 when there was no document). Used for diagnostics.
 /// </param>
@@ -347,17 +342,15 @@ public sealed record CurveLoadResult(
     string? FailureReason,
     CurveLoadFailure Failure = CurveLoadFailure.None,
     bool OriginalPreserved = false,
-    bool MigratedFromLegacySchema = false,
     int SourceSchemaVersion = 0)
 {
     public static CurveLoadResult Missing() => new(CurveLoadStatus.Missing, null, null);
 
     public static CurveLoadResult Loaded(
         MonitorCurveSettings settings,
-        bool migratedFromLegacySchema = false,
         int sourceSchemaVersion = 0) =>
         new(CurveLoadStatus.Loaded, settings, null, CurveLoadFailure.None, false,
-            migratedFromLegacySchema, sourceSchemaVersion);
+            sourceSchemaVersion);
 
     /// <summary>
     /// A damaged or unusable document. <paramref name="failure"/> decides whether the app may offer to
