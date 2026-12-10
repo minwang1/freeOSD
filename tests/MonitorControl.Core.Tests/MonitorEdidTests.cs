@@ -12,6 +12,7 @@ namespace MonitorControl.Core.Tests;
 internal static class MonitorEdidTests
 {
     private const int DescriptorTextLength = 13;
+    private const int DescriptorLength = 18;
     private const int FirstDescriptorOffset = 54;
 
     private static byte[] CreateEdid(string? monitorName = null, string? manufacturer = "DEL", int productCode = 0x4123)
@@ -34,17 +35,23 @@ internal static class MonitorEdidTests
         edid[10] = (byte)(productCode & 0xFF);
         edid[11] = (byte)(productCode >> 8);
 
-        if (monitorName is null) return edid;
-
-        edid[FirstDescriptorOffset] = 0x00;
-        edid[FirstDescriptorOffset + 1] = 0xFC;
-        var text = Encoding.ASCII.GetBytes(monitorName);
-        for (var index = 0; index < DescriptorTextLength; index++)
+        if (monitorName is not null)
         {
-            edid[FirstDescriptorOffset + 2 + index] = index < text.Length ? text[index] : (byte)0x0A;
+            WriteDescriptor(edid, FirstDescriptorOffset, 0xFC, monitorName);
         }
 
         return edid;
+    }
+
+    private static void WriteDescriptor(byte[] edid, int offset, byte tag, string text)
+    {
+        edid[offset] = 0x00;
+        edid[offset + 1] = tag;
+        var bytes = Encoding.ASCII.GetBytes(text);
+        for (var index = 0; index < DescriptorTextLength; index++)
+        {
+            edid[offset + 2 + index] = index < bytes.Length ? bytes[index] : (byte)0x0A;
+        }
     }
 
     /// <summary>A monitor-name descriptor is decoded as the model candidate.</summary>

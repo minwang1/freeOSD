@@ -192,7 +192,6 @@ internal static class EnglishPack
             ["删除"] = "Delete",
             ["修改预设"] = "Edit preset",
             ["保存修改"] = "Save changes",
-            ["预设设置项"] = "Preset settings",
             ["设置项"] = "Setting",
             ["保存值"] = "Saved value",
             ["启用"] = "Enabled",

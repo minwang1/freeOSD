@@ -58,12 +58,25 @@ public sealed record ProfileCaptureResult(
     MonitorProfile Profile,
     IReadOnlyList<OperationIssue> OmittedValues);
 
-/// <summary>A Windows foreground executable to portable monitor profile binding.</summary>
-public sealed record ApplicationProfileRule(string ExecutablePath, string ProfileName, bool IsEnabled = true);
+/// <summary>
+/// A Windows foreground executable to portable monitor profile binding.
+/// <paramref name="MonitorKey"/> scopes the rule to one monitor by its slot id
+/// (<see cref="MonitorId.Value"/>); null means the rule resolves through the named
+/// profile's owning monitor (the pre-scoping shape).
+/// </summary>
+public sealed record ApplicationProfileRule(string ExecutablePath, string ProfileName, bool IsEnabled = true, string? MonitorKey = null);
 
 public sealed record InstalledApplication(string DisplayName, string ExecutablePath);
 
+/// <summary>The fallback profile for one monitor, keyed by that monitor's slot id.</summary>
+public sealed record MonitorProfileDefault(string MonitorKey, string ProfileName);
+
+/// <summary>
+/// Foreground automation settings. <paramref name="LegacyDefaultProfileName"/> is the migrated
+/// pre-scoping global default: it resolves only on the monitor its profile belongs to.
+/// </summary>
 public sealed record ApplicationAutomationSettings(
     IReadOnlyList<ApplicationProfileRule> Rules,
-    string? DefaultProfileName,
-    bool IsEnabled = false);
+    IReadOnlyList<MonitorProfileDefault> Defaults,
+    bool IsEnabled = false,
+    string? LegacyDefaultProfileName = null);

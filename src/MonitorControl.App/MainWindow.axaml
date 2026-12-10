@@ -299,7 +299,7 @@
                                     <TextBlock Text="{loc:Loc '已保存预设'}" FontWeight="SemiBold" />
                                     <!-- 预设列表与右侧设置项列表共用 soft-select-list：选中行使用柔和的强调色背景，
                                          避免窗口级 AccentStrong 背景让预设名称和数量文字难以辨认。 -->
-                                    <ListBox ItemsSource="{Binding Profiles}" Classes="soft-select-list" SelectedItem="{Binding SelectedProfile, Mode=TwoWay}"
+                                    <ListBox ItemsSource="{Binding VisibleProfiles}" Classes="soft-select-list" SelectedItem="{Binding SelectedProfile, Mode=TwoWay}"
                                              IsEnabled="{Binding CanChangeProfileSelection}" MaxHeight="340">
                                         <ListBox.Styles>
                                             <Style Selector="ListBox.soft-select-list ListBoxItem:selected /template/ ContentPresenter">
@@ -322,7 +322,7 @@
                                             </DataTemplate>
                                         </ListBox.ItemTemplate>
                                     </ListBox>
-                                    <TextBlock Text="{loc:Loc '还没有已保存的预设。请先连接显示器并保存当前设置。'}" Foreground="{arc:ArcDesignTokenResource TextSecondary}" IsVisible="{Binding HasNoProfiles}" TextWrapping="Wrap" />
+                                    <TextBlock Text="{loc:Loc '还没有已保存的预设。请先连接显示器并保存当前设置。'}" Foreground="{arc:ArcDesignTokenResource TextSecondary}" IsVisible="{Binding HasNoVisibleProfiles}" TextWrapping="Wrap" />
                                 </StackPanel>
                                 <Border Grid.Column="1" Padding="14" CornerRadius="8" Background="{arc:ArcDesignTokenResource Surface}" IsVisible="{Binding HasProfileDetail}">
                                     <StackPanel Spacing="10">
@@ -335,7 +335,6 @@
                                             <arc:Button Grid.Column="1" Classes="field-action" Content="{loc:Loc '保存修改'}" Command="{Binding SaveProfileEditsCommand}" IsVisible="{Binding IsEditingProfile}" Variant="Primary" />
                                             <arc:Button Grid.Column="2" Classes="field-action" Content="{loc:Loc '取消'}" Command="{Binding CancelProfileEditsCommand}" IsVisible="{Binding IsEditingProfile}" />
                                         </Grid>
-                                        <TextBlock Text="{loc:Loc '预设设置项'}" FontWeight="SemiBold" />
                                         <Grid ColumnDefinitions="*,180,Auto" ColumnSpacing="8">
                                             <TextBlock Text="{loc:Loc '设置项'}" Foreground="{arc:ArcDesignTokenResource TextSecondary}" />
                                             <TextBlock Grid.Column="1" Text="{loc:Loc '保存值'}" Foreground="{arc:ArcDesignTokenResource TextSecondary}" />
@@ -394,7 +393,7 @@
                                 <arc:Button Grid.Row="1" Grid.Column="3" Classes="field-action" Content="{loc:Loc '删除规则'}" Command="{Binding RemoveAutomationRuleCommand}" Variant="Danger" />
                             </Grid>
                             <Grid ColumnDefinitions="Auto,*" ColumnSpacing="10">
-                                <arc:Combobox x:Name="FallbackProfilePicker" Grid.Column="0" Grid.ColumnSpan="2" Label="{loc:Loc '无匹配规则时使用'}" ItemsSource="{Binding Profiles}"
+                                <arc:Combobox x:Name="FallbackProfilePicker" Grid.Column="0" Grid.ColumnSpan="2" Label="{loc:Loc '无匹配规则时使用'}" ItemsSource="{Binding VisibleProfiles}"
                                           SelectedItem="{Binding DefaultAutomationProfile, Mode=TwoWay}"
                                           Placeholder="{loc:Loc '不应用预设'}">
                                     <arc:Combobox.ItemTemplate>

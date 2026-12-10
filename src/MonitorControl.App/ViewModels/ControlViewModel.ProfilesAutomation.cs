@@ -28,14 +28,14 @@ public sealed partial class ControlViewModel : ObservableObject
             var profiles = await _profileStore.LoadAllAsync();
             Profiles.Clear();
             foreach (var profile in profiles) Profiles.Add(profile);
-            if (SelectedProfile is null && Profiles.Count > 0) SelectedProfile = Profiles[0];
             OnPropertyChanged(nameof(HasProfiles));
             OnPropertyChanged(nameof(HasNoProfiles));
             OnPropertyChanged(nameof(HasProfilesOrEditing));
-            if (DefaultAutomationProfile is null && _pendingDefaultProfileName is not null)
-                DefaultAutomationProfile = Profiles.FirstOrDefault(item => string.Equals(item.Name, _pendingDefaultProfileName, StringComparison.OrdinalIgnoreCase));
+            RefreshVisibleProfiles();
+            if (SelectedProfile is null && VisibleProfiles.Count > 0) SelectedProfile = VisibleProfiles[0];
+            RefreshDefaultAutomationProfile();
             RaiseAutomationCommands();
-            ProfileStatus = $"已加载 {Profiles.Count} 个预设。";
+            ProfileStatus = $"已加载 {VisibleProfiles.Count} 个预设。";
         }
         catch (Exception exception) { ProfileStatus = $"读取预设失败：{exception.Message}"; }
         finally { IsLoadingProfiles = false; RaiseProfileCommands(); }
@@ -134,8 +134,20 @@ public sealed partial class ControlViewModel : ObservableObject
             foreach (var rule in removedRules) AutomationRules.Remove(rule);
             if (_selectedAutomationRule is not null && removedRules.Contains(_selectedAutomationRule)) SelectedAutomationRule = null;
             if (removedRules.Length > 0) await SaveAutomationRulesAsync();
+            var removedDefaults = _automationDefaults.Where(entry => string.Equals(entry.ProfileName, profileName, StringComparison.OrdinalIgnoreCase)).ToArray();
+            if (removedDefaults.Length > 0)
+            {
+                _automationDefaults = _automationDefaults.Except(removedDefaults).ToList();
+                await SaveAutomationRulesAsync();
+            }
+            if (string.Equals(_legacyDefaultProfileName, profileName, StringComparison.OrdinalIgnoreCase))
+            {
+                _legacyDefaultProfileName = null;
+                await SaveAutomationRulesAsync();
+            }
             if (string.Equals(DefaultAutomationProfile?.Name, profileName, StringComparison.OrdinalIgnoreCase))
                 DefaultAutomationProfile = null;
+            RefreshVisibleProfiles();
             ProfileStatus = $"已删除预设“{profileName}”。";
         }
         catch (Exception exception) { ProfileStatus = $"删除预设失败：{exception.Message}"; }
@@ -179,6 +191,13 @@ public sealed partial class ControlViewModel : ObservableObject
         var automated = skipInputSource;
         var source = SettingSource.ApplicationAutomation;
         var controls = ContinuousControls.Concat(DiscreteControls).ToDictionary(control => control.Code);
+        // One ownership decision for every field kind: a profile captured on another monitor
+        // must not partially land here (previously VCP values slipped through ungated).
+        var identityMatches = ProfileMonitorMatching.Matches(profile, monitor);
+        // Re-evaluated at each use rather than captured once: the display-mode trial and the
+        // writes below await, and the user may switch monitors meanwhile — completion
+        // feedback must never land on the newly selected monitor's UI state.
+        bool IsTargetSelected() => SelectedMonitor?.Id == monitor.Id;
         var issues = new List<string>();
         var applied = 0;
 
@@ -188,7 +207,7 @@ public sealed partial class ControlViewModel : ObservableObject
         SettingCandidate? displayModeCandidate = null;
         if (profile.DisplayMode is { } displayMode)
         {
-            if (!string.Equals(profile.MonitorIdentity, monitor.Id.Value, StringComparison.OrdinalIgnoreCase))
+            if (!identityMatches)
                 issues.Add("显示模式预设属于另一台显示器，已跳过以避免误应用。");
             else if (automated && !profile.ApplyDisplayModeAutomatically)
                 DiagnosticLog.Write("INFO", "profile.display-mode.apply.skipped", $"profile={profile.Name}; reason=automatic-display-mode-switching-disabled");
@@ -235,15 +254,22 @@ public sealed partial class ControlViewModel : ObservableObject
         }
         if (profile.HdrEnabled is { } hdrEnabled)
         {
+            // HDR support is per monitor: IsHdrSupported describes the selected monitor only,
+            // so a background target is queried through the backend for its own monitor.
+            var hdrSupportedForTarget = _displaySettingsBackend is null
+                ? false
+                : IsTargetSelected()
+                    ? IsHdrSupported
+                    : (await _displaySettingsBackend.GetHdrStateAsync(monitor.Id).ConfigureAwait(true)).IsSupported;
             if (!profile.HdrApplyEnabled)
             {
                 DiagnosticLog.Write("INFO", "profile.hdr.apply.skipped", $"profile={profile.Name}; reason=setting-disabled");
             }
-            else if (!string.Equals(profile.MonitorIdentity, monitor.Id.Value, StringComparison.OrdinalIgnoreCase))
+            else if (!identityMatches)
             {
                 issues.Add("HDR 预设属于另一台显示器，已跳过以避免误应用。");
             }
-            else if (_displaySettingsBackend is null || !IsHdrSupported)
+            else if (!hdrSupportedForTarget)
             {
                 issues.Add("当前平台不支持 HDR 控制，已跳过预设中的 HDR 设置。");
             }
@@ -255,7 +281,11 @@ public sealed partial class ControlViewModel : ObservableObject
                 DiagnosticLog.Write("INFO", "profile.hdr.apply.started", $"profile={profile.Name}; hdr={hdrEnabled}; automation={skipInputSource}");
             }
         }
-        foreach (var entry in profile.VcpValues.OrderBy(pair => pair.Key))
+        if (!identityMatches)
+        {
+            issues.Add("预设属于另一台显示器，已跳过 VCP 设置以避免误应用。");
+        }
+        else foreach (var entry in profile.VcpValues.OrderBy(pair => pair.Key))
         {
             if ((profile.DisabledVcpCodes ?? []).Contains(entry.Key)) continue;
             if (skipInputSource && entry.Key == 0x60)
@@ -263,7 +293,12 @@ public sealed partial class ControlViewModel : ObservableObject
                 DiagnosticLog.Write("INFO", "profile.vcp.apply.skipped", $"profile={profile.Name}; code=0x60; reason=automation-input-source-protected");
                 continue;
             }
-            if (!controls.TryGetValue(entry.Key, out var control))
+            // The bound control list describes the selected monitor. When the target is a
+            // different monitor (foreground automation applying in the background), the gate
+            // cannot be consulted here: emit the candidate by code and let the writer ask
+            // the real backend for that monitor.
+            var hasControl = controls.TryGetValue(entry.Key, out var control);
+            if (IsTargetSelected() && !hasControl)
             {
                 issues.Add($"VCP 0x{entry.Key:X2}: 当前显示器没有该控件。");
                 continue;
@@ -272,12 +307,12 @@ public sealed partial class ControlViewModel : ObservableObject
             // 候选交给协调器：写+读回、快照作废与曲线联动都在写入器里完成。
             var key = new SettingKey(monitor.Id, SettingId.Vcp(entry.Key));
             candidates.Add(new SettingCandidate(key, SettingValue.Raw(entry.Value)));
-            labels[key] = $"{control.Name} (0x{entry.Key:X2})";
+            labels[key] = hasControl && control is not null ? $"{control.Name} (0x{entry.Key:X2})" : $"VCP 0x{entry.Key:X2}";
         }
 
         if (profile.ColorProfilePath is { } colorProfilePath && profile.RgbGainAdjustment is null && profile.ColorProfileEnabled)
         {
-            if (!string.Equals(profile.MonitorIdentity, monitor.Id.Value, StringComparison.OrdinalIgnoreCase))
+            if (!identityMatches)
             {
                 issues.Add("ICC 配置文件属于另一台显示器，已跳过以避免误应用。");
                 DiagnosticLog.Write("WARN", "profile.icc.apply.skipped", $"profile={profile.Name}; monitor={monitor.Id.Value}; colorProfile={colorProfilePath}; reason=monitor-identity-mismatch; automation={skipInputSource}");
@@ -309,7 +344,7 @@ public sealed partial class ControlViewModel : ObservableObject
 
         if (profile.RgbGainAdjustment is { } rgb && profile.RgbEnabled)
         {
-            if (!string.Equals(profile.MonitorIdentity, monitor.Id.Value, StringComparison.OrdinalIgnoreCase))
+            if (!identityMatches)
             {
                 issues.Add("RGB 校准属于另一台显示器，已跳过以避免误应用。");
             }
@@ -317,8 +352,10 @@ public sealed partial class ControlViewModel : ObservableObject
             {
                 issues.Add("当前平台不支持 RGB ICC 校准。");
             }
-            else if (!_supportsVcgtAdjustment || !_calibrationLoaderEnabled)
+            else if (IsTargetSelected() && (!_supportsVcgtAdjustment || !_calibrationLoaderEnabled))
             {
+                // Those flags describe the selected monitor; for a background target the
+                // per-key writer validates VCGT support against the real backend instead.
                 issues.Add("当前显示器或 Windows 校准加载器不支持 VCGT，已跳过 RGB 校准。");
             }
             else
@@ -393,16 +430,18 @@ public sealed partial class ControlViewModel : ObservableObject
                     applied++;
                     if (candidateKey.SettingId.Kind is SettingKind.Hdr)
                     {
-                        if (result.AppliedValue is { } appliedHdr && appliedHdr.TryGetToggle(out var isEnabled))
+                        // IsHdrEnabled describes the selected monitor only; a background target
+                        // must not overwrite the value shown for the monitor being viewed.
+                        if (IsTargetSelected() && result.AppliedValue is { } appliedHdr && appliedHdr.TryGetToggle(out var isEnabled))
                             IsHdrEnabled = isEnabled;
-                        DiagnosticLog.Write("INFO", "profile.hdr.apply.completed", $"profile={profile.Name}; hdr={IsHdrEnabled}; automation={skipInputSource}");
+                        DiagnosticLog.Write("INFO", "profile.hdr.apply.completed", $"profile={profile.Name}; hdr={result.AppliedValue}; automation={skipInputSource}");
                     }
                     else if (candidateKey.SettingId.Kind is SettingKind.Vcp)
                     {
-                        if (result.AppliedValue is { } appliedVcp && appliedVcp.TryGetRaw(out var raw)
-                            && controls.TryGetValue(candidateKey.SettingId.VcpCode, out var control))
+                        if (result.AppliedValue is { } appliedVcp && appliedVcp.TryGetRaw(out var raw))
                         {
-                            control.SetReadValue(raw);
+                            if (IsTargetSelected() && controls.TryGetValue(candidateKey.SettingId.VcpCode, out var control))
+                                control.SetReadValue(raw);
                             _curveScheduler?.NotifyExternalVcpWrite(monitor.Id, candidateKey.SettingId.VcpCode, raw, true);
                         }
                     }
@@ -449,16 +488,21 @@ public sealed partial class ControlViewModel : ObservableObject
                 }
                 else if (profile.RgbGainAdjustment is { } gains)
                 {
-                    _appliedRedRgbGainPercent = gains.RedPercent;
-                    _appliedGreenRgbGainPercent = gains.GreenPercent;
-                    _appliedBlueRgbGainPercent = gains.BluePercent;
-                    _hasKnownAppliedRgbGains = true;
-                    RedRgbGainPercent = gains.RedPercent;
-                    GreenRgbGainPercent = gains.GreenPercent;
-                    BlueRgbGainPercent = gains.BluePercent;
-                    OnPropertyChanged(nameof(IsRgbAdjustmentPending));
-                    OnPropertyChanged(nameof(RgbGainPendingStatus));
-                    RgbGainStatus = $"已通过预设应用 RGB 校准：R {gains.RedPercent}% / G {gains.GreenPercent}% / B {gains.BluePercent}%。";
+                    // The RGB percent fields are selected-monitor state; for a background target
+                    // only the outcome is recorded.
+                    if (IsTargetSelected())
+                    {
+                        _appliedRedRgbGainPercent = gains.RedPercent;
+                        _appliedGreenRgbGainPercent = gains.GreenPercent;
+                        _appliedBlueRgbGainPercent = gains.BluePercent;
+                        _hasKnownAppliedRgbGains = true;
+                        RedRgbGainPercent = gains.RedPercent;
+                        GreenRgbGainPercent = gains.GreenPercent;
+                        BlueRgbGainPercent = gains.BluePercent;
+                        OnPropertyChanged(nameof(IsRgbAdjustmentPending));
+                        OnPropertyChanged(nameof(RgbGainPendingStatus));
+                        RgbGainStatus = $"已通过预设应用 RGB 校准：R {gains.RedPercent}% / G {gains.GreenPercent}% / B {gains.BluePercent}%。";
+                    }
                     DiagnosticLog.Write("INFO", "profile.rgb.apply.completed", $"profile={profile.Name}; red={gains.RedPercent}; green={gains.GreenPercent}; blue={gains.BluePercent}; automation={skipInputSource}");
                     applied++;
                 }
@@ -496,7 +540,7 @@ public sealed partial class ControlViewModel : ObservableObject
         // belong to a different device and their options/maximums cannot be trusted for editing.
         // Preserve saved values as read-only until the matching monitor is selected.
         var monitorMismatch = SelectedMonitor is { } monitor &&
-            !string.Equals(monitor.Id.Value, profile.MonitorIdentity, StringComparison.OrdinalIgnoreCase);
+            !ProfileMonitorMatching.Matches(profile, monitor);
         var editableForCurrentMonitor = !monitorMismatch;
         var disabledCodes = profile.DisabledVcpCodes ?? [];
         foreach (var item in profile.VcpValues.OrderBy(pair => pair.Key))
@@ -574,8 +618,7 @@ public sealed partial class ControlViewModel : ObservableObject
     }
 
     private bool SelectedMonitorIsMismatched(MonitorProfile profile) =>
-        SelectedMonitor is { } monitor &&
-        !string.Equals(monitor.Id.Value, profile.MonitorIdentity, StringComparison.OrdinalIgnoreCase);
+        SelectedMonitor is { } monitor && !ProfileMonitorMatching.Matches(profile, monitor);
 
     private void AddIccOptions(ProfileSettingItemViewModel setting)
     {
@@ -688,13 +731,33 @@ public sealed partial class ControlViewModel : ObservableObject
                     if (AutomationRules.Any(rule => string.Equals(rule.ProfileName, draft.Name, StringComparison.OrdinalIgnoreCase)))
                         await SaveAutomationRulesAsync();
                 }
-                // Whether renamed or replaced in place, keep the fallback picker selection valid:
-                // if DefaultAutomationProfile referred to the original record, point it at the replacement.
-                if (string.Equals(DefaultAutomationProfile?.Name, original.Name, StringComparison.OrdinalIgnoreCase))
-                    DefaultAutomationProfile = draft;
+                if (!string.Equals(original.Name, draft.Name, StringComparison.OrdinalIgnoreCase))
+                {
+                    // Per-monitor defaults and the legacy slot reference profiles by name too;
+                    // rename them in place (their monitor keys do not change with the name).
+                    var renamedDefaults = _automationDefaults
+                        .Select(entry => string.Equals(entry.ProfileName, original.Name, StringComparison.OrdinalIgnoreCase)
+                            ? entry with { ProfileName = draft.Name }
+                            : entry)
+                        .ToList();
+                    if (renamedDefaults.Zip(_automationDefaults).Any(pair => !ReferenceEquals(pair.First, pair.Second)))
+                    {
+                        _automationDefaults = renamedDefaults;
+                        await SaveAutomationRulesAsync();
+                    }
+                    if (string.Equals(_legacyDefaultProfileName, original.Name, StringComparison.OrdinalIgnoreCase))
+                    {
+                        _legacyDefaultProfileName = draft.Name;
+                        await SaveAutomationRulesAsync();
+                    }
+                }
             }
             var oldIndex = SelectedProfile is { } old ? Profiles.IndexOf(old) : -1;
             if (oldIndex >= 0) Profiles[oldIndex] = draft; else Profiles.Add(draft);
+            // Rebuild the visible list from the updated records first (it still holds the
+            // pre-edit object), then recompute the fallback picker against the new names.
+            RefreshVisibleProfiles();
+            RefreshDefaultAutomationProfile();
             OnPropertyChanged(nameof(HasProfiles));
             OnPropertyChanged(nameof(HasNoProfiles));
             OnPropertyChanged(nameof(HasProfilesOrEditing));
@@ -783,8 +846,9 @@ public sealed partial class ControlViewModel : ObservableObject
             var settings = await _automationRuleStore.LoadAsync();
             AutomationRules.Clear();
             foreach (var rule in settings.Rules) AutomationRules.Add(rule);
-            _pendingDefaultProfileName = settings.DefaultProfileName;
-            DefaultAutomationProfile = Profiles.FirstOrDefault(item => string.Equals(item.Name, settings.DefaultProfileName, StringComparison.OrdinalIgnoreCase));
+            _automationDefaults = settings.Defaults;
+            _legacyDefaultProfileName = settings.LegacyDefaultProfileName;
+            RefreshDefaultAutomationProfile();
             _isAutomationEnabled = settings.IsEnabled && IsAutomationSupported;
             OnPropertyChanged(nameof(IsAutomationEnabled));
             OnPropertyChanged(nameof(CanAutomateSelectedProfileDisplayMode));
@@ -798,8 +862,8 @@ public sealed partial class ControlViewModel : ObservableObject
 
     private async Task AddAutomationRuleAsync()
     {
-        if (AddAutomationRuleDialogAsync is null || Profiles.Count == 0) return;
-        var selection = await AddAutomationRuleDialogAsync(Profiles.ToArray(), DefaultAutomationProfile?.Name);
+        if (AddAutomationRuleDialogAsync is null || VisibleProfiles.Count == 0) return;
+        var selection = await AddAutomationRuleDialogAsync(VisibleProfiles.ToArray(), DefaultAutomationProfile?.Name);
         if (selection is null || string.IsNullOrWhiteSpace(selection.Value.ExecutablePath) || string.IsNullOrWhiteSpace(selection.Value.ProfileName)) return;
         var profile = Profiles.FirstOrDefault(item => string.Equals(item.Name, selection.Value.ProfileName, StringComparison.OrdinalIgnoreCase));
         if (profile is null) return;
@@ -810,11 +874,27 @@ public sealed partial class ControlViewModel : ObservableObject
 
     private void ReplaceAutomationRule(string path, MonitorProfile profile)
     {
-        var existing = AutomationRules.FirstOrDefault(rule => string.Equals(rule.ExecutablePath, path, StringComparison.OrdinalIgnoreCase));
+        // One rule per executable *per monitor*: replacing touches only the rule addressing
+        // this profile's monitor (a keyless legacy rule counts as addressing its profile's).
+        // Stamp with the owning monitor's slot id (the dialog only offers the selected
+        // monitor's profiles), so the rule addresses the monitor as currently identified.
+        var monitorKey = SelectedMonitor is { } monitor && ProfileMonitorMatching.Matches(profile, monitor)
+            ? ProfileMonitorMatching.KeyOf(monitor)
+            : profile.MonitorIdentity;
+        var existing = AutomationRules.FirstOrDefault(rule =>
+            string.Equals(rule.ExecutablePath, path, StringComparison.OrdinalIgnoreCase) &&
+            string.Equals(KeyOfRule(rule), monitorKey, StringComparison.OrdinalIgnoreCase));
         if (existing is not null) AutomationRules.Remove(existing);
-        var rule = new ApplicationProfileRule(path, profile.Name);
+        var rule = new ApplicationProfileRule(path, profile.Name, MonitorKey: monitorKey);
         AutomationRules.Add(rule);
         SelectedAutomationRule = rule;
+    }
+
+    private string? KeyOfRule(ApplicationProfileRule rule)
+    {
+        if (!string.IsNullOrWhiteSpace(rule.MonitorKey)) return rule.MonitorKey;
+        var profile = Profiles.FirstOrDefault(item => string.Equals(item.Name, rule.ProfileName, StringComparison.OrdinalIgnoreCase));
+        return profile?.MonitorIdentity;
     }
 
     private async Task RemoveAutomationRuleAsync()
@@ -829,12 +909,11 @@ public sealed partial class ControlViewModel : ObservableObject
     private async Task SaveAutomationRulesAsync()
     {
         if (_isLoadingAutomationSettings) return;
-        try { await _automationRuleStore.SaveAsync(new ApplicationAutomationSettings(AutomationRules.ToArray(), DefaultAutomationProfile?.Name, IsAutomationEnabled)); }
+        try { await _automationRuleStore.SaveAsync(new ApplicationAutomationSettings(AutomationRules.ToArray(), _automationDefaults, IsAutomationEnabled, _legacyDefaultProfileName)); }
         catch (Exception exception) { AutomationStatus = $"保存自动化规则失败：{exception.Message}"; }
     }
 
-    private string? _pendingDefaultProfileName;
-    private bool CanAddAutomationRule() => IsAutomationSupported && Profiles.Count > 0;
+    private bool CanAddAutomationRule() => IsAutomationSupported && VisibleProfiles.Count > 0;
 
     private void RaiseAutomationCommands()
     {
@@ -865,7 +944,7 @@ public sealed partial class ControlViewModel : ObservableObject
             await ApplyCurrentForegroundAutomationAsync();
             return;
         }
-        _lastAutomationKey = null;
+        _lastAutomationKeys.Clear();
         AutomationStatus = "前台应用自动切换已关闭。";
         // 关闭自动化必须撤销它在这台/这些显示器上的候选，否则它会继续压住手动设置与曲线。
         // 与打开时的立即刷新共用应用门：等待正在进行的应用结束后再撤销，避免撤销先发生、
@@ -915,14 +994,16 @@ public sealed partial class ControlViewModel : ObservableObject
     /// 撤销前台应用自动化在全部显示器上的候选，并让每个键重新仲裁到下一个有效来源。
     /// 关闭自动化、规则不再命中且没有默认预设、目标预设不存在时都必须调用。
     /// </summary>
-    private async Task RevokeAutomationCandidatesAsync(string reason)
+    private async Task RevokeAutomationCandidatesAsync(string reason, IReadOnlyCollection<MonitorId>? onlyMonitors = null)
     {
         // 逐台显示器取门禁并在完成回退后立即释放；不跨显示器同时持锁，
         // 且按 MonitorId 排序，避免与其它批量操作形成相反锁序。
+        // 目标解析只撤销未命中的显示器（onlyMonitors），其余情况仍全量撤销。
         var monitorIds = Monitors.Select(monitor => monitor.Id)
             .Concat(_monitorGates.Keys)
             .Concat(_settings.ResolvedSnapshot.Keys.Select(key => key.MonitorId))
             .Distinct()
+            .Where(id => onlyMonitors is null || onlyMonitors.Contains(id))
             .OrderBy(id => id.Value, StringComparer.Ordinal)
             .ToArray();
         var removedCount = 0;
@@ -983,48 +1064,51 @@ public sealed partial class ControlViewModel : ObservableObject
         if (!IsAutomationEnabled)
         {
             // 自动化已关闭：不能留下任何自动化候选继续压住其它来源。
+            _lastAutomationKeys.Clear();
             await RevokeAutomationCandidatesAsync("automation-disabled").ConfigureAwait(true);
             return;
         }
-        var rule = AutomationRules.FirstOrDefault(candidate => candidate.IsEnabled &&
-            string.Equals(candidate.ExecutablePath, executablePath, StringComparison.OrdinalIgnoreCase));
-        if (SelectedMonitor is not { } monitor)
+
+        // Targets come from the profiles' owning monitors, not from the UI selection: the
+        // foreground event carries no display, so resolving by ownership is what keeps one
+        // monitor's preset from landing on another just because it is selected here.
+        var settings = new ApplicationAutomationSettings(
+            AutomationRules.ToArray(), _automationDefaults, true, _legacyDefaultProfileName);
+        var targets = AutomationTargetResolver.Resolve(
+            executablePath, settings, Profiles.ToArray(), Monitors.ToArray());
+        if (targets.Count == 0)
         {
-            DiagnosticLog.Write("WARN", "automation.foreground.ignored", $"executable={executablePath}; reason=no-selected-monitor");
-            await RevokeAutomationCandidatesAsync("no-selected-monitor").ConfigureAwait(true);
+            // 规则不再命中、默认预设也不属于任何在场显示器：撤销旧候选，恢复下一有效来源。
+            DiagnosticLog.Write("INFO", "automation.foreground.ignored", $"executable={executablePath}; reason=no-target-profile");
+            _lastAutomationKeys.Clear();
+            await RevokeAutomationCandidatesAsync("no-target-profile").ConfigureAwait(true);
             return;
         }
-        var profileName = rule?.ProfileName ?? DefaultAutomationProfile?.Name;
-        if (profileName is null)
+
+        // Monitors that held automation candidates but are not targets of this event must
+        // fall back instead of keeping last event's preset.
+        var targetIds = targets.Select(target => target.Monitor.Id).ToHashSet();
+        var staleIds = Monitors.Select(monitor => monitor.Id).Where(id => !targetIds.Contains(id)).ToArray();
+        if (staleIds.Length > 0)
         {
-            // 规则不再命中且没有默认预设：撤销旧候选，恢复下一有效来源。
-            DiagnosticLog.Write("INFO", "automation.foreground.ignored", $"executable={executablePath}; matchedRule={rule is not null}; reason=no-fallback-profile");
-            await RevokeAutomationCandidatesAsync("no-fallback-profile").ConfigureAwait(true);
-            return;
+            await RevokeAutomationCandidatesAsync("automation-retargeted", staleIds).ConfigureAwait(true);
+            foreach (var staleId in staleIds) ForgetAutomationKeysFor(staleId);
         }
-        var profile = Profiles.FirstOrDefault(candidate => string.Equals(candidate.Name, profileName, StringComparison.OrdinalIgnoreCase));
-        if (profile is null)
+
+        foreach (var (monitor, profile) in targets)
         {
-            // 目标预设不存在：同样不能保留上一条自动化候选。
-            AutomationStatus = $"自动化预设“{profileName}”不存在。";
-            DiagnosticLog.Write("ERROR", "automation.foreground.profile-missing", $"executable={executablePath}; matchedRule={rule is not null}; profile={profileName}");
-            await RevokeAutomationCandidatesAsync("profile-missing").ConfigureAwait(true);
-            return;
-        }
-        // Unmatched apps share the same fallback rule; changing between them must not reapply it.
-        var ruleIdentity = rule?.ExecutablePath ?? $"default:{profile.Name}";
-        var key = $"{ruleIdentity}|{profile.Name}|{monitor.Id.Value}";
-        DiagnosticLog.Write("INFO", "automation.foreground.profile-selected", $"executable={executablePath}; matchedRule={rule is not null}; source={(rule is null ? "default" : "application-rule")}; profile={profile.Name}; monitor={monitor.Id.Value}; rgb={profile.RgbGainAdjustment}; colorProfile={profile.ColorProfilePath}");
-        if (string.Equals(_lastAutomationKey, key, StringComparison.OrdinalIgnoreCase))
+        var key = $"{executablePath}|{profile.Name}|{monitor.Id.Value}";
+        DiagnosticLog.Write("INFO", "automation.foreground.profile-selected", $"executable={executablePath}; profile={profile.Name}; monitor={monitor.Id.Value}; rgb={profile.RgbGainAdjustment}; colorProfile={profile.ColorProfilePath}");
+        if (_lastAutomationKeys.Contains(key))
         {
-            DiagnosticLog.Write("INFO", "automation.foreground.apply-skipped", $"executable={executablePath}; source={(rule is null ? "default" : "application-rule")}; profile={profile.Name}; reason=selection-unchanged");
-            return;
+            DiagnosticLog.Write("INFO", "automation.foreground.apply-skipped", $"executable={executablePath}; profile={profile.Name}; monitor={monitor.Id.Value}; reason=already-applied");
+            continue;
         }
-        // A different target is about to change monitor state. Invalidate the prior
-        // success before starting so a partial failure cannot leave a stale key that
-        // causes a later return to that prior preset to be skipped.
-        _lastAutomationKey = null;
-        AutomationStatus = $"检测到 {Path.GetFileName(executablePath)}，正在应用“{profile.Name}”…";
+        // A different target is about to change monitor state. Invalidate every prior
+        // success key for this monitor before starting, so returning to a previously
+        // applied app/profile/monitor combination later is not suppressed forever.
+        ForgetAutomationKeysFor(monitor.Id);
+        AutomationStatus = $"检测到 {Path.GetFileName(executablePath)}，正在应用“{profile.Name}”（{monitor.Name}）…";
         try
         {
             await ApplyProfileValuesAsync(monitor, profile, skipInputSource: true);
@@ -1033,15 +1117,23 @@ public sealed partial class ControlViewModel : ObservableObject
             if (_automationStatus.StartsWith("已应用预设", StringComparison.Ordinal) ||
                 _automationStatus.StartsWith("预设部分应用：成功", StringComparison.Ordinal) &&
                 _automationStatus.EndsWith("失败 0 项。", StringComparison.Ordinal))
-                _lastAutomationKey = key;
+                _lastAutomationKeys.Add(key);
             DiagnosticLog.Write(_automationStatus.EndsWith("失败 0 项。", StringComparison.Ordinal) || _automationStatus.StartsWith("已应用预设", StringComparison.Ordinal) ? "INFO" : "WARN",
-                "automation.foreground.apply.completed", $"executable={executablePath}; source={(rule is null ? "default" : "application-rule")}; profile={profile.Name}; result={_automationStatus}");
+                "automation.foreground.apply.completed", $"executable={executablePath}; profile={profile.Name}; monitor={monitor.Id.Value}; result={_automationStatus}");
         }
         catch (Exception exception)
         {
             AutomationStatus = $"自动应用预设“{profile.Name}”失败：{exception.Message}";
             DiagnosticLog.Write("ERROR", "automation.profile.apply.failed", $"profile={profile.Name}; monitor={monitor.Id.Value}; error={exception}");
         }
+        }
+    }
+
+    /// <summary>Drops every cached automation success key belonging to one monitor.</summary>
+    private void ForgetAutomationKeysFor(MonitorId monitorId)
+    {
+        var suffix = $"|{monitorId.Value}";
+        _lastAutomationKeys.RemoveWhere(key => key.EndsWith(suffix, StringComparison.OrdinalIgnoreCase));
     }
 
     private void RaiseProfileCommands()

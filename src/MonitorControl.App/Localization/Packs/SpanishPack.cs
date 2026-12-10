@@ -192,7 +192,6 @@ internal static class SpanishPack
             ["删除"] = "Eliminar",
             ["修改预设"] = "Editar perfil",
             ["保存修改"] = "Guardar cambios",
-            ["预设设置项"] = "Ajustes del perfil",
             ["设置项"] = "Ajuste",
             ["保存值"] = "Valor guardado",
             ["启用"] = "Activado",

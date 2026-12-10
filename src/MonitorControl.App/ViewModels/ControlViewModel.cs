@@ -89,9 +89,11 @@ public sealed partial class ControlViewModel : ObservableObject
     private string _automationStatus = "";
     private ApplicationProfileRule? _selectedAutomationRule;
     private MonitorProfile? _defaultAutomationProfile;
+    private IReadOnlyList<MonitorProfileDefault> _automationDefaults = [];
+    private string? _legacyDefaultProfileName;
     private readonly IInstalledApplicationCatalog? _installedApplicationCatalog;
     private bool _isLoadingAutomationSettings;
-    private string? _lastAutomationKey;
+    private readonly HashSet<string> _lastAutomationKeys = new(StringComparer.OrdinalIgnoreCase);
     private bool _isLoadingRefreshRates;
     private bool _canSetRefreshRate;
     private bool _canSetResolution;
@@ -163,7 +165,7 @@ public sealed partial class ControlViewModel : ObservableObject
             () => _restoreFailureTrialId is not null);
         ToggleHdrCommand = new AsyncCommand(ToggleHdrAsync, () => IsHdrSupported && SelectedMonitor is not null);
         SaveProfileCommand = new AsyncCommand(SaveProfileAsync, () => SelectedMonitor is not null && !string.IsNullOrWhiteSpace(ProfileName) && !IsEditingProfile);
-        ApplyProfileCommand = new AsyncCommand(ApplyProfileAsync, () => SelectedMonitor is not null && SelectedProfile is not null && !IsLoading && !IsEditingProfile);
+        ApplyProfileCommand = new AsyncCommand(ApplyProfileAsync, () => SelectedMonitor is { } monitor && SelectedProfile is { } profile && !IsLoading && !IsEditingProfile && ProfileMonitorMatching.Matches(profile, monitor));
         DeleteProfileCommand = new AsyncCommand(RequestDeleteProfileAsync, () => SelectedProfile is not null && !IsEditingProfile);
         EditProfileCommand = new AsyncCommand(BeginEditProfileAsync, () => SelectedProfile is not null && SelectedMonitor is not null && !IsEditingProfile);
         SaveProfileEditsCommand = new AsyncCommand(SaveProfileEditsAsync, () => IsEditingProfile && !string.IsNullOrWhiteSpace(DraftProfileName));
@@ -228,7 +230,10 @@ public sealed partial class ControlViewModel : ObservableObject
         }
     }
     public string HdrStatus { get => Localize(_hdrStatus); private set => SetField(ref _hdrStatus, value); }
+    /// <summary>Every saved profile, unfiltered. Rule/default bookkeeping reads this list.</summary>
     public ObservableCollection<MonitorProfile> Profiles { get; } = [];
+    /// <summary>Only the selected monitor's own profiles; this is what the profile list shows.</summary>
+    public ObservableCollection<MonitorProfile> VisibleProfiles { get; } = [];
     public ObservableCollection<ProfileSettingItemViewModel> ProfileSettingItems { get; } = [];
     public ObservableCollection<DisplayMode> AvailableProfileDisplayModes { get; } = [];
     public ProfileSettingItemViewModel? SelectedProfileSetting
@@ -280,6 +285,7 @@ public sealed partial class ControlViewModel : ObservableObject
     public string DraftProfileName { get => _draftProfileName; set { if (SetField(ref _draftProfileName, value) && SaveProfileEditsCommand is AsyncCommand command) command.RaiseCanExecuteChanged(); } }
     public bool HasProfiles => Profiles.Count > 0;
     public bool HasNoProfiles => Profiles.Count == 0;
+    public bool HasNoVisibleProfiles => VisibleProfiles.Count == 0;
     public ICommand SaveProfileCommand { get; }
     public ICommand ApplyProfileCommand { get; }
     public ICommand DeleteProfileCommand { get; }
@@ -355,21 +361,100 @@ public sealed partial class ControlViewModel : ObservableObject
         }
     }
     public bool CanAutomateSelectedProfileDisplayMode => IsAutomationSupported && SelectedMonitor is { } monitor &&
-        string.Equals(SelectedProfile?.MonitorIdentity ?? _draftProfile?.MonitorIdentity, monitor.Id.Value, StringComparison.OrdinalIgnoreCase) &&
+        (SelectedProfile ?? _draftProfile) is { } candidate && ProfileMonitorMatching.Matches(candidate, monitor) &&
         _displaySettingsBackend is not null && _refreshRateTrialCoordinator is not null && CanSetResolution && CanSetRefreshRate;
     public bool HasSelectedProfileDisplayMode => ProfileSettingItems.Any(item => item.Key == "display-mode");
     public bool HasSelectedProfile => SelectedProfile is not null;
     public string AutomationStatus { get => Localize(_automationStatus); private set => SetField(ref _automationStatus, value); }
     public ApplicationProfileRule? SelectedAutomationRule { get => _selectedAutomationRule; set { if (SetField(ref _selectedAutomationRule, value) && RemoveAutomationRuleCommand is AsyncCommand command) command.RaiseCanExecuteChanged(); } }
+    /// <summary>
+    /// The fallback profile for the currently selected monitor. Setting it records a
+    /// per-monitor default keyed by that monitor's effective key; the legacy global default
+    /// is only ever read (for the monitor its profile belongs to), never rewritten here.
+    /// </summary>
     public MonitorProfile? DefaultAutomationProfile
     {
         get => _defaultAutomationProfile;
         set
         {
             if (!SetField(ref _defaultAutomationProfile, value)) return;
-            if (!_isLoadingAutomationSettings) _ = SaveAutomationRulesAsync();
+            if (!_isLoadingAutomationSettings)
+            {
+                UpdateAutomationDefaultForCurrentMonitor(value);
+                _ = SaveAutomationRulesAsync();
+            }
             OnPropertyChanged(nameof(DefaultAutomationProfileName));
         }
+    }
+
+    private void UpdateAutomationDefaultForCurrentMonitor(MonitorProfile? profile)
+    {
+        var key = SelectedMonitor is { } monitor
+            ? ProfileMonitorMatching.KeyOf(monitor)
+            : profile?.MonitorIdentity;
+        if (key is null) return;
+        _automationDefaults = _automationDefaults
+            .Where(entry => !string.Equals(entry.MonitorKey, key, StringComparison.OrdinalIgnoreCase))
+            .ToList();
+        if (profile is not null)
+            _automationDefaults = [.. _automationDefaults, new MonitorProfileDefault(key, profile.Name)];
+        else if (SelectedMonitor is { } current &&
+                 Profiles.FirstOrDefault(item => string.Equals(item.Name, _legacyDefaultProfileName, StringComparison.OrdinalIgnoreCase)) is { } legacy &&
+                 ProfileMonitorMatching.Matches(legacy, current))
+        {
+            // Clearing the picker on the legacy profile's own monitor clears the legacy
+            // slot too; otherwise the refresh would resurrect it on the next switch.
+            _legacyDefaultProfileName = null;
+        }
+    }
+
+    /// <summary>Recomputes the visible default from the per-monitor defaults (then the legacy slot).</summary>
+    private void RefreshDefaultAutomationProfile()
+    {
+        MonitorProfile? resolved = null;
+        if (SelectedMonitor is { } monitor)
+        {
+            var key = ProfileMonitorMatching.KeyOf(monitor);
+            var entry = key is null
+                ? null
+                : _automationDefaults.FirstOrDefault(item => string.Equals(item.MonitorKey, key, StringComparison.OrdinalIgnoreCase));
+            var candidate = entry is not null
+                ? Profiles.FirstOrDefault(item => string.Equals(item.Name, entry.ProfileName, StringComparison.OrdinalIgnoreCase))
+                : null;
+            // Fall through to the legacy candidate when the per-monitor entry is stale,
+            // exactly like the resolver's precedence — picker and automation must agree.
+            if (candidate is null || !ProfileMonitorMatching.Matches(candidate, monitor))
+                candidate = Profiles.FirstOrDefault(item => string.Equals(item.Name, _legacyDefaultProfileName, StringComparison.OrdinalIgnoreCase));
+            if (candidate is not null && ProfileMonitorMatching.Matches(candidate, monitor))
+                resolved = candidate;
+        }
+
+        if (SetField(ref _defaultAutomationProfile, resolved))
+            OnPropertyChanged(nameof(DefaultAutomationProfileName));
+    }
+
+    /// <summary>
+    /// Rebuilds the per-monitor visible list and keeps the selection inside it. The desired
+    /// selection is captured before the clear because the bound list box pushes a null
+    /// selection back through the two-way binding while the collection is empty; without
+    /// restoring it explicitly, the detail pane stays hidden until the user clicks a preset.
+    /// </summary>
+    private void RefreshVisibleProfiles()
+    {
+        var desired = SelectedProfile!;
+        VisibleProfiles.Clear();
+        foreach (var profile in Profiles)
+        {
+            if (SelectedMonitor is null || ProfileMonitorMatching.Matches(profile, SelectedMonitor))
+                VisibleProfiles.Add(profile);
+        }
+
+        var target = desired is not null && VisibleProfiles.Contains(desired)
+            ? desired
+            : VisibleProfiles.FirstOrDefault();
+        SelectedProfile = target;
+        OnPropertyChanged(nameof(HasNoVisibleProfiles));
+        ProfileStatus = $"已加载 {VisibleProfiles.Count} 个预设。";
     }
     public string DefaultAutomationProfileName => DefaultAutomationProfile?.Name ?? Localize("不应用预设");
     public string ProfileName { get => _profileName; set { if (SetField(ref _profileName, value)) RaiseProfileCommands(); } }
@@ -635,6 +720,8 @@ public sealed partial class ControlViewModel : ObservableObject
             RebuildAndPublishCurveSet();
             RaiseSelectionProperties();
             OnPropertyChanged(nameof(CanChangeMonitorSelection));
+            RefreshVisibleProfiles();
+            RefreshDefaultAutomationProfile();
             RaiseProfileCommands();
             OnPropertyChanged(nameof(CanAutomateSelectedProfileDisplayMode));
             if (ApplyRgbAdjustmentCommand is AsyncCommand rgbCommand) rgbCommand.RaiseCanExecuteChanged();
