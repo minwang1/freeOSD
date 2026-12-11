@@ -101,9 +101,9 @@ public sealed partial class ControlViewModel : ObservableObject
                     }
                 }
             }
-            else if (_hasKnownAppliedRgbGains)
+            else if (GetKnownAppliedRgbGains() is { } knownRgb)
             {
-                rgb = new RgbGainAdjustment(_appliedRedRgbGainPercent, _appliedGreenRgbGainPercent, _appliedBlueRgbGainPercent);
+                rgb = knownRgb;
             }
             if (values.Count == 0 && rgb is null && colorProfilePath is null && displayModePreference is null)
             {
@@ -544,16 +544,11 @@ public sealed partial class ControlViewModel : ObservableObject
                     // only the outcome is recorded.
                     if (IsTargetSelected())
                     {
-                        _appliedRedRgbGainPercent = gains.RedPercent;
-                        _appliedGreenRgbGainPercent = gains.GreenPercent;
-                        _appliedBlueRgbGainPercent = gains.BluePercent;
-                        _hasKnownAppliedRgbGains = true;
-                        RedRgbGainPercent = gains.RedPercent;
-                        GreenRgbGainPercent = gains.GreenPercent;
-                        BlueRgbGainPercent = gains.BluePercent;
-                        OnPropertyChanged(nameof(IsRgbAdjustmentPending));
-                        OnPropertyChanged(nameof(RgbGainPendingStatus));
-                        RgbGainStatus = $"已通过预设应用 RGB 校准：R {gains.RedPercent}% / G {gains.GreenPercent}% / B {gains.BluePercent}%。";
+                        // 单向采纳：已应用镜像与草稿经 Core setter 一起移动（不置脏、不经
+                        // 公开 setter），随后显式调度一次预览——与重构前公开 setter 的
+                        // 可观察时序一致（预览文案约 350ms 后覆盖此状态行，为既知怪癖）。
+                        AdoptAppliedRgbGains(gains);
+                        ScheduleRgbPreview();
                     }
                     DiagnosticLog.Write("INFO", "profile.rgb.apply.completed", $"profile={profile.Name}; red={gains.RedPercent}; green={gains.GreenPercent}; blue={gains.BluePercent}; automation={skipInputSource}");
                     applied++;

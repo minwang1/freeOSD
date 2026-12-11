@@ -412,6 +412,10 @@ public sealed partial class ControlViewModel
         }
 
         SafeNotify("curve-auto", CurveAuto.NotifyLocalizationChanged);
+
+        // The color page's localized-on-get statuses and labels: re-notify them explicitly
+        // instead of relying on the empty-name broadcast from NotifyLocalizationChanged.
+        SafeNotify("color-page", NotifyColorManagementDerivedState);
         return completed;
     }
 

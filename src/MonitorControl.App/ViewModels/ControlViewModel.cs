@@ -61,22 +61,7 @@ public sealed partial class ControlViewModel : ObservableObject
     private bool _isProfilesTab;
     private bool _isSettingsTab;
     private bool _isColorManagementTab;
-    private DisplayColorProfile? _selectedDisplayColorProfile;
-    private string _displayColorProfileStatus = "选择显示器以读取关联的 ICC 配置文件。";
-    private string _displayColorProfileInspectionStatus = "选择配置文件后，可查看 ICC 文件头和校准标签摘要。";
-    private string _displayColorPipelineStatus = "色彩管线能力尚未读取。";
-    private int _redRgbGainPercent = 100;
-    private int _greenRgbGainPercent = 100;
-    private int _blueRgbGainPercent = 100;
-    private int _appliedRedRgbGainPercent = 100;
-    private int _appliedGreenRgbGainPercent = 100;
-    private int _appliedBlueRgbGainPercent = 100;
-    private bool _hasKnownAppliedRgbGains;
-    private CancellationTokenSource? _rgbPreviewDebounce;
-    private string? _rgbPreviewDisplayName;
-    private bool _supportsVcgtAdjustment;
-    private bool _calibrationLoaderEnabled;
-    private string _rgbGainStatus = "当前活动 profile 的 RGB 校准状态尚未读取。";
+    // Color Management page fields/properties live in ControlViewModel.ColorManagementPage.cs.
     private bool _loginStartupEnabled;
     private string _loginStartupStatus = "";
     private MonitorProfile? _selectedProfile;
@@ -247,7 +232,9 @@ public sealed partial class ControlViewModel : ObservableObject
         private set
         {
             if (!SetField(ref _hdrEnabled, value)) return;
-            if (ApplyRgbAdjustmentCommand is AsyncCommand command) command.RaiseCanExecuteChanged();
+            // Notify only (never a full color refresh): this setter is reachable from preview /
+            // apply paths mid-flow, and a rebuild here could re-enter the refresh gate.
+            NotifyColorManagementDerivedState();
             if (value)
             {
                 CancelRgbPreviewDebounce();
@@ -323,51 +310,11 @@ public sealed partial class ControlViewModel : ObservableObject
     public ObservableCollection<ApplicationProfileRule> VisibleAutomationRules { get; } = [];
     public ICommand AddAutomationRuleCommand { get; }
     public ICommand RemoveAutomationRuleCommand { get; }
-    public ObservableCollection<DisplayColorProfile> DisplayColorProfiles { get; } = [];
-    public DisplayColorProfile? SelectedDisplayColorProfile
-    {
-        get => _selectedDisplayColorProfile;
-        set
-        {
-            if (!SetField(ref _selectedDisplayColorProfile, value)) return;
-            if (ApplyDisplayColorProfileCommand is AsyncCommand command) command.RaiseCanExecuteChanged();
-            if (DeleteGeneratedRgbProfileCommand is AsyncCommand delete) delete.RaiseCanExecuteChanged();
-            OnPropertyChanged(nameof(CanDeleteSelectedGeneratedRgbProfile));
-            _ = InspectSelectedDisplayColorProfileAsync(value);
-        }
-    }
-    public string DisplayColorProfileStatus { get => Localize(_displayColorProfileStatus); private set => SetField(ref _displayColorProfileStatus, value); }
-    public string DisplayColorProfileInspectionStatus { get => Localize(_displayColorProfileInspectionStatus); private set => SetField(ref _displayColorProfileInspectionStatus, value); }
-    public string DisplayColorPipelineStatus { get => Localize(_displayColorPipelineStatus); private set => SetField(ref _displayColorPipelineStatus, value); }
-    public int RedRgbGainPercent { get => _redRgbGainPercent; set { if (SetField(ref _redRgbGainPercent, value)) OnRgbGainChanged(); } }
-    public int GreenRgbGainPercent { get => _greenRgbGainPercent; set { if (SetField(ref _greenRgbGainPercent, value)) OnRgbGainChanged(); } }
-    public int BlueRgbGainPercent { get => _blueRgbGainPercent; set { if (SetField(ref _blueRgbGainPercent, value)) OnRgbGainChanged(); } }
-    public string RedRgbGainLabel => $"{Localize("红色")} {RedRgbGainPercent}%";
-    public string GreenRgbGainLabel => $"{Localize("绿色")} {GreenRgbGainPercent}%";
-    public string BlueRgbGainLabel => $"{Localize("蓝色")} {BlueRgbGainPercent}%";
-    public string RgbGainStatus { get => Localize(_rgbGainStatus); private set => SetField(ref _rgbGainStatus, value); }
-    public bool IsRgbAdjustmentPending => !_hasKnownAppliedRgbGains || RedRgbGainPercent != _appliedRedRgbGainPercent || GreenRgbGainPercent != _appliedGreenRgbGainPercent || BlueRgbGainPercent != _appliedBlueRgbGainPercent;
-    public string RgbGainPendingStatus => Localize(!_hasKnownAppliedRgbGains ? "当前活动配置的 RGB 参数未知；应用后会保存本应用的参数。" : IsRgbAdjustmentPending ? "参数有更改，尚未应用。" : "参数与当前应用的 RGB 配置一致。");
-    public ICommand ApplyRgbAdjustmentCommand { get; }
-    public ICommand ResetRgbAdjustmentCommand { get; }
-    private bool _hasOriginalDisplayColorProfile;
-    public bool IsDisplayColorProfileSupported => _displayColorProfileService?.IsSupported == true;
-    public bool HasOriginalDisplayColorProfile { get => _hasOriginalDisplayColorProfile; private set { if (!SetField(ref _hasOriginalDisplayColorProfile, value)) return; if (RestoreDisplayColorProfileCommand is AsyncCommand command) command.RaiseCanExecuteChanged(); } }
-    public ICommand RefreshDisplayColorProfilesCommand { get; }
-    public ICommand ApplyDisplayColorProfileCommand { get; }
-    public ICommand RestoreDisplayColorProfileCommand { get; }
-    public ICommand ImportDisplayColorProfileCommand { get; }
-    public ICommand DeleteGeneratedRgbProfileCommand { get; }
-    public bool CanDeleteSelectedGeneratedRgbProfile => _displayColorProfileService?.IsSupported == true &&
-        SelectedMonitor is not null && SelectedDisplayColorProfile is { IsDefault: false } profile &&
-        Path.GetFileName(profile.Path).StartsWith("MonitorControl-RGB-", StringComparison.OrdinalIgnoreCase);
-    public Func<string, Task<string?>>? PromptRgbProfileFileNameAsync { get; set; }
+    // Color Management page properties/commands live in ControlViewModel.ColorManagementPage.cs.
     public Func<Task<string?>>? ResolveUnsavedProfileEditsAsync { get; set; }
     public Func<Task<bool>>? ConfirmDiscardProfileEditsAsync { get; set; }
     /// <summary>Set by the owning window to confirm preset deletion with a modal dialog.</summary>
     public Func<string, Task<bool>>? ConfirmProfileDeletionAsync { get; set; }
-    public Func<string, Task<bool>>? ConfirmGeneratedRgbProfileDeletionAsync { get; set; }
-    public Func<Task<string?>>? PickDisplayColorProfileFileAsync { get; set; }
     /// <summary>
     /// Set by the owning window to confirm rebuilding a curve file that cannot be read. The old
     /// document is copied aside first, so the dialog says what will be kept rather than what will be
@@ -874,12 +821,20 @@ public sealed partial class ControlViewModel : ObservableObject
             }
             RaiseProfileCommands();
             OnPropertyChanged(nameof(CanAutomateSelectedProfileDisplayMode));
-            if (ApplyRgbAdjustmentCommand is AsyncCommand rgbCommand) rgbCommand.RaiseCanExecuteChanged();
             var nextDisplayName = GetSelectedDisplayName(value);
             if (!string.Equals(previousDisplayName, nextDisplayName, StringComparison.OrdinalIgnoreCase))
             {
                 CancelRgbPreviewDebounce();
                 _ = RestorePendingRgbPreviewAsync();
+                // Unidirectional color page: a display change drops every piece of color state
+                // (and stales in-flight load/inspection completions) before the new load starts,
+                // so the previous monitor's draft/profiles/statuses never show under the new name.
+                ResetColorManagementStateForMonitor();
+                RefreshColorManagementPageState();
+            }
+            else
+            {
+                NotifyColorManagementDerivedState();
             }
             if (!_settingSelectionInternally && value is not null)
             {

@@ -426,21 +426,20 @@
                                        Foreground="{arc:ArcDesignTokenResource TextSecondary}" TextWrapping="Wrap" />
                             <Grid ColumnDefinitions="Auto,*,Auto" ColumnSpacing="12">
                                 <arc:Slider x:Name="RedRgbSlider" Grid.Column="1" Minimum="50" Maximum="150" SmallChange="1" Label="{loc:Loc '红色'}"
-                                        Value="{Binding RedRgbGainPercent, Mode=TwoWay}" IsEnabled="{Binding IsDisplayColorProfileSupported}" />
+                                        Value="{Binding RedRgbGainPercent, Mode=TwoWay}" IsEnabled="{Binding CanEditRgbAdjustment}" />
                             </Grid>
                             <Grid ColumnDefinitions="Auto,*,Auto" ColumnSpacing="12">
                                 <arc:Slider x:Name="GreenRgbSlider" Grid.Column="1" Minimum="50" Maximum="150" SmallChange="1" Label="{loc:Loc '绿色'}"
-                                        Value="{Binding GreenRgbGainPercent, Mode=TwoWay}" IsEnabled="{Binding IsDisplayColorProfileSupported}" />
+                                        Value="{Binding GreenRgbGainPercent, Mode=TwoWay}" IsEnabled="{Binding CanEditRgbAdjustment}" />
                             </Grid>
                             <Grid ColumnDefinitions="Auto,*,Auto" ColumnSpacing="12">
                                 <arc:Slider x:Name="BlueRgbSlider" Grid.Column="1" Minimum="50" Maximum="150" SmallChange="1" Label="{loc:Loc '蓝色'}"
-                                        Value="{Binding BlueRgbGainPercent, Mode=TwoWay}" IsEnabled="{Binding IsDisplayColorProfileSupported}" />
+                                        Value="{Binding BlueRgbGainPercent, Mode=TwoWay}" IsEnabled="{Binding CanEditRgbAdjustment}" />
                             </Grid>
                             <StackPanel Orientation="Horizontal" Spacing="10">
                                 <arc:Button Content="{loc:Loc '应用 RGB 调整'}" Command="{Binding ApplyRgbAdjustmentCommand}" Variant="Primary" />
                                 <arc:Button Content="{loc:Loc '重置为 100%'}" Command="{Binding ResetRgbAdjustmentCommand}" />
-                                <arc:Button Content="{loc:Loc '恢复原配置'}" Command="{Binding RestoreDisplayColorProfileCommand}"
-                                        IsEnabled="{Binding HasOriginalDisplayColorProfile}" />
+                                <arc:Button Content="{loc:Loc '恢复原配置'}" Command="{Binding RestoreDisplayColorProfileCommand}" />
                             </StackPanel>
                             <TextBlock Text="{Binding RgbGainPendingStatus}" Foreground="{arc:ArcDesignTokenResource Foreground}" />
                             <TextBlock Text="{Binding RgbGainStatus}" Foreground="{arc:ArcDesignTokenResource TextSecondary}" TextWrapping="Wrap" />
@@ -458,21 +457,19 @@
                                 <TextBlock Text="{loc:Loc '色彩配置文件'}" Grid.ColumnSpan="3" />
                                 <arc:Combobox x:Name="ColorProfilePicker" Grid.Row="1" Classes="field-picker" ItemsSource="{Binding DisplayColorProfiles}"
                                           SelectedItem="{Binding SelectedDisplayColorProfile, Mode=TwoWay}"
-                                          IsEnabled="{Binding IsDisplayColorProfileSupported}">
+                                          IsEnabled="{Binding CanSelectDisplayColorProfile}">
                                     <arc:Combobox.ItemTemplate>
                                         <DataTemplate x:DataType="core:DisplayColorProfile">
                                             <TextBlock Text="{Binding Name}" />
                                         </DataTemplate>
                                     </arc:Combobox.ItemTemplate>
                                 </arc:Combobox>
-                                <arc:Button Grid.Row="1" Grid.Column="1" Classes="field-action" Content="{loc:Loc '删除'}" Command="{Binding DeleteGeneratedRgbProfileCommand}" Variant="Danger"
-                                        IsEnabled="{Binding CanDeleteSelectedGeneratedRgbProfile}" />
+                                <arc:Button Grid.Row="1" Grid.Column="1" Classes="field-action" Content="{loc:Loc '删除'}" Command="{Binding DeleteGeneratedRgbProfileCommand}" Variant="Danger" />
                                 <TextBlock Grid.Row="1" Grid.Column="2" Text="{loc:Loc '默认项'}" VerticalAlignment="Center" Foreground="{arc:ArcDesignTokenResource TextSecondary}" />
                             </Grid>
                             <StackPanel Orientation="Horizontal" Spacing="10">
                                 <arc:Button Content="{loc:Loc '应用配置文件'}" Command="{Binding ApplyDisplayColorProfileCommand}" Variant="Primary" />
-                                <arc:Button Content="{loc:Loc '恢复原配置'}" Command="{Binding RestoreDisplayColorProfileCommand}"
-                                        IsEnabled="{Binding HasOriginalDisplayColorProfile}" />
+                                <arc:Button Content="{loc:Loc '恢复原配置'}" Command="{Binding RestoreDisplayColorProfileCommand}" />
                             </StackPanel>
                             <TextBlock Text="{Binding DisplayColorProfileStatus}" Foreground="{arc:ArcDesignTokenResource TextSecondary}" TextWrapping="Wrap" />
                             <TextBlock Text="{Binding DisplayColorProfileInspectionStatus}" Foreground="{arc:ArcDesignTokenResource Foreground}" TextWrapping="Wrap" />
