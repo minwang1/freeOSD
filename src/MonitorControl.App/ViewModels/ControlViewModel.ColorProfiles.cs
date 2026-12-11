@@ -85,8 +85,9 @@ public sealed partial class ControlViewModel : ObservableObject
                 DiagnosticLog.Write("INFO", "display.icc.stale.load", $"display={displayName}; stage=profiles");
                 return;
             }
-            _displayColorProfilesSnapshot = profiles.ToArray();
-            var desiredSelection = _displayColorProfilesSnapshot.FirstOrDefault(profile => string.Equals(profile.Path, active, StringComparison.OrdinalIgnoreCase)) ?? _displayColorProfilesSnapshot.FirstOrDefault();
+            // 快照不在此处发布：HasOriginal/管线阶段若抛错或过期，可见列表必须仍与旧快照
+            // 一致，任何后续无关 Refresh 都不得突然换上半成品列表。全部阶段成功后在最终
+            // 复查点一次性发布快照+hasOriginal+Refresh（见下方 pipeline 之后）。
             var originalClock = Stopwatch.StartNew();
             var hasOriginal = await _displayColorProfileService.HasOriginalProfileAsync(displayName);
             originalMs = originalClock.ElapsedMilliseconds;
@@ -95,7 +96,6 @@ public sealed partial class ControlViewModel : ObservableObject
                 DiagnosticLog.Write("INFO", "display.icc.stale.load", $"display={displayName}; stage=hasOriginal");
                 return;
             }
-            _hasOriginalDisplayColorProfile = hasOriginal;
             DisplayColorProfileStatus = profiles.Count == 0 ? "此显示器没有可选择的已关联 ICC 配置文件。" : $"已读取 {profiles.Count} 个配置文件。当前：{Path.GetFileName(active)}";
             var pipelineClock = Stopwatch.StartNew();
             await LoadDisplayColorPipelineStatusAsync(displayName, monitor, generation);
@@ -104,6 +104,18 @@ public sealed partial class ControlViewModel : ObservableObject
             {
                 DiagnosticLog.Write("INFO", "display.icc.stale.load", $"display={displayName}; stage=pipeline");
                 return;
+            }
+            // 发布点：快照、hasOriginal 与期望选中一起落地。加载期间用户的显式选择
+            // （意图代次等于本轮加载代次）优先于“默认选中活动配置”。
+            _displayColorProfilesSnapshot = profiles.ToArray();
+            _hasOriginalDisplayColorProfile = hasOriginal;
+            var desiredSelection = _displayColorProfilesSnapshot.FirstOrDefault(profile => string.Equals(profile.Path, active, StringComparison.OrdinalIgnoreCase)) ?? _displayColorProfilesSnapshot.FirstOrDefault();
+            if (Volatile.Read(ref _colorSelectionIntentLoadGeneration) == generation &&
+                _colorSelectionIntentPath is { } pickedPath)
+            {
+                var picked = _displayColorProfilesSnapshot.FirstOrDefault(profile =>
+                    string.Equals(profile.Path, pickedPath, StringComparison.OrdinalIgnoreCase));
+                if (picked is not null) desiredSelection = picked;
             }
             RefreshColorManagementPageState(desiredSelection);
             // 检查显式启动（不再经公开 setter 的副作用）；wrapper 递增 inspect 代。
@@ -172,12 +184,17 @@ public sealed partial class ControlViewModel : ObservableObject
     private Task InspectSelectedDisplayColorProfileAsync(DisplayColorProfile? profile)
     {
         var generation = Interlocked.Increment(ref _colorInspectGeneration);
-        var task = InspectSelectedDisplayColorProfileCoreAsync(profile, generation);
+        // 检查捕获发起时的显示器身份：同名切换（显示名不变、Id 变）时路径检查不足以区分
+        // 两台显示器同路径的 profile，必须连同 Id/显示名一起复查。
+        var monitorId = SelectedMonitor?.Id;
+        var displayName = GetSelectedDisplayName(SelectedMonitor);
+        var task = InspectSelectedDisplayColorProfileCoreAsync(profile, generation, monitorId, displayName);
         _colorInspectionTask = task;
         return task;
     }
 
-    private async Task InspectSelectedDisplayColorProfileCoreAsync(DisplayColorProfile? profile, long generation)
+    private async Task InspectSelectedDisplayColorProfileCoreAsync(
+        DisplayColorProfile? profile, long generation, MonitorId? monitorId, string? displayName)
     {
         if (profile is null)
         {
@@ -190,7 +207,7 @@ public sealed partial class ControlViewModel : ObservableObject
         {
             var inspection = await Task.Run(() => InspectColorProfile(profile.Path));
             // 代次 + 路径复查（不再只比引用：重载会换实例，同路径的新实例仍是当前选择）。
-            if (!IsColorInspectionCurrent(generation, profile.Path))
+            if (!IsColorInspectionCurrent(generation, monitorId, displayName, profile.Path))
             {
                 DiagnosticLog.Write("INFO", "display.icc.stale.inspection", $"profile={profile.Path}");
                 return;
@@ -234,7 +251,7 @@ public sealed partial class ControlViewModel : ObservableObject
         }
         catch (Exception exception)
         {
-            if (!IsColorInspectionCurrent(generation, profile.Path)) return;
+            if (!IsColorInspectionCurrent(generation, monitorId, displayName, profile.Path)) return;
             DisplayColorProfileInspectionStatus = $"ICC 文件只读检查失败：{exception.Message}";
             DiagnosticLog.Write("WARN", "display.icc.inspection.failed", $"profile={profile.Path}; error={exception}");
         }
@@ -255,19 +272,25 @@ public sealed partial class ControlViewModel : ObservableObject
                 monitor.Id,
                 SettingId.IccProfile,
                 SettingValue.ProfilePath(profile.Path)).ConfigureAwait(true);
+            if (!IsSameMonitorCurrent(monitor.Id, displayName))
+            {
+                DiagnosticLog.Write("INFO", "display.icc.stale.apply", $"display={displayName}; profile={profile.Path}");
+                return;
+            }
             if (!result.Succeeded)
             {
                 DisplayColorProfileStatus = $"应用 ICC 配置文件失败：{result.Message}";
                 DiagnosticLog.Write("WARN", "display.icc.apply.failed", $"display={displayName}; profile={profile.Path}; outcome={result.Outcome}; message={result.Message}");
                 return;
             }
+
+            var hasOriginal = await _displayColorProfileService.HasOriginalProfileAsync(displayName);
             if (!IsSameMonitorCurrent(monitor.Id, displayName))
             {
-                DiagnosticLog.Write("INFO", "display.icc.stale.apply", $"display={displayName}; profile={profile.Path}");
+                DiagnosticLog.Write("INFO", "display.icc.stale.apply", $"display={displayName}; profile={profile.Path}; stage=hasOriginal");
                 return;
             }
-
-            _hasOriginalDisplayColorProfile = await _displayColorProfileService.HasOriginalProfileAsync(displayName);
+            _hasOriginalDisplayColorProfile = hasOriginal;
             await LoadDisplayColorProfilesAsync();
             if (!IsSameMonitorCurrent(monitor.Id, displayName)) return;
             DisplayColorProfileStatus = $"已应用“{profile.Name}”。画面效果取决于 Windows 颜色管线和应用支持。";
@@ -276,7 +299,8 @@ public sealed partial class ControlViewModel : ObservableObject
         }
         catch (Exception exception)
         {
-            DisplayColorProfileStatus = $"应用 ICC 配置文件失败：{exception.Message}";
+            if (IsSameMonitorCurrent(monitor.Id, displayName))
+                DisplayColorProfileStatus = $"应用 ICC 配置文件失败：{exception.Message}";
             DiagnosticLog.Write("ERROR", "display.icc.apply.failed", $"error={exception}");
         }
     }
@@ -479,6 +503,13 @@ public sealed partial class ControlViewModel : ObservableObject
                     gains.GreenPercent,
                     gains.BluePercent,
                     profileFileName)).ConfigureAwait(true);
+            // 提交期间切了显示器：旧屏的写入已发生（不可撤），但之后的一切状态写都必须
+            // 中止——新屏的镜像/草稿/文案不得被旧屏结果覆盖。旧屏预览已由切屏重置恢复。
+            if (!IsSameMonitorCurrent(monitor.Id, displayName))
+            {
+                DiagnosticLog.Write("INFO", "display.icc.stale.rgb.apply", $"display={displayName}; stage=submitted");
+                return;
+            }
             if (!result.Succeeded)
             {
                 RgbGainStatus = $"RGB 校准应用失败：{result.Message}";
@@ -489,17 +520,29 @@ public sealed partial class ControlViewModel : ObservableObject
             }
 
             SetAppliedRgbGainsCore(gains, known: true);
-            _isRgbGainDraftDirty = false;
+            // 仅当草稿仍是捕获快照时才清脏：提交期间用户继续拖动的草稿必须保持脏，
+            // 后续检查采纳不得覆盖它（其防抖预览也继续有效）。
+            if (_redRgbGainPercent == gains.RedPercent &&
+                _greenRgbGainPercent == gains.GreenPercent &&
+                _blueRgbGainPercent == gains.BluePercent)
+                _isRgbGainDraftDirty = false;
             RgbGainStatus = $"已应用 RGB 校准：R {gains.RedPercent}% / G {gains.GreenPercent}% / B {gains.BluePercent}%。Windows 已读回活动 profile；画面效果需实机确认。";
             NotifyColorManagementDerivedState();
-            _hasOriginalDisplayColorProfile = await _displayColorProfileService.HasOriginalProfileAsync(displayName);
+            var hasOriginal = await _displayColorProfileService.HasOriginalProfileAsync(displayName);
+            if (!IsSameMonitorCurrent(monitor.Id, displayName))
+            {
+                DiagnosticLog.Write("INFO", "display.icc.stale.rgb.apply", $"display={displayName}; stage=hasOriginal");
+                return;
+            }
+            _hasOriginalDisplayColorProfile = hasOriginal;
             await LoadDisplayColorProfilesAsync();
             NotifyColorManagementDerivedState();
             DiagnosticLog.Write("INFO", "display.icc.rgb.apply.readback", $"display={displayName}; red={gains.RedPercent}; green={gains.GreenPercent}; blue={gains.BluePercent}");
         }
         catch (Exception exception)
         {
-            RgbGainStatus = $"RGB 校准应用失败：{exception.Message}";
+            if (IsSameMonitorCurrent(monitor.Id, displayName))
+                RgbGainStatus = $"RGB 校准应用失败：{exception.Message}";
             DiagnosticLog.Write("ERROR", "display.icc.rgb.apply.failed", $"display={displayName}; error={exception}");
         }
     }
@@ -559,7 +602,8 @@ public sealed partial class ControlViewModel : ObservableObject
         }
         catch (Exception exception)
         {
-            DisplayColorProfileStatus = $"导入 ICC 配置文件失败：{exception.Message}";
+            if (IsSameMonitorCurrent(monitor.Id, displayName))
+                DisplayColorProfileStatus = $"导入 ICC 配置文件失败：{exception.Message}";
             DiagnosticLog.Write("ERROR", "display.icc.import.failed", $"error={exception}");
         }
     }
@@ -585,6 +629,11 @@ public sealed partial class ControlViewModel : ObservableObject
             // 保留绕行（有意）：Core 里没有表达“原始备份”的 SettingValue/写入器，
             // 走协调器需新增 Core 契约，超出本次页面重构范围；详见页面文档。
             await InvalidateAppliedValueAsync(new SettingKey(monitor.Id, SettingId.IccProfile));
+            if (!IsSameMonitorCurrent(monitor.Id, displayName))
+            {
+                DiagnosticLog.Write("INFO", "display.icc.stale.restore", $"display={displayName}; stage=invalidate");
+                return;
+            }
 
             _hasOriginalDisplayColorProfile = false;
             await LoadDisplayColorProfilesAsync();
@@ -595,7 +644,8 @@ public sealed partial class ControlViewModel : ObservableObject
         }
         catch (Exception exception)
         {
-            DisplayColorProfileStatus = $"恢复 ICC 配置文件失败，可重试：{exception.Message}";
+            if (IsSameMonitorCurrent(monitor.Id, displayName))
+                DisplayColorProfileStatus = $"恢复 ICC 配置文件失败，可重试：{exception.Message}";
             DiagnosticLog.Write("ERROR", "display.icc.restore.failed", $"error={exception}");
         }
     }
@@ -630,7 +680,8 @@ public sealed partial class ControlViewModel : ObservableObject
         }
         catch (Exception exception)
         {
-            DisplayColorProfileStatus = $"删除 RGB profile 失败：{exception.Message}";
+            if (IsSameMonitorCurrent(monitor.Id, displayName))
+                DisplayColorProfileStatus = $"删除 RGB profile 失败：{exception.Message}";
             DiagnosticLog.Write("ERROR", "display.icc.rgb.profile.delete.failed", $"display={displayName}; profile={profile.Path}; error={exception}");
         }
     }

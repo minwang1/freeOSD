@@ -110,6 +110,8 @@ internal static class ControlViewModelColorPageTests
         public DisplayColorPipelineCapabilities PipelineCapabilities { get; set; } = Capabilities(true);
         /// <summary>Optional async gate awaited inside GetProfilesAsync (stale-load tests).</summary>
         public Func<string, Task>? GetProfilesGate { get; set; }
+        /// <summary>Optional async gate awaited at the start of ApplyRgbAdjustmentAsync (mid-submit switch tests).</summary>
+        public Func<Task>? ApplyRgbGate { get; set; }
         public int RestoreOriginalCalls { get; private set; }
 
         public int PreviewCount { get { lock (_gate) return _previewCalls.Count; } }
@@ -185,10 +187,11 @@ internal static class ControlViewModelColorPageTests
             return Task.CompletedTask;
         }
 
-        public Task<string> ApplyRgbAdjustmentAsync(
+        public async Task<string> ApplyRgbAdjustmentAsync(
             string displayName, RgbGainAdjustment gains, string? profileFileName = null,
             CancellationToken cancellationToken = default)
         {
+            if (ApplyRgbGate is not null) await ApplyRgbGate();
             var path = @"C:/fake-color/" + (profileFileName ?? "MonitorControl-RGB-test.icc");
             lock (_gate)
             {
@@ -202,7 +205,7 @@ internal static class ControlViewModelColorPageTests
                 list.Add(new DisplayColorProfile(Path.GetFileName(path), path, true));
                 ActiveByDisplay[displayName] = path;
             }
-            return Task.FromResult(path);
+            return path;
         }
 
         public Task DeleteGeneratedRgbProfileAsync(string displayName, string profilePath, CancellationToken cancellationToken = default)
@@ -252,6 +255,7 @@ internal static class ControlViewModelColorPageTests
         private int _inspectorCalls;
         public FakeDisplaySettingsBackend DisplaySettings { get; } = new();
         public FakeColorProfileService ColorService { get; } = new();
+        public ProfileStore Profiles { get; }
         public ControlViewModel Vm { get; }
 
         /// <summary>Per-path mcRG gains the inspector seam fabricates; null = profile has none.</summary>
@@ -262,12 +266,20 @@ internal static class ControlViewModelColorPageTests
         public bool ConfirmDeleteCalled { get; private set; }
         public int InspectorCalls => Volatile.Read(ref _inspectorCalls);
 
-        public VmHarness(Action<FakeColorProfileService>? configureColorService = null, IAppearanceSettingsApplier? appearanceApplier = null)
+        public VmHarness(
+            Action<FakeColorProfileService>? configureColorService = null,
+            IAppearanceSettingsApplier? appearanceApplier = null,
+            IReadOnlyList<MonitorProfile>? seedProfiles = null,
+            IReadOnlyList<MonitorDescriptor>? monitors = null)
         {
             _directory = Path.Combine(Path.GetTempPath(), "freeosd-color-tests-" + Guid.NewGuid().ToString("N"));
             configureColorService?.Invoke(ColorService);
 
-            var backend = new FakeMonitorBackend(
+            Profiles = new ProfileStore(Path.Combine(_directory, "Profiles"));
+            foreach (var profile in seedProfiles ?? [])
+                Profiles.SaveAsync(profile).GetAwaiter().GetResult();
+
+            var backend = new FakeMonitorBackend(monitors ??
             [
                 new MonitorDescriptor(new MonitorId(SlotA), "DELL U2415", ConnectionDescription: DisplayA),
                 new MonitorDescriptor(new MonitorId(SlotB), "Mi Monitor", ConnectionDescription: DisplayB)
@@ -275,7 +287,7 @@ internal static class ControlViewModelColorPageTests
             Vm = new ControlViewModel(
                 backend,
                 displaySettingsBackend: DisplaySettings,
-                profileStore: new ProfileStore(Path.Combine(_directory, "Profiles")),
+                profileStore: Profiles,
                 curveStore: new CurveSettingsStore(Path.Combine(_directory, "Curves")),
                 automationRuleStore: new AutomationRuleStore(Path.Combine(_directory, "automation-rules.json")),
                 displayColorProfileService: ColorService,
@@ -851,5 +863,187 @@ internal static class ControlViewModelColorPageTests
         Check.Equal(inspectionStatus, harness.Vm.DisplayColorProfileInspectionStatus);
         Check.Equal(pipelineStatus, harness.Vm.DisplayColorPipelineStatus);
         Check.Equal(rgbStatus, harness.Vm.RgbGainStatus);
+    }
+
+    // --- Code-review regression checks ------------------------------------------
+
+    /// <summary>Switching monitors mid-submit: the write lands on the old display, but no state is adopted under the new one.</summary>
+    public static async Task StaleApplyRgbIgnoredAfterMonitorSwitch()
+    {
+        using var harness = new VmHarness(ConfigureTwoProfiles)
+        {
+            InspectionGains = path => path.Contains("MonitorControl-RGB", StringComparison.OrdinalIgnoreCase)
+                ? new RgbGainAdjustment(80, 90, 110)
+                : null
+        };
+        await harness.InitializeAsync();
+        harness.ResetCounters();
+
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        harness.ColorService.ApplyRgbGate = async () =>
+        {
+            entered.TrySetResult();
+            await gate.Task;
+        };
+
+        harness.Vm.RedRgbGainPercent = 80;
+        harness.Vm.GreenRgbGainPercent = 90;
+        harness.Vm.BlueRgbGainPercent = 110;
+        Exec(harness.Vm.ApplyRgbAdjustmentCommand);
+        await harness.WaitForAsync(() => entered.Task.IsCompleted, "RGB apply entered the service");
+
+        harness.SelectMonitor(SlotB);
+        await harness.WaitForColorIdleAsync();
+        gate.SetResult();
+
+        await harness.WaitForAsync(() => harness.ColorService.AppliedRgbCount == 1, "write to display A completed");
+        await Task.Delay(400);
+
+        Check.Equal(100, harness.Vm.RedRgbGainPercent);
+        Check.Equal(100, harness.Vm.GreenRgbGainPercent);
+        Check.Equal(100, harness.Vm.BlueRgbGainPercent);
+        Check.False(harness.Vm.RgbGainStatus.Contains("R 80%", StringComparison.Ordinal),
+            "display A's apply result must not be adopted under display B");
+    }
+
+    /// <summary>Dragging during the submit keeps the draft dirty, so the post-apply inspection cannot clobber the newer draft.</summary>
+    public static async Task ApplyRgbKeepsDirtyDraftMovedDuringSubmit()
+    {
+        using var harness = new VmHarness(ConfigureTwoProfiles)
+        {
+            InspectionGains = path => path.Contains("MonitorControl-RGB", StringComparison.OrdinalIgnoreCase)
+                ? new RgbGainAdjustment(80, 90, 110)
+                : null
+        };
+        await harness.InitializeAsync();
+        harness.ResetCounters();
+
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        harness.ColorService.ApplyRgbGate = async () =>
+        {
+            entered.TrySetResult();
+            await gate.Task;
+        };
+
+        harness.Vm.RedRgbGainPercent = 80;
+        harness.Vm.GreenRgbGainPercent = 90;
+        harness.Vm.BlueRgbGainPercent = 110;
+        Exec(harness.Vm.ApplyRgbAdjustmentCommand);
+        await harness.WaitForAsync(() => entered.Task.IsCompleted, "RGB apply entered the service");
+
+        harness.Vm.RedRgbGainPercent = 95;
+        gate.SetResult();
+
+        await harness.WaitForAsync(() => harness.ColorService.AppliedRgbCount == 1, "RGB apply completed");
+        await harness.WaitForColorIdleAsync();
+        await Task.Delay(300);
+
+        Check.Equal(95, harness.Vm.RedRgbGainPercent);
+        Check.True(harness.Vm.IsRgbAdjustmentPending, "the moved draft differs from the applied gains");
+    }
+
+    /// <summary>A null selection write-back (collection-swap artifact) never clears the installed selection.</summary>
+    public static async Task NullSelectionWriteBackIgnoredAfterRefresh()
+    {
+        using var harness = new VmHarness(ConfigureTwoProfiles);
+        await harness.InitializeAsync();
+        harness.ResetCounters();
+
+        harness.Vm.SelectedDisplayColorProfile = null;
+        await Task.Delay(250);
+
+        Check.Equal(@"C:/fake-color/srgb.icc", harness.Vm.SelectedDisplayColorProfile!.Path);
+        Check.Equal(0, harness.InspectorCalls);
+    }
+
+    /// <summary>A user pick made while a load is in flight survives that load's final refresh.</summary>
+    public static async Task LoadPreservesUserSelectionMadeDuringLoad()
+    {
+        using var harness = new VmHarness(ConfigureTwoProfiles);
+        await harness.InitializeAsync();
+        harness.ResetCounters();
+
+        var gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        harness.ColorService.GetProfilesGate = displayName =>
+        {
+            if (displayName == DisplayA)
+            {
+                entered.TrySetResult();
+                return gate.Task;
+            }
+            return Task.CompletedTask;
+        };
+
+        Exec(harness.Vm.RefreshDisplayColorProfilesCommand);
+        await harness.WaitForAsync(() => entered.Task.IsCompleted, "reload entered the gate");
+        harness.Vm.SelectedDisplayColorProfile = harness.ProfileOnPage("other.icc");
+        await harness.Vm.ColorInspectionForTests;
+
+        gate.SetResult();
+        await harness.WaitForColorIdleAsync();
+
+        Check.Equal(@"C:/fake-color/other.icc", harness.Vm.SelectedDisplayColorProfile!.Path);
+    }
+
+    /// <summary>Two monitors sharing one display name: an Id change alone still resets the color state.</summary>
+    public static async Task SameDisplayNameMonitorSwitchResetsColorState()
+    {
+        using var harness = new VmHarness(
+            service =>
+            {
+                service.ProfilesByDisplay[DisplayA] =
+                [
+                    Profile("srgb.icc", true),
+                    Profile("other.icc", false)
+                ];
+                service.ActiveByDisplay[DisplayA] = @"C:/fake-color/srgb.icc";
+            },
+            monitors:
+            [
+                new MonitorDescriptor(new MonitorId(SlotA), "DELL U2415", ConnectionDescription: DisplayA),
+                new MonitorDescriptor(new MonitorId(SlotB), "Mi Monitor", ConnectionDescription: DisplayA)
+            ]);
+        await harness.InitializeAsync();
+
+        harness.Vm.RedRgbGainPercent = 80;
+        var gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        harness.ColorService.GetProfilesGate = _ => gate.Task;
+        harness.SelectMonitor(SlotB);
+
+        Check.Equal(100, harness.Vm.RedRgbGainPercent);
+        Check.Equal(0, harness.Vm.DisplayColorProfiles.Count);
+
+        gate.SetResult();
+        await harness.WaitForColorIdleAsync();
+        Check.Equal(SlotB, harness.Vm.SelectedMonitor!.Id.Value);
+        Check.Equal(@"C:/fake-color/srgb.icc", harness.Vm.SelectedDisplayColorProfile!.Path);
+    }
+
+    /// <summary>Preset apply schedules its one preview only when the adopted gains differ from the previous draft.</summary>
+    public static async Task PresetApplySchedulesPreviewOnlyWhenGainsChange()
+    {
+        var seed = new MonitorProfile(
+            ProfileStore.CurrentSchemaVersion, "RGBPreset", DateTimeOffset.UnixEpoch, SlotA,
+            new Dictionary<byte, uint>(), new Dictionary<string, IdentifiedControlMetadata>(),
+            RgbGainAdjustment: new RgbGainAdjustment(80, 90, 110));
+        using var harness = new VmHarness(ConfigureTwoProfiles, seedProfiles: [seed]);
+        await harness.InitializeAsync();
+        Check.Equal("RGBPreset", harness.Vm.SelectedProfile?.Name);
+        harness.ResetCounters();
+
+        // Draft is neutral (100s): gains change -> exactly the adopted preview fires.
+        Exec(harness.Vm.ApplyProfileCommand);
+        await harness.WaitForAsync(() => harness.ColorService.AppliedRgbCount == 1, "preset RGB written");
+        await harness.WaitForAsync(() => harness.ColorService.PreviewCount >= 1, "preview after gain change");
+        Check.Equal(80, harness.Vm.RedRgbGainPercent);
+
+        // Draft now equals the preset gains: re-applying schedules no preview.
+        harness.ResetCounters();
+        Exec(harness.Vm.ApplyProfileCommand);
+        await Task.Delay(700);
+        Check.Equal(0, harness.ColorService.PreviewCount);
     }
 }

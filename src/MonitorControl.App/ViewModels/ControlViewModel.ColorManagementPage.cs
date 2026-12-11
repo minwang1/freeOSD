@@ -68,6 +68,15 @@ public sealed partial class ControlViewModel
     // (monitor switch, new load, new inspection). Replaces the old unchecked awaits in Load.
     private long _colorLoadGeneration;
     private long _colorInspectGeneration;
+    // Selection the last refresh installed (by path), stamped under the gate at install time.
+    // A setter call queued before that refresh but entered after it carries a stale value;
+    // comparing against this stamp (not just the live selection field) identifies it.
+    private string? _colorInstalledSelectionPath;
+    // A user selection made while a load is in flight: the load's captured generation plus the
+    // picked path. The load's final refresh preserves the pick instead of forcing the active
+    // profile over it (the pre-refactor load assignment discarded such picks).
+    private long _colorSelectionIntentLoadGeneration = -1;
+    private string? _colorSelectionIntentPath;
 
     /// <summary>The profiles of the selected monitor, rebuilt from the snapshot by every refresh.</summary>
     public ObservableCollection<DisplayColorProfile> DisplayColorProfiles { get; } = [];
@@ -83,6 +92,11 @@ public sealed partial class ControlViewModel
         get => _selectedDisplayColorProfile;
         set
         {
+            // Null is never a user intent here (mirrors the settings pickers): collection swaps
+            // push null write-backs, and a marshalled one can land AFTER a refresh restored a
+            // selection — epoch/suppression alone cannot tell it from a genuine clear. Internal
+            // clearing goes through SetSelectedDisplayColorProfileCore.
+            if (value is null) return;
             var epochAtEntry = Volatile.Read(ref _colorRefreshEpoch);
             lock (_colorPageRefreshGate)
             {
@@ -90,8 +104,10 @@ public sealed partial class ControlViewModel
                 // Queued while a rebuild ran and carrying the value that rebuild installed:
                 // a marshalled write-back, not a user intent.
                 if (epochAtEntry != Volatile.Read(ref _colorRefreshEpoch) &&
-                    Equals(value, _selectedDisplayColorProfile)) return;
+                    string.Equals(value.Path, _colorInstalledSelectionPath, StringComparison.OrdinalIgnoreCase)) return;
                 if (Equals(value, _selectedDisplayColorProfile)) return;
+                _colorSelectionIntentLoadGeneration = Volatile.Read(ref _colorLoadGeneration);
+                _colorSelectionIntentPath = value.Path;
                 SetSelectedDisplayColorProfileCore(value);
                 Interlocked.Increment(ref _colorInspectGeneration);
                 _ = InspectSelectedDisplayColorProfileAsync(value);
@@ -228,6 +244,7 @@ public sealed partial class ControlViewModel
                     : _displayColorProfilesSnapshot.FirstOrDefault(profile =>
                         string.Equals(profile.Path, desired.Path, StringComparison.OrdinalIgnoreCase));
                 SetSelectedDisplayColorProfileCore(restored);
+                _colorInstalledSelectionPath = restored?.Path;
 
                 NotifyColorManagementDerivedState();
             }
@@ -296,6 +313,9 @@ public sealed partial class ControlViewModel
         _displayColorProfileInspectionStatus = DefaultColorProfileInspectionStatus;
         _displayColorPipelineStatus = DefaultColorPipelineStatus;
         _rgbGainStatus = DefaultRgbGainStatus;
+        _colorInstalledSelectionPath = null;
+        _colorSelectionIntentLoadGeneration = -1;
+        _colorSelectionIntentPath = null;
     }
 
     /// <summary>True when a completion captured for (generation, monitor, display) is still the live one.</summary>
@@ -309,9 +329,11 @@ public sealed partial class ControlViewModel
         SelectedMonitor?.Id == monitorId &&
         string.Equals(GetSelectedDisplayName(SelectedMonitor), displayName, StringComparison.OrdinalIgnoreCase);
 
-    /// <summary>True when an inspection completion still belongs to the live selection.</summary>
-    private bool IsColorInspectionCurrent(long generation, string profilePath) =>
+    /// <summary>True when an inspection completion still belongs to the live selection on the same monitor.</summary>
+    private bool IsColorInspectionCurrent(long generation, MonitorId? monitorId, string? displayName, string profilePath) =>
         generation == Volatile.Read(ref _colorInspectGeneration) &&
+        SelectedMonitor?.Id == monitorId &&
+        string.Equals(GetSelectedDisplayName(SelectedMonitor), displayName, StringComparison.OrdinalIgnoreCase) &&
         string.Equals(SelectedDisplayColorProfile?.Path, profilePath, StringComparison.OrdinalIgnoreCase);
 
     /// <summary>

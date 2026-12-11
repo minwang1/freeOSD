@@ -545,10 +545,13 @@ public sealed partial class ControlViewModel : ObservableObject
                     if (IsTargetSelected())
                     {
                         // 单向采纳：已应用镜像与草稿经 Core setter 一起移动（不置脏、不经
-                        // 公开 setter），随后显式调度一次预览——与重构前公开 setter 的
-                        // 可观察时序一致（预览文案约 350ms 后覆盖此状态行，为既知怪癖）。
+                        // 公开 setter）。预览仅当增益与采纳前的草稿不同才显式调度一次——
+                        // 与重构前“公开 setter 仅在值变化时调度”的可观察行为一致；重复应用
+                        // 相同增益不再发无意义的预览并覆盖状态行（值变化时预览文案约 350ms
+                        // 后覆盖状态行仍为既知怪癖）。
+                        var previousDraft = new RgbGainAdjustment(_redRgbGainPercent, _greenRgbGainPercent, _blueRgbGainPercent);
                         AdoptAppliedRgbGains(gains);
-                        ScheduleRgbPreview();
+                        if (gains != previousDraft) ScheduleRgbPreview();
                     }
                     DiagnosticLog.Write("INFO", "profile.rgb.apply.completed", $"profile={profile.Name}; red={gains.RedPercent}; green={gains.GreenPercent}; blue={gains.BluePercent}; automation={skipInputSource}");
                     applied++;

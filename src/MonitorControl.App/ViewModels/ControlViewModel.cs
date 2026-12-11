@@ -822,7 +822,10 @@ public sealed partial class ControlViewModel : ObservableObject
             RaiseProfileCommands();
             OnPropertyChanged(nameof(CanAutomateSelectedProfileDisplayMode));
             var nextDisplayName = GetSelectedDisplayName(value);
-            if (!string.Equals(previousDisplayName, nextDisplayName, StringComparison.OrdinalIgnoreCase))
+            // Id 变化同样算换屏：同名（或均为空）ConnectionDescription 的两台显示器不能共用
+            // 上一台的快照/草稿/代次守卫，否则旧屏检查结果（同路径）会被新屏采纳。
+            if (!string.Equals(previousDisplayName, nextDisplayName, StringComparison.OrdinalIgnoreCase) ||
+                previousId != value?.Id.Value)
             {
                 CancelRgbPreviewDebounce();
                 _ = RestorePendingRgbPreviewAsync();
