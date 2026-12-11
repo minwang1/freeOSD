@@ -112,6 +112,12 @@ internal static class ControlViewModelColorPageTests
         public Func<string, Task>? GetProfilesGate { get; set; }
         /// <summary>Optional async gate awaited at the start of ApplyRgbAdjustmentAsync (mid-submit switch tests).</summary>
         public Func<Task>? ApplyRgbGate { get; set; }
+        /// <summary>Optional async gate awaited inside GetPipelineCapabilitiesAsync (publish-point tests).</summary>
+        public Func<Task>? PipelineGate { get; set; }
+        /// <summary>When set, RestoreRgbPreviewAsync records the attempt and then throws this exception.</summary>
+        public Exception? RestorePreviewFailure { get; set; }
+        private int _restorePreviewAttempts;
+        public int RestorePreviewAttempts { get { lock (_gate) return _restorePreviewAttempts; } }
         public int RestoreOriginalCalls { get; private set; }
 
         public int PreviewCount { get { lock (_gate) return _previewCalls.Count; } }
@@ -155,8 +161,11 @@ internal static class ControlViewModelColorPageTests
         public Task<string?> GetActiveProfilePathAsync(string displayName, CancellationToken cancellationToken = default)
             => Task.FromResult(ActiveByDisplay.TryGetValue(displayName, out var active) ? active : null);
 
-        public Task<DisplayColorPipelineCapabilities> GetPipelineCapabilitiesAsync(string displayName, CancellationToken cancellationToken = default)
-            => Task.FromResult(PipelineCapabilities);
+        public async Task<DisplayColorPipelineCapabilities> GetPipelineCapabilitiesAsync(string displayName, CancellationToken cancellationToken = default)
+        {
+            if (PipelineGate is not null) await PipelineGate();
+            return PipelineCapabilities;
+        }
 
         public Task<string> ImportProfileAsync(string displayName, string sourcePath, CancellationToken cancellationToken = default)
         {
@@ -183,6 +192,8 @@ internal static class ControlViewModelColorPageTests
 
         public Task RestoreRgbPreviewAsync(string displayName, CancellationToken cancellationToken = default)
         {
+            lock (_gate) _restorePreviewAttempts++;
+            if (RestorePreviewFailure is not null) throw RestorePreviewFailure;
             lock (_gate) _restorePreviewCalls.Add(displayName);
             return Task.CompletedTask;
         }
@@ -897,8 +908,7 @@ internal static class ControlViewModelColorPageTests
         await harness.WaitForColorIdleAsync();
         gate.SetResult();
 
-        await harness.WaitForAsync(() => harness.ColorService.AppliedRgbCount == 1, "write to display A completed");
-        await Task.Delay(400);
+        await harness.WaitForAsync(() => harness.Vm.ColorApplyForTests.IsCompleted, "apply flow finished");
 
         Check.Equal(100, harness.Vm.RedRgbGainPercent);
         Check.Equal(100, harness.Vm.GreenRgbGainPercent);
@@ -938,7 +948,6 @@ internal static class ControlViewModelColorPageTests
 
         await harness.WaitForAsync(() => harness.ColorService.AppliedRgbCount == 1, "RGB apply completed");
         await harness.WaitForColorIdleAsync();
-        await Task.Delay(300);
 
         Check.Equal(95, harness.Vm.RedRgbGainPercent);
         Check.True(harness.Vm.IsRgbAdjustmentPending, "the moved draft differs from the applied gains");
@@ -952,7 +961,6 @@ internal static class ControlViewModelColorPageTests
         harness.ResetCounters();
 
         harness.Vm.SelectedDisplayColorProfile = null;
-        await Task.Delay(250);
 
         Check.Equal(@"C:/fake-color/srgb.icc", harness.Vm.SelectedDisplayColorProfile!.Path);
         Check.Equal(0, harness.InspectorCalls);
@@ -1045,5 +1053,158 @@ internal static class ControlViewModelColorPageTests
         Exec(harness.Vm.ApplyProfileCommand);
         await Task.Delay(700);
         Check.Equal(0, harness.ColorService.PreviewCount);
+    }
+
+    // --- Second review round ---------------------------------------------------
+
+    /// <summary>The load status text is written at the publish point only — never ahead of the visible list during slow stages.</summary>
+    public static async Task LoadStatusWrittenOnlyAtPublishPoint()
+    {
+        using var harness = new VmHarness(ConfigureTwoProfiles);
+        await harness.InitializeAsync();
+        var statusBefore = harness.Vm.DisplayColorProfileStatus;
+
+        harness.ColorService.ProfilesByDisplay[DisplayA] =
+        [
+            Profile("srgb.icc", true),
+            Profile("other.icc", false),
+            Profile("third.icc", false)
+        ];
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        harness.ColorService.PipelineGate = async () =>
+        {
+            entered.TrySetResult();
+            await gate.Task;
+        };
+
+        Exec(harness.Vm.RefreshDisplayColorProfilesCommand);
+        await harness.WaitForAsync(() => entered.Task.IsCompleted, "pipeline query entered");
+
+        Check.Equal(statusBefore, harness.Vm.DisplayColorProfileStatus);
+        Check.Equal(2, harness.Vm.DisplayColorProfiles.Count);
+
+        gate.SetResult();
+        await harness.WaitForColorIdleAsync();
+        Check.Equal(3, harness.Vm.DisplayColorProfiles.Count);
+        Check.False(statusBefore == harness.Vm.DisplayColorProfileStatus,
+            "status text must move to the new snapshot only at the publish point");
+    }
+
+    /// <summary>A superseded inspection restores the default inspection status instead of leaving "checking…" forever.</summary>
+    public static async Task InspectionStaleCompletionRestoresDefaultStatus()
+    {
+        using var harness = new VmHarness(ConfigureTwoProfiles);
+        await harness.InitializeAsync();
+
+        var otherPath = @"C:/fake-color/other.icc";
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new ManualResetEventSlim(false);
+        harness.Vm.InspectColorProfileForTests = path =>
+        {
+            if (path == otherPath)
+            {
+                entered.TrySetResult();
+                release.Wait(TimeSpan.FromSeconds(30));
+            }
+            return MakeInspection(path, null);
+        };
+
+        harness.Vm.SelectedDisplayColorProfile = harness.ProfileOnPage("other.icc");
+        await harness.WaitForAsync(() => entered.Task.IsCompleted, "inspection entered");
+        Check.True(harness.Vm.DisplayColorProfileInspectionStatus.Contains("正在只读检查", StringComparison.Ordinal));
+
+        // The display now reports no profiles: the pick is superseded by an empty load.
+        harness.ColorService.ProfilesByDisplay[DisplayA] = [];
+        harness.ColorService.ActiveByDisplay[DisplayA] = null;
+        Exec(harness.Vm.RefreshDisplayColorProfilesCommand);
+        await harness.WaitForAsync(() => harness.Vm.DisplayColorProfiles.Count == 0, "empty snapshot published");
+
+        release.Set();
+        await harness.Vm.ColorInspectionForTests;
+        await harness.WaitForColorIdleAsync();
+
+        Check.True(harness.Vm.DisplayColorProfileInspectionStatus.Contains("选择配置文件后", StringComparison.Ordinal),
+            "stale inspection must restore the default status when nothing superseded it");
+    }
+
+    /// <summary>An off-list selection write-back landing on the reset (empty) page is ignored, not recorded as a user pick.</summary>
+    public static async Task StaleSelectionWriteBackIgnoredOnEmptyPage()
+    {
+        using var harness = new VmHarness(ConfigureTwoProfiles);
+        await harness.InitializeAsync();
+        var profileFromA = harness.Vm.SelectedDisplayColorProfile!;
+        harness.ResetCounters();
+
+        var gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        harness.ColorService.GetProfilesGate = displayName => displayName == DisplayB ? gate.Task : Task.CompletedTask;
+        harness.SelectMonitor(SlotB);
+
+        harness.Vm.SelectedDisplayColorProfile = profileFromA;
+        await Task.Delay(200);
+        Check.True(harness.Vm.SelectedDisplayColorProfile is null);
+        Check.Equal(0, harness.InspectorCalls);
+
+        gate.SetResult();
+        await harness.WaitForColorIdleAsync();
+        Check.Equal(@"C:/fake-color/b-only.icc", harness.Vm.SelectedDisplayColorProfile!.Path);
+    }
+
+    /// <summary>Restoring the old display's preview during a switch never writes its failure text under the new display.</summary>
+    public static async Task RestorePreviewFailureDoesNotWriteUnderNewMonitor()
+    {
+        using var harness = new VmHarness(ConfigureTwoProfiles);
+        await harness.InitializeAsync();
+        harness.ResetCounters();
+
+        harness.Vm.RedRgbGainPercent = 80;
+        await harness.WaitForAsync(() => harness.ColorService.PreviewCount == 1, "preview on display A");
+
+        harness.ColorService.RestorePreviewFailure = new InvalidOperationException("simulated restore failure");
+        harness.SelectMonitor(SlotB);
+
+        await harness.WaitForAsync(() => harness.ColorService.RestorePreviewAttempts >= 1, "preview restore attempted");
+        await harness.WaitForColorIdleAsync();
+        await Task.Delay(200);
+
+        Check.False(harness.Vm.RgbGainStatus.Contains("恢复临时 RGB 预览失败", StringComparison.Ordinal));
+    }
+
+    /// <summary>Dragging back to the captured gains during submit: success cancels the pending debounce, so no preview fires after.</summary>
+    public static async Task ApplyRgbSuccessCancelsPendingPreviewWhenDraftBackAtSnapshot()
+    {
+        using var harness = new VmHarness(ConfigureTwoProfiles)
+        {
+            InspectionGains = path => path.Contains("MonitorControl-RGB", StringComparison.OrdinalIgnoreCase)
+                ? new RgbGainAdjustment(80, 90, 110)
+                : null
+        };
+        await harness.InitializeAsync();
+        harness.ResetCounters();
+
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        harness.ColorService.ApplyRgbGate = async () =>
+        {
+            entered.TrySetResult();
+            await gate.Task;
+        };
+
+        harness.Vm.RedRgbGainPercent = 80;
+        harness.Vm.GreenRgbGainPercent = 90;
+        harness.Vm.BlueRgbGainPercent = 110;
+        Exec(harness.Vm.ApplyRgbAdjustmentCommand);
+        await harness.WaitForAsync(() => entered.Task.IsCompleted, "RGB apply entered the service");
+
+        harness.Vm.RedRgbGainPercent = 95;
+        harness.Vm.RedRgbGainPercent = 80;
+        gate.SetResult();
+
+        await harness.WaitForAsync(() => harness.Vm.ColorApplyForTests.IsCompleted, "apply flow finished");
+        await harness.WaitForColorIdleAsync();
+        await Task.Delay(400);
+
+        Check.Equal(0, harness.ColorService.PreviewCount);
+        Check.False(harness.Vm.IsRgbAdjustmentPending);
     }
 }

@@ -106,6 +106,10 @@ public sealed partial class ControlViewModel
                 if (epochAtEntry != Volatile.Read(ref _colorRefreshEpoch) &&
                     string.Equals(value.Path, _colorInstalledSelectionPath, StringComparison.OrdinalIgnoreCase)) return;
                 if (Equals(value, _selectedDisplayColorProfile)) return;
+                // 选择器只能选出当前列表内的项；不在可见集合内的值必是跨重建/换屏的
+                // 编组写回（其 epoch 可能已等于当前 epoch，epoch 守卫看不见它）。
+                if (!DisplayColorProfiles.Any(profile =>
+                        string.Equals(profile.Path, value.Path, StringComparison.OrdinalIgnoreCase))) return;
                 _colorSelectionIntentLoadGeneration = Volatile.Read(ref _colorLoadGeneration);
                 _colorSelectionIntentPath = value.Path;
                 SetSelectedDisplayColorProfileCore(value);
@@ -314,8 +318,12 @@ public sealed partial class ControlViewModel
         _displayColorPipelineStatus = DefaultColorPipelineStatus;
         _rgbGainStatus = DefaultRgbGainStatus;
         _colorInstalledSelectionPath = null;
-        _colorSelectionIntentLoadGeneration = -1;
-        _colorSelectionIntentPath = null;
+        // 意图对与 setter 同在 gate 下写、Load 同在 gate 下读，禁止无锁撕裂写。
+        lock (_colorPageRefreshGate)
+        {
+            _colorSelectionIntentLoadGeneration = -1;
+            _colorSelectionIntentPath = null;
+        }
     }
 
     /// <summary>True when a completion captured for (generation, monitor, display) is still the live one.</summary>
