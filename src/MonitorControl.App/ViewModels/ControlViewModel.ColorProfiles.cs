@@ -24,7 +24,30 @@ public sealed partial class ControlViewModel : ObservableObject
     private string? GetSelectedDisplayName(MonitorDescriptor? monitor) =>
         string.IsNullOrWhiteSpace(monitor?.ConnectionDescription) ? null : monitor.ConnectionDescription;
 
-    private async Task LoadDisplayColorProfilesAsync()
+    // Test seams (mirrors of LoginStartupLoadForTests / ProfilesAndAutomationLoadsForTests):
+    // the color load and the selection inspection are fire-and-forget in production, so
+    // headless checks await these handles instead of polling status text. The inspector
+    // seam replaces the static IccProfileInspector.Inspect (real ICC fixtures with mcRG
+    // tags are too heavy to fabricate); null means the real inspector. The preview-delay
+    // seam keeps the 350 ms production debounce while letting checks set it to zero.
+    private Task? _colorLoadTask;
+    private Task? _colorInspectionTask;
+    internal Task ColorLoadForTests => _colorLoadTask ?? Task.CompletedTask;
+    internal Task ColorInspectionForTests => _colorInspectionTask ?? Task.CompletedTask;
+    internal Func<string, IccProfileInspection>? InspectColorProfileForTests { get; set; }
+    internal TimeSpan RgbPreviewDelayForTests { get; set; } = TimeSpan.FromMilliseconds(350);
+
+    internal IccProfileInspection InspectColorProfile(string path) =>
+        InspectColorProfileForTests?.Invoke(path) ?? IccProfileInspector.Inspect(path);
+
+    private Task LoadDisplayColorProfilesAsync()
+    {
+        var task = LoadDisplayColorProfilesCoreAsync();
+        _colorLoadTask = task;
+        return task;
+    }
+
+    private async Task LoadDisplayColorProfilesCoreAsync()
     {
         if (_displayColorProfileService?.IsSupported != true || SelectedMonitor is not { } monitor || GetSelectedDisplayName(monitor) is not { } displayName)
         {
@@ -109,7 +132,14 @@ public sealed partial class ControlViewModel : ObservableObject
         }
     }
 
-    private async Task InspectSelectedDisplayColorProfileAsync(DisplayColorProfile? profile)
+    private Task InspectSelectedDisplayColorProfileAsync(DisplayColorProfile? profile)
+    {
+        var task = InspectSelectedDisplayColorProfileCoreAsync(profile);
+        _colorInspectionTask = task;
+        return task;
+    }
+
+    private async Task InspectSelectedDisplayColorProfileCoreAsync(DisplayColorProfile? profile)
     {
         if (profile is null)
         {
@@ -120,7 +150,7 @@ public sealed partial class ControlViewModel : ObservableObject
         DisplayColorProfileInspectionStatus = "正在只读检查 ICC 文件…";
         try
         {
-            var inspection = await Task.Run(() => IccProfileInspector.Inspect(profile.Path));
+            var inspection = await Task.Run(() => InspectColorProfile(profile.Path));
             if (!ReferenceEquals(SelectedDisplayColorProfile, profile)) return;
             if (profile.IsDefault)
             {
@@ -236,7 +266,7 @@ public sealed partial class ControlViewModel : ObservableObject
     {
         try
         {
-            await Task.Delay(350, debounce.Token);
+            await Task.Delay(RgbPreviewDelayForTests, debounce.Token);
             if (!ReferenceEquals(_rgbPreviewDebounce, debounce) || SelectedMonitor is not { } monitor ||
                 GetSelectedDisplayName(monitor) is not { } displayName || _displayColorProfileService is null) return;
             if (_displaySettingsBackend is not null)

@@ -90,7 +90,7 @@ public sealed partial class ControlViewModel : ObservableObject
                 {
                     try
                     {
-                        var inspection = await Task.Run(() => IccProfileInspector.Inspect(activePath));
+                        var inspection = await Task.Run(() => InspectColorProfile(activePath));
                         if (inspection.RgbGainAdjustment is { } appliedRgb) rgb = appliedRgb;
                         else colorProfilePath = activePath;
                     }
