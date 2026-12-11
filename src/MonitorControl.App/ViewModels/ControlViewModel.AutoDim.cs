@@ -182,7 +182,8 @@ public sealed partial class ControlViewModel : ObservableObject
         try
         {
             await policy.StartAsync().ConfigureAwait(true);
-            MirrorAutoDimSettings(policy.Settings);
+            _autoDimSettings = policy.Settings;
+            MirrorAutoDimEditors();
             _autoDimFaulted = false;
             _autoDimStatus = _autoDimSettings.Enabled ? "Settings.AutoDimEnabled" : "";
             _autoDimStatusDetail = "";
@@ -200,10 +201,7 @@ public sealed partial class ControlViewModel : ObservableObject
         finally
         {
             _autoDimLoadCompleted = true;
-            OnPropertyChanged(nameof(AutoDimEnabled));
-            OnPropertyChanged(nameof(AutoDimStatus));
-            OnPropertyChanged(nameof(HasAutoDimStatus));
-            RaiseAutoDimCommands();
+            RefreshSettingsPageState();
         }
     }
 
@@ -230,12 +228,12 @@ public sealed partial class ControlViewModel : ObservableObject
                 var loaded = await _autoDimSettingsStore.LoadAsync().ConfigureAwait(false);
                 loaded.Validate();
                 _autoDimSettings = loaded;
-                OnPropertyChanged(nameof(AutoDimEnabled));
+                MirrorAutoDimEditors();
             }
             catch (Exception exception)
             {
                 _autoDimSettings = AutoDimSettings.Default;
-                OnPropertyChanged(nameof(AutoDimEnabled));
+                MirrorAutoDimEditors();
                 _autoDimStatus = "Settings.AutoDimLoadFailed";
                 _autoDimStatusDetail = exception.Message;
                 return;
@@ -251,11 +249,9 @@ public sealed partial class ControlViewModel : ObservableObject
         }
         finally
         {
-            _autoDimLoadCompleted = true;
             // The load completes after the first render, so the bound status line has to be re-read.
-            OnPropertyChanged(nameof(AutoDimStatus));
-            OnPropertyChanged(nameof(HasAutoDimStatus));
-            RaiseAutoDimCommands();
+            _autoDimLoadCompleted = true;
+            RefreshSettingsPageState();
         }
     }
 
@@ -273,7 +269,7 @@ public sealed partial class ControlViewModel : ObservableObject
         var next = _autoDimSettings with { Enabled = requested };
 
         _autoDimToggling = true;
-        RaiseAutoDimCommands();
+        RefreshSettingsPageState();
         try
         {
             if (_autoDimPolicy is null)
@@ -285,7 +281,7 @@ public sealed partial class ControlViewModel : ObservableObject
             }
 
             await _autoDimPolicy.SetSettingsAsync(next).ConfigureAwait(true);
-            MirrorAutoDimSettings(_autoDimPolicy.Settings);
+            _autoDimSettings = _autoDimPolicy.Settings;
             _autoDimStatus = requested
                 ? "Settings.AutoDimEnabled"
                 : "Settings.AutoDimDisabled";
@@ -301,12 +297,10 @@ public sealed partial class ControlViewModel : ObservableObject
         finally
         {
             _autoDimToggling = false;
-            RaiseAutoDimCommands();
-            // Force the OneWay switch to re-read the source: on failure _autoDimSettings never
-            // changed, so without this the visual check state would stay wherever the user left it.
-            OnPropertyChanged(nameof(AutoDimEnabled));
-            OnPropertyChanged(nameof(AutoDimStatus));
-            OnPropertyChanged(nameof(HasAutoDimStatus));
+            // The refresh re-reads the OneWay switch from the source: on failure _autoDimSettings
+            // never changed, so without it the visual check state would stay wherever the user
+            // left it.
+            RefreshSettingsPageState();
         }
     }
 
@@ -358,11 +352,12 @@ public sealed partial class ControlViewModel : ObservableObject
         };
 
         _autoDimToggling = true;
-        RaiseAutoDimCommands();
+        RefreshSettingsPageState();
         try
         {
             await _autoDimPolicy.SetSettingsAsync(next).ConfigureAwait(true);
-            MirrorAutoDimSettings(_autoDimPolicy.Settings);
+            _autoDimSettings = _autoDimPolicy.Settings;
+            MirrorAutoDimEditors();
             _autoDimStatus = "Settings.AutoDimSettingsSaved";
             _autoDimStatusDetail = "";
         }
@@ -370,46 +365,22 @@ public sealed partial class ControlViewModel : ObservableObject
         {
             // Save failure: previous preferences stay in effect (and mirrored); editor texts are
             // re-mirrored from them so the fields never claim values that were not saved.
-            MirrorAutoDimSettings(_autoDimSettings);
+            MirrorAutoDimEditors();
             _autoDimStatus = "Settings.AutoDimSaveFailed";
             _autoDimStatusDetail = exception.Message;
         }
         finally
         {
             _autoDimToggling = false;
-            RaiseAutoDimCommands();
-            OnPropertyChanged(nameof(AutoDimStatus));
-            OnPropertyChanged(nameof(HasAutoDimStatus));
+            RefreshSettingsPageState();
         }
-    }
-
-    /// <summary>Adopts policy settings as the mirror and refreshes switch + editors from them.</summary>
-    private void MirrorAutoDimSettings(AutoDimSettings settings)
-    {
-        _autoDimSettings = settings;
-        _autoDimDimPercent = settings.DimBrightnessPercent;
-        _autoDimIdleTimeoutSecondsText = settings.IdleTimeout.TotalSeconds.ToString("0.##", CultureInfo.InvariantCulture);
-        OnPropertyChanged(nameof(AutoDimEnabled));
-        OnPropertyChanged(nameof(AutoDimDimPercent));
-        OnPropertyChanged(nameof(AutoDimIdleTimeoutSecondsText));
-        OnPropertyChanged(nameof(CanApplyAutoDimSettings));
-    }
-
-    private void RaiseAutoDimCommands()
-    {
-        ToggleAutoDimCommand.RaiseCanExecuteChanged();
-        ApplyAutoDimSettingsCommand.RaiseCanExecuteChanged();
-        OnPropertyChanged(nameof(CanToggleAutoDim));
-        OnPropertyChanged(nameof(CanEditAutoDimSettings));
-        OnPropertyChanged(nameof(CanApplyAutoDimSettings));
     }
 
     private void SetAutoDimRangeStatus(string statusKey)
     {
         _autoDimStatus = statusKey;
         _autoDimStatusDetail = "";
-        OnPropertyChanged(nameof(AutoDimStatus));
-        OnPropertyChanged(nameof(HasAutoDimStatus));
+        RefreshSettingsPageState();
     }
 
     /// <summary>Shows the modal limit popup through the window callback; the status line remains.</summary>
@@ -497,6 +468,8 @@ public sealed partial class ControlViewModel : ObservableObject
     private void OnAutoDimPolicyError(object? sender, AutoDimPolicyErrorEventArgs args)
     {
         // The policy reports from its polling thread; the status line is UI state, so only Post.
+        // Documented single-writer exception: this writes only the status fields (and their two
+        // notifications) instead of running a full settings refresh from the policy thread.
         Dispatcher.UIThread.Post(() =>
         {
             _autoDimStatus = "Settings.AutoDimWriteFailed";

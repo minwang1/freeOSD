@@ -69,6 +69,12 @@
 - 持久化格式不变：仍是 `CurveSettingsStore` 的 schema 6、仍按显示器身份分文件；状态树只改变内存权威与写入时序，不做格式迁移。读取失败/写入失败状态只存在于进程内，不写入磁盘。
 - 图表草稿、配方文本编辑态、焦点等纯 UI 交互态留在 App，按显示器分别暂存/恢复；草稿未提交时 `CanToggleAuto` 为 false，且草稿不得进入 `MonitorCurveSettings`（唯一例外是用户显式“保存为手动曲线”，必须先提交草稿）。
 
+## 设置页面状态（轻量单向流，App 侧）
+
+- 设置页状态只有一个权威：VM 的存储字段（外观三元组、登录启动已采用值、自动变暗已持久化镜像与两条状态文本），全部派生只在 `RefreshSettingsPageState` 重建；公开 setter/命令是用户意图，内部走只写背衬的核心 setter，重建期间写回抑制、意图与重建互斥。完整版经验见 `docs/settings-page-unidirectional-data-flow.md`。
+- `App` 不再持有偏好字段，只经 `IAppearanceSettingsApplier` 执行主题与语言意图（先执行、成功才采用）；执行失败不得改变已存选择与文件。
+- 自动变暗的写入权威仍在 Core 策略服务（persist-then-adopt），页面只镜像；不为设置页引入与之并列的第二写入者。
+
 ## Linux/Windows 平台能力
 
 - Core 用例不得根据 OS 名称直接分支。通过后端能力表达可用功能及不可用原因。

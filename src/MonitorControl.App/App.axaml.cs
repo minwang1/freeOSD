@@ -22,7 +22,7 @@ using TKCode.Arc;
 
 namespace MonitorControl.App;
 
-public partial class App : Application
+public partial class App : Application, IAppearanceSettingsApplier
 {
     private static App? _current;
     private RefreshRateTrialCoordinator? _refreshRateTrialCoordinator;
@@ -33,10 +33,13 @@ public partial class App : Application
     private TrayIcon? _trayIcon;
     private NativeMenuItem? _trayOpenItem;
     private NativeMenuItem? _trayExitItem;
-    private AppearanceSettingsStore _appearanceSettingsStore = null!;
-    private AppearanceMode _appearanceMode;
-    private AccentColor _accentColor;
-    private UiLanguage _language;
+    private IAppearanceSettingsStore _appearanceSettingsStore = null!;
+    // Loaded once at startup and handed to the view model, which owns the stored values from
+    // then on; App only executes theme/language intents through IAppearanceSettingsApplier.
+    private AppearanceSettings _initialAppearance = new(AppearanceMode.System, AccentColor.SoftBlue, UiLanguage.Chinese);
+    // Last theme pair that was actually applied (startup apply counts). Null when the startup
+    // apply failed, which keeps re-picking the stored value retryable in the view model.
+    private (AppearanceMode Mode, AccentColor Accent)? _appliedAppearance;
 
     public override void Initialize()
     {
@@ -44,11 +47,8 @@ public partial class App : Application
         DiagnosticLog.Initialize();
         AvaloniaXamlLoader.Load(this);
         _appearanceSettingsStore = new AppearanceSettingsStore();
-        var appearanceSettings = _appearanceSettingsStore.Load();
-        _appearanceMode = appearanceSettings.Mode;
-        _accentColor = appearanceSettings.Accent;
-        _language = appearanceSettings.Language;
-        LocalizationService.SetLanguage(_language);
+        _initialAppearance = _appearanceSettingsStore.Load();
+        LocalizationService.SetLanguage(_initialAppearance.Language);
 #if DEBUG
         LogLocalizationCatalog();
 #endif
@@ -96,7 +96,10 @@ public partial class App : Application
                     // also the layout source for the picker numbers and the identify overlay.
                     layoutProvider: monitorBackend,
                     autoDimSettingsStore: autoDimStore,
-                    autoDimAvailability: AutoDimAvailability.Available);
+                    autoDimAvailability: AutoDimAvailability.Available,
+                    appearanceSettings: _initialAppearance,
+                    appearanceStore: _appearanceSettingsStore,
+                    appearanceApplier: this);
                 // Auto-dim runtime: one pointer monitor instance serves both the policy's pointer
                 // reads and its (2 s cached, single-flight) layout reads, so the 250 ms poll never
                 // re-enumerates the desktop. The gateway is the policy's only write path and maps
@@ -109,16 +112,19 @@ public partial class App : Application
                     (id, value, ct) => viewModel.SubmitManualSettingAsync(id, SettingId.Vcp(0x10), value, ct),
                     (id, ct) => viewModel.CaptureVcpValueAsync(id, 0x10, ct));
                 viewModel.AttachAutoDimPolicy(new AutoDimPolicyService(gateway, pointerMonitor, pointerMonitor, autoDimStore));
-                desktop.MainWindow = _mainWindow = new MainWindow(viewModel, _appearanceMode, _accentColor, _language);
+                desktop.MainWindow = _mainWindow = new MainWindow(viewModel);
             }
             else
             {
                 var viewModel = new ControlViewModel(
                     new UnsupportedPlatformMonitorBackend(),
                     autoDimSettingsStore: new AutoDimSettingsStore(),
-                    autoDimAvailability: AutoDimAvailability.UnavailablePlatform);
+                    autoDimAvailability: AutoDimAvailability.UnavailablePlatform,
+                    appearanceSettings: _initialAppearance,
+                    appearanceStore: _appearanceSettingsStore,
+                    appearanceApplier: this);
                 _ = viewModel.LoadAutoDimAsync();
-                desktop.MainWindow = _mainWindow = new MainWindow(viewModel, _appearanceMode, _accentColor, _language);
+                desktop.MainWindow = _mainWindow = new MainWindow(viewModel);
             }
 
             InitializeTrayIcon();
@@ -128,64 +134,58 @@ public partial class App : Application
 
         try
         {
-            ApplyArcTheme(_appearanceMode, _accentColor);
+            ApplyArcTheme(_initialAppearance.Mode, _initialAppearance.Accent);
+            _appliedAppearance = (_initialAppearance.Mode, _initialAppearance.Accent);
         }
         catch (Exception exception)
         {
-            DiagnosticLog.Write("ERROR", "appearance.theme.apply.failed", $"mode={_appearanceMode}; error={exception}");
-            _appearanceMode = AppearanceMode.System;
+            _appliedAppearance = null;
+            // Log only: the stored settings stay authoritative (the picker and the file keep
+            // showing them), but _appliedAppearance stays null so re-picking the stored value
+            // retries the apply instead of hitting the view model's already-applied no-op.
+            DiagnosticLog.Write("ERROR", "appearance.theme.apply.failed",
+                $"mode={_initialAppearance.Mode}; accent={_initialAppearance.Accent}; error={exception}");
         }
     }
 
-    public static void SetAppearanceMode(AppearanceMode mode)
+    /// <summary>Applies a theme intent from the settings page; throws so the view model can refuse bad values.</summary>
+    public void ApplyAppearance(AppearanceMode mode, AccentColor accent)
     {
-        var app = _current;
-        if (app is null) return;
-        app.SetAppearance(mode, app._accentColor);
-    }
-
-    public static void SetAccentColor(AccentColor accentColor)
-    {
-        var app = _current;
-        if (app is null) return;
-        app.SetAppearance(app._appearanceMode, accentColor);
-    }
-
-    public static void SetLanguage(UiLanguage language)
-    {
-        var app = _current;
-        if (app is null || app._language == language) return;
-        app._language = language;
-        LocalizationService.SetLanguage(language);
-        app.SaveAppearanceSettings();
-        app._mainWindow?.UpdateLocalizedOptions(language);
-        app.UpdateTrayLanguage();
-    }
-
-    private void SetAppearance(AppearanceMode mode, AccentColor accentColor)
-    {
-        if (_appearanceMode == mode && _accentColor == accentColor) return;
         try
         {
-            ApplyArcTheme(mode, accentColor);
+            ApplyArcTheme(mode, accent);
+            _appliedAppearance = (mode, accent);
         }
-        catch (Exception exception)
+        catch
         {
-            DiagnosticLog.Write("ERROR", "appearance.theme.apply.failed", $"mode={mode}; accent={accentColor}; error={exception}");
-            return;
+            // The theme may be partially applied; invalidate the record so re-picking the
+            // stored value retries instead of no-oping against a stale applied pair.
+            _appliedAppearance = null;
+            throw;
         }
-
-        _appearanceMode = mode;
-        _accentColor = accentColor;
-        SaveAppearanceSettings();
     }
 
-    private void SaveAppearanceSettings()
+    public bool IsAppearanceApplied(AppearanceMode mode, AccentColor accent) =>
+        _appliedAppearance == (mode, accent);
+
+    /// <summary>
+    /// Switches the language pack and the tray texts for a settings-page language intent.
+    /// Contract: the pack switch is authoritative; tray texts are best-effort — if updating
+    /// them fails, the tray menu stays in the previous language until the next language
+    /// operation (or restart) re-runs this method. Accepted cosmetic divergence, logged.
+    /// </summary>
+    public void ApplyLanguage(UiLanguage language)
     {
-        try { _appearanceSettingsStore.Save(new AppearanceSettings(_appearanceMode, _accentColor, _language)); }
+        LocalizationService.SetLanguage(language);
+        // Tray texts are cosmetic next to the pack switch: a tray failure must never make a
+        // language intent look unapplied after the pack already changed.
+        try
+        {
+            UpdateTrayLanguage();
+        }
         catch (Exception exception)
         {
-            DiagnosticLog.Write("WARN", "appearance.settings.save.failed", $"error={exception.Message}");
+            DiagnosticLog.Write("WARN", "tray.language.update.failed", $"error={exception.Message}");
         }
     }
 

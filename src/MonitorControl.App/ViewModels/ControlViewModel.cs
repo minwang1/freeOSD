@@ -146,7 +146,10 @@ public sealed partial class ControlViewModel : ObservableObject
         IDisplayColorProfileService? displayColorProfileService = null,
         IMonitorLayoutProvider? layoutProvider = null,
         IAutoDimSettingsStore? autoDimSettingsStore = null,
-        AutoDimAvailability autoDimAvailability = AutoDimAvailability.RuntimeNotConnected)
+        AutoDimAvailability autoDimAvailability = AutoDimAvailability.RuntimeNotConnected,
+        AppearanceSettings? appearanceSettings = null,
+        IAppearanceSettingsStore? appearanceStore = null,
+        IAppearanceSettingsApplier? appearanceApplier = null)
     {
         _backend = backend ?? throw new ArgumentNullException(nameof(backend));
         _displaySettingsBackend = displaySettingsBackend;
@@ -161,8 +164,15 @@ public sealed partial class ControlViewModel : ObservableObject
         _automationRuleStore = automationRuleStore ?? new AutomationRuleStore();
         _autoDimSettingsStore = autoDimSettingsStore;
         _autoDimAvailability = autoDimAvailability;
+        _appearanceStore = appearanceStore;
+        _appearanceApplier = appearanceApplier;
+        _appearanceSettings = appearanceSettings
+            ?? new AppearanceSettings(AppearanceMode.System, AccentColor.SoftBlue, UiLanguage.Chinese);
+        _settingsLocalizationLanguage = _appearanceSettings.Language;
         _settings = CreateSettingCoordinator();
-        _ = LoadLoginStartupAsync();
+        BuildSettingsOptions();
+        RefreshSettingsPageState();
+        _loginStartupLoadTask = LoadLoginStartupAsync();
         // Auto-dim preferences are loaded by the policy itself when the composition root attaches
         // it (AttachAutoDimPolicy), or explicitly via LoadAutoDimAsync on policy-less platforms.
         // 订阅开关/配方事件：曲线页在还没有选中显示器时也可以操作开关，若等到第一次载入才订阅，
@@ -645,15 +655,12 @@ public sealed partial class ControlViewModel : ObservableObject
         }
     }
     public bool IsLoginStartupSupported => _loginStartupService?.IsSupported == true;
-    public bool LoginStartupEnabled
-    {
-        get => _loginStartupEnabled;
-        set
-        {
-            if (!SetField(ref _loginStartupEnabled, value) || _loginStartupService is null) return;
-            _ = UpdateLoginStartupAsync(value);
-        }
-    }
+
+    /// <summary>
+    /// Adopted login-startup state; the switch reads this one-way and toggles through
+    /// <see cref="ToggleLoginStartupCommand"/>, so a failed service call simply never adopts.
+    /// </summary>
+    public bool LoginStartupEnabled => _loginStartupEnabled;
     public string LoginStartupStatus { get => Localize(_loginStartupStatus); private set => SetField(ref _loginStartupStatus, value); }
 
     public MonitorProfile? SelectedProfile

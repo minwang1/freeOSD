@@ -701,10 +701,12 @@
                         <Grid ColumnDefinitions="*,280" RowDefinitions="Auto,Auto,Auto,Auto" ColumnSpacing="20" RowSpacing="7">
                             <TextBlock Text="{loc:Loc Settings.Appearance}" FontSize="{arc:ArcDesignTokenResource TypeLG}" FontWeight="SemiBold" />
                             <TextBlock Grid.Row="1" Text="{loc:Loc Settings.AppearanceDescription}" Foreground="{arc:ArcDesignTokenResource TextSecondary}" TextWrapping="Wrap" />
-                            <arc:Combobox x:Name="AppearancePicker" Grid.Column="1" Grid.RowSpan="2" Classes="field-picker" VerticalAlignment="Center" />
+                            <arc:Combobox x:Name="AppearancePicker" Grid.Column="1" Grid.RowSpan="2" Classes="field-picker" VerticalAlignment="Center"
+                                      ItemsSource="{Binding AppearanceOptions}" SelectedItem="{Binding SelectedAppearanceOption, Mode=TwoWay}" />
                             <TextBlock Grid.Row="2" Text="{loc:Loc Settings.Accent}" FontSize="{arc:ArcDesignTokenResource TypeLG}" FontWeight="SemiBold" Margin="0,10,0,0" />
                             <TextBlock Grid.Row="3" Text="{loc:Loc Settings.AccentDescription}" Foreground="{arc:ArcDesignTokenResource TextSecondary}" TextWrapping="Wrap" />
-                            <arc:Combobox x:Name="AccentPicker" Grid.Column="1" Grid.Row="2" Grid.RowSpan="2" Classes="field-picker" VerticalAlignment="Center" Margin="0,10,0,0">
+                            <arc:Combobox x:Name="AccentPicker" Grid.Column="1" Grid.Row="2" Grid.RowSpan="2" Classes="field-picker" VerticalAlignment="Center" Margin="0,10,0,0"
+                                          ItemsSource="{Binding AccentOptions}" SelectedItem="{Binding SelectedAccentOption, Mode=TwoWay}">
                                 <arc:Combobox.ItemTemplate>
                                     <DataTemplate x:DataType="vm:AccentColorOption">
                                         <StackPanel Orientation="Horizontal" Spacing="9" VerticalAlignment="Center">
@@ -720,13 +722,14 @@
                         <StackPanel Spacing="10">
                             <TextBlock Text="{loc:Loc Settings.Startup}" FontSize="{arc:ArcDesignTokenResource TypeLG}" FontWeight="SemiBold" />
                             <arc:Switch Content="{loc:Loc Settings.LoginStartup}"
-                                      IsChecked="{Binding LoginStartupEnabled, Mode=TwoWay}"
-                                      IsEnabled="{Binding IsLoginStartupSupported}" />
+                                      IsChecked="{Binding LoginStartupEnabled, Mode=OneWay}"
+                                      Command="{Binding ToggleLoginStartupCommand}"
+                                      IsEnabled="{Binding CanToggleLoginStartup}" />
                             <TextBlock Text="{Binding LoginStartupStatus}" Foreground="{arc:ArcDesignTokenResource TextSecondary}" TextWrapping="Wrap" />
                         </StackPanel>
                     </Border>
                     <!-- 全局自动变暗：外层两列（左侧标题 + 紧跟其右的问号图标、右侧开关）；
-                         完整功能说明只在悬停/聚焦图标时出现在悬浮窗里，卡片内不再常驻状态文字。 -->
+                         完整功能说明只在悬停/聚焦图标时出现在悬浮窗里；卡片内状态行仅在有状态时显示。 -->
                     <Border Background="{arc:ArcDesignTokenResource Surface}" BorderBrush="{arc:ArcDesignTokenResource BorderSubtle}" BorderThickness="1" CornerRadius="{arc:ArcDesignTokenResource RadiusPanel}" Padding="22">
                         <StackPanel Spacing="8">
                             <Grid ColumnDefinitions="*,Auto" ColumnSpacing="12">
@@ -750,13 +753,16 @@
                             </Grid>
                             <arc:Button Content="{loc:Loc 'Settings.AutoDimApply'}" Classes="field-action autodim-apply" HorizontalAlignment="Left"
                                         Command="{Binding ApplyAutoDimSettingsCommand}" IsEnabled="{Binding CanApplyAutoDimSettings}" Variant="Secondary" />
+                            <TextBlock Text="{Binding AutoDimStatus}" Foreground="{arc:ArcDesignTokenResource TextSecondary}"
+                                       TextWrapping="Wrap" IsVisible="{Binding HasAutoDimStatus}" />
                         </StackPanel>
                     </Border>
                     <Border Background="{arc:ArcDesignTokenResource Surface}" BorderBrush="{arc:ArcDesignTokenResource BorderSubtle}" BorderThickness="1" CornerRadius="{arc:ArcDesignTokenResource RadiusPanel}" Padding="22">
                         <Grid ColumnDefinitions="*,280" RowDefinitions="Auto,Auto" ColumnSpacing="20" RowSpacing="7">
                             <TextBlock Text="{loc:Loc Settings.Language}" FontSize="{arc:ArcDesignTokenResource TypeLG}" FontWeight="SemiBold" />
                             <TextBlock Grid.Row="1" Text="{loc:Loc Settings.LanguageDescription}" Foreground="{arc:ArcDesignTokenResource TextSecondary}" TextWrapping="Wrap" />
-                            <arc:Combobox x:Name="LanguagePicker" Grid.Column="1" Grid.RowSpan="2" Classes="field-picker" VerticalAlignment="Center" />
+                            <arc:Combobox x:Name="LanguagePicker" Grid.Column="1" Grid.RowSpan="2" Classes="field-picker" VerticalAlignment="Center"
+                                      ItemsSource="{Binding LanguageOptions}" SelectedItem="{Binding SelectedLanguageOption, Mode=TwoWay}" />
                         </Grid>
                     </Border>
                     <Border Background="{arc:ArcDesignTokenResource Surface}" BorderBrush="{arc:ArcDesignTokenResource BorderSubtle}" BorderThickness="1" CornerRadius="{arc:ArcDesignTokenResource RadiusPanel}" Padding="22">

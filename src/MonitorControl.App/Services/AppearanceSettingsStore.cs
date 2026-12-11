@@ -31,7 +31,17 @@ public enum UiLanguage
 
 public sealed record AppearanceSettings(AppearanceMode Mode, AccentColor Accent, UiLanguage Language = UiLanguage.Chinese);
 
-public sealed class AppearanceSettingsStore
+/// <summary>
+/// Persistence boundary for the appearance preferences. The view model owns the stored values;
+/// this store only reads/writes the JSON file (missing or malformed content degrades to defaults).
+/// </summary>
+public interface IAppearanceSettingsStore
+{
+    AppearanceSettings Load();
+    void Save(AppearanceSettings settings);
+}
+
+public sealed class AppearanceSettingsStore : IAppearanceSettingsStore
 {
     private readonly string _path;
 

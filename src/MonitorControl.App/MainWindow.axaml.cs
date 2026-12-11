@@ -36,30 +36,6 @@ public partial class MainWindow : Window
     // Temporary full-screen number windows; closed with the main window so a shutdown or a crash
     // path that ends the window never leaves an overlay behind.
     private readonly DisplayIdentifyOverlay _identifyOverlay = new();
-    // Built per call (not cached) because the labels must follow the current language; a static
-    // initializer would freeze them in whatever language was active when the type was first used.
-    private static AppearanceOption[] CreateAppearanceOptions() =>
-    [
-        new(AppearanceMode.System, LocalizationService.Translate("Appearance.System")),
-        new(AppearanceMode.Light, LocalizationService.Translate("Appearance.Light")),
-        new(AppearanceMode.Dark, LocalizationService.Translate("Appearance.Dark"))
-    ];
-
-    private static AccentColorOption[] CreateAccentOptions() =>
-    [
-        new(AccentColor.SoftBlue, LocalizationService.Translate("Accent.Blue"), new SolidColorBrush(Color.FromRgb(105, 151, 190))),
-        new(AccentColor.SoftGreen, LocalizationService.Translate("Accent.Green"), new SolidColorBrush(Color.FromRgb(105, 157, 130))),
-        new(AccentColor.SoftOrange, LocalizationService.Translate("Accent.Orange"), new SolidColorBrush(Color.FromRgb(204, 139, 94))),
-        new(AccentColor.Charcoal, LocalizationService.Translate("Accent.Charcoal"), new SolidColorBrush(Color.FromRgb(80, 88, 96)))
-    ];
-
-    private static readonly LanguageOption[] LanguageOptions = LanguageCatalog.All
-        .Select(pack => new LanguageOption(pack.Id, pack.DisplayName))
-        .ToArray();
-
-    private sealed record AppearanceOption(AppearanceMode Mode, string Label);
-    private sealed record LanguageOption(UiLanguage Language, string Label);
-
     public bool AllowClose { get; set; }
     public bool TrayAvailable { get; set; }
 
@@ -71,11 +47,7 @@ public partial class MainWindow : Window
         ConfigureArcPickerTextSelectors();
     }
 
-    public MainWindow(
-        ControlViewModel viewModel,
-        AppearanceMode appearanceMode = AppearanceMode.System,
-        AccentColor accentColor = AccentColor.SoftBlue,
-        UiLanguage language = UiLanguage.Chinese)
+    public MainWindow(ControlViewModel viewModel)
     {
         InitializeComponent();
         ConfigureCurveAutoSwitchDiagnostics();
@@ -96,8 +68,8 @@ public partial class MainWindow : Window
         _viewModel.ShowIdentifyOverlayAsync = ShowIdentifyOverlayAsync;
         _viewModel.CurveAutoSwitchRefreshRequested += OnCurveAutoSwitchRefreshRequested;
         _viewModel.PropertyChanged += OnViewModelPropertyChanged;
+        _viewModel.SettingsLanguageChanged += OnSettingsLanguageChanged;
         DataContext = _viewModel;
-        ConfigureAppearancePickers(appearanceMode, accentColor, language);
         if (this.FindControl<TextBlock>("VersionText") is { } versionText)
             versionText.Text = Assembly.GetEntryAssembly()?.GetName().Version?.ToString(3) ?? "1.0.0";
         Opened += RestoreWindowSettingsAsync;
@@ -159,99 +131,6 @@ public partial class MainWindow : Window
         }, DispatcherPriority.Loaded);
     }
 
-    private void ConfigureAppearancePickers(AppearanceMode appearanceMode, AccentColor accentColor, UiLanguage language)
-    {
-        if (this.FindControl<TKCode.Arc.Combobox>("AppearancePicker") is { } appearancePicker)
-        {
-            // 两个选择器都只创建一次选项集合：AccentColorOption 内含 IBrush，重复创建会导致
-            // SelectedItem 不在 ItemsSource 中（引用不相等），选中项无法高亮。
-            var appearanceOptions = CreateAppearanceOptions();
-            appearancePicker.ItemsSource = appearanceOptions;
-            appearancePicker.TextSelector = static item => (item as AppearanceOption)?.Label;
-            appearancePicker.SelectedItem = appearanceOptions.First(option => option.Mode == appearanceMode);
-            appearancePicker.SelectionChanged += (_, _) =>
-            {
-                if (appearancePicker.SelectedItem is AppearanceOption option)
-                    App.SetAppearanceMode(option.Mode);
-            };
-        }
-
-        if (this.FindControl<TKCode.Arc.Combobox>("AccentPicker") is { } accentPicker)
-        {
-            var accentOptions = CreateAccentOptions();
-            accentPicker.ItemsSource = accentOptions;
-            accentPicker.TextSelector = static item => (item as AccentColorOption)?.Label;
-            accentPicker.SelectedItem = accentOptions.First(option => option.Color == accentColor);
-            accentPicker.SelectionChanged += (_, _) =>
-            {
-                if (accentPicker.SelectedItem is AccentColorOption option)
-                    App.SetAccentColor(option.Color);
-            };
-        }
-
-        if (this.FindControl<TKCode.Arc.Combobox>("LanguagePicker") is { } languagePicker)
-        {
-            languagePicker.ItemsSource = LanguageOptions;
-            languagePicker.TextSelector = static item => (item as LanguageOption)?.Label;
-            languagePicker.SelectedItem = LanguageOptions.FirstOrDefault(option => option.Language == language) ?? LanguageOptions[0];
-            languagePicker.SelectionChanged += (_, _) =>
-            {
-                if (languagePicker.SelectedItem is LanguageOption option) App.SetLanguage(option.Language);
-            };
-        }
-    }
-
-    public void UpdateLocalizedOptions(UiLanguage language)
-    {
-        _viewModel?.NotifyLocalizationChanged();
-        if (_viewModel is not null)
-        {
-            foreach (var control in _viewModel.ContinuousControls.Concat(_viewModel.DiscreteControls))
-            {
-                control.NotifyLocalizationChanged();
-                foreach (var option in control.Options) option.NotifyLocalizationChanged();
-            }
-
-            // The curve page binds channel, chart and automatic-curve view models as list item data
-            // contexts, so the root notification above never reaches them.
-            foreach (var curve in _viewModel.Curves)
-            {
-                curve.NotifyLocalizationChanged();
-                curve.Chart.NotifyLocalizationChanged();
-            }
-
-            _viewModel.CurveAuto.NotifyLocalizationChanged();
-        }
-        if (this.FindControl<TKCode.Arc.Combobox>("InputSourcePicker") is { SelectedItem: VcpValueOption selectedInput } inputPicker)
-        {
-            inputPicker.SelectedItem = null;
-            inputPicker.SelectedItem = selectedInput;
-        }
-        static void ReplaceItems<T>(TKCode.Arc.Combobox picker, T[] items, Func<T, string> label, T selected)
-        {
-            picker.ItemsSource = items;
-            picker.TextSelector = item => item is T value ? label(value) : null;
-            picker.SelectedItem = selected;
-        }
-        if (this.FindControl<TKCode.Arc.Combobox>("AppearancePicker") is { SelectedItem: AppearanceOption selectedAppearance } appearancePicker)
-        {
-            var items = CreateAppearanceOptions();
-            ReplaceItems(appearancePicker, items, option => option.Label, items.First(option => option.Mode == selectedAppearance.Mode));
-        }
-        if (this.FindControl<TKCode.Arc.Combobox>("AccentPicker") is { SelectedItem: AccentColorOption selectedAccent } accentPicker)
-        {
-            var items = CreateAccentOptions();
-            ReplaceItems(accentPicker, items, option => option.Label, items.First(option => option.Color == selectedAccent.Color));
-        }
-        if (this.FindControl<TKCode.Arc.Combobox>("LanguagePicker") is { } languagePicker)
-        {
-            var items = LanguageOptions;
-            languagePicker.ItemsSource = items;
-            languagePicker.TextSelector = static item => (item as LanguageOption)?.Label;
-            languagePicker.SelectedItem = items.FirstOrDefault(option => option.Language == language) ?? items[0];
-        }
-    }
-
     private void ConfigureArcPickerTextSelectors()
     {
         if (this.FindControl<TKCode.Arc.Combobox>("MonitorPicker") is { } monitorPicker)
@@ -279,6 +158,13 @@ public partial class MainWindow : Window
             fallbackPicker.TextSelector = static item => (item as MonitorProfile)?.Name;
         if (this.FindControl<TKCode.Arc.Combobox>("ColorProfilePicker") is { } colorProfilePicker)
             colorProfilePicker.TextSelector = static item => (item as DisplayColorProfile)?.Name;
+        // Settings pickers are bound to the view model; only their label selectors live here.
+        if (this.FindControl<TKCode.Arc.Combobox>("AppearancePicker") is { } appearancePicker)
+            appearancePicker.TextSelector = static item => (item as AppearanceOption)?.Label;
+        if (this.FindControl<TKCode.Arc.Combobox>("AccentPicker") is { } accentPicker)
+            accentPicker.TextSelector = static item => (item as AccentColorOption)?.Label;
+        if (this.FindControl<TKCode.Arc.Combobox>("LanguagePicker") is { } languagePicker)
+            languagePicker.TextSelector = static item => (item as LanguageOption)?.Label;
 
         if (this.FindControl<TKCode.Arc.Slider>("RedRgbSlider") is { } redSlider)
             redSlider.ValueFormatter = static value => $"{value:0}%";
@@ -337,9 +223,41 @@ public partial class MainWindow : Window
 
     private void OnViewModelPropertyChanged(object? sender, PropertyChangedEventArgs change)
     {
+        if (change.PropertyName is nameof(ControlViewModel.SelectedAppearanceOption)
+            or nameof(ControlViewModel.SelectedAccentOption))
+        {
+            // Stored-but-unapplied (the startup or a previous intent theme apply failed):
+            // clear the picker selection so re-picking the stored item is a real selection
+            // change that reaches the intent setter's retry path — committing the already
+            // shown item may never re-fire the binding.
+            if (_viewModel is not null && !_viewModel.StoredAppearanceIsApplied)
+            {
+                if (change.PropertyName == nameof(ControlViewModel.SelectedAppearanceOption) &&
+                    this.FindControl<TKCode.Arc.Combobox>("AppearancePicker") is { } appearancePicker)
+                    appearancePicker.SelectedItem = null;
+                if (change.PropertyName == nameof(ControlViewModel.SelectedAccentOption) &&
+                    this.FindControl<TKCode.Arc.Combobox>("AccentPicker") is { } accentPicker)
+                    accentPicker.SelectedItem = null;
+            }
+            return;
+        }
+
         if (change.PropertyName != nameof(ControlViewModel.Numbering)) return;
         if (this.FindControl<TKCode.Arc.Combobox>("MonitorPicker") is { } monitorPicker)
             AttachMonitorPickerLabel(monitorPicker);
+    }
+
+    private void OnSettingsLanguageChanged(object? sender, EventArgs e)
+    {
+        // Raised only after a language intent fully applied (fan-out + refresh), never on the
+        // unconditional SelectedLanguageOption re-reads ordinary refreshes emit. The
+        // input-source labels are re-read through the selector on selection change, so a
+        // language switch must cycle the selection to repaint the shown label.
+        if (this.FindControl<TKCode.Arc.Combobox>("InputSourcePicker") is { SelectedItem: VcpValueOption selectedInput } inputPicker)
+        {
+            inputPicker.SelectedItem = null;
+            inputPicker.SelectedItem = selectedInput;
+        }
     }
 
     /// <summary>
