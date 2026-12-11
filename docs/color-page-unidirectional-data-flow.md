@@ -46,7 +46,8 @@
 1. **特征测试先行**（提交 `test(color): characterize...`）：先加行为中立 seam（`ColorLoadForTests`/`ColorInspectionForTests` 任务句柄、`InspectColorProfileForTests` 替代静态检查器、`RgbPreviewDelayForTests`），再以完整假 `IDisplayColorProfileService`（含按显示器门闩）钉住 13 例当前行为，其中两例显式标注 QUIRK（检查采纳调度预览、切屏草稿留存）供第 3 步翻转；
 2. **结构重构**（提交 `refactor(color): ...`）：新 partial 归位状态、单一重建入口、意图/核心 setter、代次守卫、切屏重置、流程逐个改写（预览逻辑逐字保留为唯一已守卫流程的参照）、XAML 派生门控；
 3. **回归测试**（提交 `test(color): regression...`）：翻转两处 QUIRK 期望，新增 9 例锁死事故形态（过期加载丢弃、A→B→A 收敛、脏草稿保护、切屏同步重置、写回抑制、删除门控通知、语言扇出按名重通知、弹窗期切屏中止、Refresh 不覆盖状态文本）。全套 253/253；
-4. **复审补强**（提交 `fix(color): address review findings...`）：9 条复审发现（6 important + 1 pre-existing + 2 nit）全部处理，新增 6 例回归（提交中途切屏、提交期间拖动保脏、null 写回忽略、加载期用户选择保留、同名换屏重置、预设预览按需调度），全套 259/259。
+4. **复审补强**（提交 `fix(color): address review findings...`）：9 条复审发现（6 important + 1 pre-existing + 2 nit）全部处理，新增 6 例回归（提交中途切屏、提交期间拖动保脏、null 写回忽略、加载期用户选择保留、同名换屏重置、预设预览按需调度），全套 259/259；
+5. **第二轮复审补强**：状态文案与快照同在发布点落地（不再提前于管线阶段）；选择意图仅接受当前可见集合内的项（跨重建写回在集合外，epoch 守卫看不见时靠此拦截，含重置后空列表情形），意图对在刷新门下成对读写防撕裂；过期检查完成时恢复默认检查状态（不再永久停在「正在检查…」）；旧显示器预览恢复失败的文案按当前显示器守卫；Apply 成功且草稿回到快照时取消待定防抖预览。新增 5 例回归，全套 264/264。取舍：选择 setter 仍忽略 null——真实「清除选择」手势与延迟 null 写回不可区分，上一轮的事故形态（写回清空恢复的选择）优先，内部清空走核心 setter。
 
 测试基建要点（供后续页面复用）：构造器/选择 fire-and-forget 流程用内部任务句柄 seam 等待，不轮询状态文本；静态纯函数（`IccProfileInspector.Inspect`）给 VM 层 `Func` 缝供测试造数，真实 ICC 文件夹具太重不入无硬件测试；预览防抖用可调延迟缝保持确定性（测试置 150ms 而非 0：0 会让防抖在两次 setter 间隙真跑）；假路径在 Linux 上必须用正斜杠（`Path.GetFileName` 不认反斜杠，删除门控测试踩过）；对话框 delegate 直接赋假实现（含可控门闩 TCS）。
 
