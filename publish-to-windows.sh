@@ -29,6 +29,10 @@ fi
 export AVALONIA_TELEMETRY_OPTOUT=1
 mkdir -p "$WIN_OUT"
 
+# A plain (host-RID) restore leaves no win-x64 target in project.assets.json, which the
+# --no-restore build below rejects with NETSDK1047. Restore for win-x64 explicitly first.
+dotnet restore src/MonitorControl.App/MonitorControl.App.csproj -r win-x64
+
 # Force a non-incremental Release build first: an incremental Avalonia XAML compile once
 # produced a dll without precompiled XAML resources (app-start XamlLoadException), and
 # plain incremental publish kept copying that stale dll.
