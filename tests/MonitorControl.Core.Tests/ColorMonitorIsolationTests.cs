@@ -547,6 +547,34 @@ internal static class ColorMonitorIsolationTests
         Check.False(WindowsDisplayColorProfileService.TrySetGammaRamp("nonexistent-display-xyz", new ushort[768]));
     }
 
+    public static void CopyProfileToLocalFolderCopiesAndRefusesConflicts()
+    {
+        var directory = TempDirectory();
+        try
+        {
+            var source = Path.Combine(directory, "external.icc");
+            File.WriteAllBytes(source, [1, 2, 3]);
+            var localDir = Path.Combine(directory, "GeneratedProfiles", "hash");
+            Directory.CreateDirectory(localDir);
+
+            var copied = WindowsDisplayColorProfileService.CopyProfileToLocalFolder(source, localDir);
+            Check.Equal(Path.Combine(localDir, "external.icc"), copied);
+            Check.True(File.Exists(copied));
+
+            // Same content again: idempotent reuse.
+            Check.Equal(copied, WindowsDisplayColorProfileService.CopyProfileToLocalFolder(source, localDir));
+
+            // Different content under the same name: refused, original copy untouched.
+            var conflicting = Path.Combine(directory, "other");
+            Directory.CreateDirectory(conflicting);
+            var conflictSource = Path.Combine(conflicting, "external.icc");
+            File.WriteAllBytes(conflictSource, [9, 9, 9]);
+            Check.Throws<IOException>(() => WindowsDisplayColorProfileService.CopyProfileToLocalFolder(conflictSource, localDir));
+            Check.Equal((byte)1, File.ReadAllBytes(copied)[0]);
+        }
+        finally { Directory.Delete(directory, recursive: true); }
+    }
+
     public static void DisplayColorTargetFromDescriptor()
     {
         var monitor = new MonitorDescriptor(MonitorA, "DELL U2415", ConnectionDescription: @"\\.\DISPLAY1");

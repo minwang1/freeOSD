@@ -217,6 +217,7 @@ internal static class Program
             (nameof(ColorMonitorIsolationTests.VcgtRampParsingMatchesWriterOutput), Sync(ColorMonitorIsolationTests.VcgtRampParsingMatchesWriterOutput)),
             (nameof(ColorMonitorIsolationTests.WriterStripsLutTagsAndInjectsMissingTrcs), Sync(ColorMonitorIsolationTests.WriterStripsLutTagsAndInjectsMissingTrcs)),
             (nameof(ColorMonitorIsolationTests.SelfLoadGammaRampFailsSoftForUnknownDisplay), Sync(ColorMonitorIsolationTests.SelfLoadGammaRampFailsSoftForUnknownDisplay)),
+            (nameof(ColorMonitorIsolationTests.CopyProfileToLocalFolderCopiesAndRefusesConflicts), Sync(ColorMonitorIsolationTests.CopyProfileToLocalFolderCopiesAndRefusesConflicts)),
             (nameof(ControlViewModelColorPageTests.InspectionOriginMismatchDoesNotAdoptGains), ControlViewModelColorPageTests.InspectionOriginMismatchDoesNotAdoptGains),
             (nameof(ControlViewModelColorPageTests.InspectionNoOriginGainsNotAdopted), ControlViewModelColorPageTests.InspectionNoOriginGainsNotAdopted),
             (nameof(ControlViewModelColorPageTests.InspectionMatchingOriginAdoptsGains), ControlViewModelColorPageTests.InspectionMatchingOriginAdoptsGains),

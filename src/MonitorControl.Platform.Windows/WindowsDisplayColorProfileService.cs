@@ -46,42 +46,29 @@ public sealed class WindowsDisplayColorProfileService : IDisplayColorProfileServ
             var target = ResolveTarget(displayTarget);
             var scope = Native.ColorProfileGetDisplayUserScope(target.AdapterId, target.SourceId, out var currentScope);
             EnsureHResult(scope, "Could not determine the active color-profile scope");
-            var listResult = Native.ColorProfileGetDisplayList(currentScope, target.AdapterId, target.SourceId, out var profileNames, out var count);
-            EnsureHResult(listResult, "Could not enumerate display color profiles");
+            var active = GetActivePath(target, currentScope);
+            // Folder-only listing: the dropdown shows exactly this monitor's own folder
+            // (GeneratedProfiles/{identityHash16}). WCS association enumeration is not used
+            // as a listing source anymore — on some displays it stays empty no matter what
+            // was associated (observed: secondary-source Dell panel), while the local
+            // copies are always there. External imports are copied into the folder first
+            // (see ImportProfileAsync), so imported profiles appear here too. The active
+            // profile is marked by readback; stock system profiles outside the folder are
+            // not listed (import them to bring them into the folder).
+            var identityHash16 = MonitorColorIdentity.Hash16(displayTarget.Id);
+            var localDirectory = GetLocalGeneratedDirectory(displayTarget.Id);
+            List<DisplayColorProfile> profiles;
             try
             {
-                var active = GetActivePath(target, currentScope);
-                var profiles = new List<DisplayColorProfile>();
-                for (var index = 0; index < count; index++)
-                {
-                    var namePointer = Marshal.ReadIntPtr(profileNames, index * IntPtr.Size);
-                    var path = Marshal.PtrToStringUni(namePointer);
-                    if (string.IsNullOrWhiteSpace(path)) continue;
-                    path = NormalizeInstalledProfilePath(path);
-                    profiles.Add(new DisplayColorProfile(Path.GetFileNameWithoutExtension(path), path, PathsEqual(path, active)));
-                }
-                if (!profiles.Any(profile => profile.IsDefault) && !string.IsNullOrWhiteSpace(active))
-                    profiles.Insert(0, new DisplayColorProfile(Path.GetFileNameWithoutExtension(active), active, true));
-                // Some displays never list associations in WCS (observed: secondary-source
-                // Dell panel — AddDisplayAssociation succeeds but enumeration stays empty).
-                // Merge this monitor's locally saved generated files so previously saved
-                // profiles remain visible/selectable regardless of WCS listing behavior.
-                try
-                {
-                    var identityHash16 = MonitorColorIdentity.Hash16(displayTarget.Id);
-                    var localDirectory = Path.Combine(
-                        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-                        "MonitorControl", "GeneratedProfiles", identityHash16);
-                    profiles = MergeLocalGeneratedProfiles(profiles, active, localDirectory, GetColorDirectory(), identityHash16);
-                }
-                catch (Exception ex)
-                {
-                    Trace.TraceWarning($"display.icc.profiles.local-merge-failed display={displayTarget.DisplayName} error={ex.Message}");
-                }
-                Trace.TraceInformation($"display.icc.profiles.enumerated display={displayTarget.DisplayName} scope={currentScope} count={profiles.Count} active={active ?? "<none>"} paths={string.Join("|", profiles.Select(profile => profile.Path))}");
-                return profiles.OrderByDescending(profile => profile.IsDefault).ThenBy(profile => profile.Name, StringComparer.CurrentCultureIgnoreCase).ToArray();
+                profiles = MergeLocalGeneratedProfiles(new List<DisplayColorProfile>(), active, localDirectory, null, identityHash16);
             }
-            finally { if (profileNames != IntPtr.Zero) Native.LocalFree(profileNames); }
+            catch (Exception ex)
+            {
+                Trace.TraceWarning($"display.icc.profiles.local-merge-failed display={displayTarget.DisplayName} error={ex.Message}");
+                profiles = new List<DisplayColorProfile>();
+            }
+            Trace.TraceInformation($"display.icc.profiles.enumerated display={displayTarget.DisplayName} scope={currentScope} count={profiles.Count} active={active ?? "<none>"} paths={string.Join("|", profiles.Select(profile => profile.Path))}");
+            return profiles.OrderByDescending(profile => profile.IsDefault).ThenBy(profile => profile.Name, StringComparer.CurrentCultureIgnoreCase).ToArray();
         }, cancellationToken);
 
     public Task<string?> GetActiveProfilePathAsync(DisplayColorTarget displayTarget, CancellationToken cancellationToken = default) =>
@@ -158,19 +145,18 @@ public sealed class WindowsDisplayColorProfileService : IDisplayColorProfileServ
         var target = ResolveTarget(displayTarget);
         var result = Native.ColorProfileGetDisplayUserScope(target.AdapterId, target.SourceId, out var scope);
         EnsureHResult(result, "Could not determine the active color-profile scope");
-        var profiles = await GetProfilesAsync(displayTarget, cancellationToken).ConfigureAwait(false);
-        Trace.TraceInformation($"display.icc.import.association.started display={displayTarget.DisplayName} scope={scope} adapter={target.AdapterId.HighPart:X8}:{target.AdapterId.LowPart:X8} source={target.SourceId} profile={installedPath} existing={string.Join("|", profiles.Select(profile => profile.Path))}");
-        if (!profiles.Any(profile => PathsEqual(profile.Path, installedPath)))
-        {
-            result = Native.ColorProfileAddDisplayAssociation(scope, installedPath, target.AdapterId, target.SourceId, false, false);
-            Trace.TraceInformation($"display.icc.import.association.returned display={displayTarget.DisplayName} hresult=0x{result:X8} profile={installedPath}");
-            EnsureHResult(result, "Windows installed the profile but could not associate it with this display");
-        }
-        var associatedProfiles = await GetProfilesAsync(displayTarget, cancellationToken).ConfigureAwait(false);
-        Trace.TraceInformation($"display.icc.import.association.verified display={displayTarget.DisplayName} scope={scope} profile={installedPath} found={associatedProfiles.Any(profile => PathsEqual(profile.Path, installedPath))} paths={string.Join("|", associatedProfiles.Select(profile => profile.Path))}");
-        if (!associatedProfiles.Any(profile => PathsEqual(profile.Path, installedPath)))
-            throw new InvalidOperationException($"Windows returned success, but the profile is still not listed for display '{displayTarget.DisplayName}'. Installed path: '{installedPath}'.");
-        return installedPath;
+
+        // Folder-first import: copy the installed file into this monitor's own folder — the
+        // listing source — so the profile is visible/selectable here regardless of whether
+        // Windows association listing ever shows it on this display.
+        var localCopyPath = CopyProfileToLocalFolder(installedPath, GetLocalGeneratedDirectory(displayTarget.Id));
+        Trace.TraceInformation($"display.icc.import.local-copy display={displayTarget.DisplayName} scope={scope} installed={installedPath} local={localCopyPath}");
+
+        Trace.TraceInformation($"display.icc.import.association.started display={displayTarget.DisplayName} scope={scope} adapter={target.AdapterId.HighPart:X8}:{target.AdapterId.LowPart:X8} source={target.SourceId} profile={installedPath}");
+        result = Native.ColorProfileAddDisplayAssociation(scope, installedPath, target.AdapterId, target.SourceId, false, false);
+        Trace.TraceInformation($"display.icc.import.association.returned display={displayTarget.DisplayName} hresult=0x{result:X8} profile={installedPath}");
+        EnsureHResult(result, "Windows installed the profile but could not associate it with this display");
+        return localCopyPath;
     }
 
     public async Task<string> GetDefaultRgbProfileFileNameAsync(DisplayColorTarget displayTarget, RgbGainAdjustment gains, CancellationToken cancellationToken = default)
@@ -464,6 +450,9 @@ public sealed class WindowsDisplayColorProfileService : IDisplayColorProfileServ
             // stays unusable here even if Windows lists it for this display. Checked before
             // any backup is written, so a refused apply leaves no side effects.
             EnsureGeneratedProfileOrigin(profilePath, displayTarget);
+            // The dropdown now lists local-folder copies; Windows default association works
+            // on the installed copy in the COLOR directory, so resolve (and install if needed).
+            var installedPath = ResolveInstalledPathForApply(profilePath, displayTarget);
 
             var previousActivePath = GetActivePath(target, scope)
                 ?? throw new InvalidOperationException("Windows did not return the current display profile; refusing to apply without a recoverable previous profile.");
@@ -483,17 +472,17 @@ public sealed class WindowsDisplayColorProfileService : IDisplayColorProfileServ
             var defaultChangeAttempted = false;
             try
             {
-                Trace.TraceInformation($"display.icc.apply.default.started display={displayTarget.DisplayName} scope={scope} profile={profilePath} previous={previousActivePath}");
+                Trace.TraceInformation($"display.icc.apply.default.started display={displayTarget.DisplayName} scope={scope} profile={installedPath} previous={previousActivePath}");
                 defaultChangeAttempted = true;
-                result = Native.ColorProfileSetDisplayDefaultAssociation(scope, profilePath, ProfileTypeIcc, ProfileSubtypeStandardDisplayColorMode, target.AdapterId, target.SourceId);
-                Trace.TraceInformation($"display.icc.apply.default.returned display={displayTarget.DisplayName} hresult=0x{result:X8} profile={profilePath}");
+                result = Native.ColorProfileSetDisplayDefaultAssociation(scope, installedPath, ProfileTypeIcc, ProfileSubtypeStandardDisplayColorMode, target.AdapterId, target.SourceId);
+                Trace.TraceInformation($"display.icc.apply.default.returned display={displayTarget.DisplayName} hresult=0x{result:X8} profile={installedPath}");
                 EnsureHResult(result, "Windows could not set the selected display profile as the default");
                 var actual = GetActivePath(target, scope);
                 var rampAfter = TryReadCurrentGammaRamp(displayTarget.DisplayName);
-                var expectedRamp = TryReadVcgtRamp(profilePath);
+                var expectedRamp = TryReadVcgtRamp(installedPath);
                 TraceRampVerification("display.icc.apply", displayTarget.DisplayName, rampBefore, rampAfter, expectedRamp);
-                if (!PathsEqual(actual, profilePath))
-                    throw new InvalidOperationException($"Windows returned a different active profile after applying. Expected '{profilePath}', actual '{actual}'.");
+                if (!PathsEqual(actual, installedPath))
+                    throw new InvalidOperationException($"Windows returned a different active profile after applying. Expected '{installedPath}', actual '{actual}'.");
                 EnsureVcgtLoaded("display.icc.apply", displayTarget.DisplayName, rampAfter, expectedRamp);
                 Trace.TraceInformation($"display.icc.apply.completed display={displayTarget.DisplayName} active={actual}");
             }
@@ -531,13 +520,28 @@ public sealed class WindowsDisplayColorProfileService : IDisplayColorProfileServ
         await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            var fullPath = Path.GetFullPath(profilePath);
+            // The dropdown now lists local-folder copies; resolve the installed counterpart
+            // (same filename in the COLOR directory) and operate on that.
+            var requestedPath = Path.GetFullPath(profilePath);
             var colorDirectory = Path.GetFullPath(GetColorDirectory());
+            var localDirectory = GetLocalGeneratedDirectory(displayTarget.Id);
+            var isLocalCopy = requestedPath.StartsWith(localDirectory + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase) ||
+                              requestedPath.StartsWith(localDirectory + Path.AltDirectorySeparatorChar, StringComparison.OrdinalIgnoreCase);
+            var fullPath = isLocalCopy ? Path.Combine(colorDirectory, Path.GetFileName(requestedPath)) : requestedPath;
+            var localCopyPath = isLocalCopy ? requestedPath : Path.Combine(localDirectory, Path.GetFileName(requestedPath));
             if (!PathsEqual(Path.GetDirectoryName(fullPath), colorDirectory) ||
                 !(Path.GetFileName(fullPath).StartsWith(GeneratedRgbProfileFileName.Prefix, StringComparison.OrdinalIgnoreCase) ||
                   GeneratedRgbProfileFileName.IsGeneratedFor(fullPath, MonitorColorIdentity.Hash16(displayTarget.Id))) ||
-                !File.Exists(fullPath))
+                (!File.Exists(fullPath) && !File.Exists(localCopyPath)))
                 throw new InvalidOperationException("Only an installed Monitor Control RGB profile can be deleted here.");
+            if (!File.Exists(fullPath))
+            {
+                // Installed copy already gone (e.g. an earlier partial delete uninstalled it);
+                // the local copy is all that remains to clean up.
+                File.Delete(localCopyPath);
+                Trace.TraceInformation($"display.icc.rgb.profile.deleted-local-only display={displayTarget.DisplayName} profile={localCopyPath}");
+                return;
+            }
 
             var inspection = IccProfileInspector.Inspect(fullPath);
             // Provenance gate (see ValidateDeletableGeneratedProfile): own-origin v2 files
@@ -606,8 +610,7 @@ public sealed class WindowsDisplayColorProfileService : IDisplayColorProfileServ
             }
             if (File.Exists(fullPath)) throw new IOException("Windows reported the profile removed, but its file remains.");
 
-            var localCopy = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "MonitorControl", "GeneratedProfiles", MonitorColorIdentity.Hash16(displayTarget.Id), Path.GetFileName(fullPath));
-            if (File.Exists(localCopy)) File.Delete(localCopy);
+            if (File.Exists(localCopyPath)) File.Delete(localCopyPath);
             Trace.TraceInformation($"display.icc.rgb.profile.deleted display={displayTarget.DisplayName} profile={fullPath} red={gains?.RedPercent.ToString() ?? "legacy"} green={gains?.GreenPercent.ToString() ?? "legacy"} blue={gains?.BluePercent.ToString() ?? "legacy"}");
         }
         finally { _gate.Release(); }
@@ -1013,7 +1016,7 @@ public sealed class WindowsDisplayColorProfileService : IDisplayColorProfileServ
         List<DisplayColorProfile> wcsProfiles,
         string? activePath,
         string localGeneratedDirectory,
-        string colorDirectory,
+        string? colorDirectory,
         string identityHash16)
     {
         var merged = new List<DisplayColorProfile>(wcsProfiles);
@@ -1063,8 +1066,66 @@ public sealed class WindowsDisplayColorProfileService : IDisplayColorProfileServ
         // there and must never surface as a selectable profile — the segment filter on the
         // color directory applies to both sources for a single uniform rule.
         ConsiderDirectory(localGeneratedDirectory, requireOwnSegment: true);
-        ConsiderDirectory(colorDirectory, requireOwnSegment: true);
+        if (colorDirectory is not null) ConsiderDirectory(colorDirectory, requireOwnSegment: true);
         return merged;
+    }
+
+    /// <summary>The per-monitor local folder holding this display's saved profiles.</summary>
+    private static string GetLocalGeneratedDirectory(MonitorId monitorId) => Path.Combine(
+        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+        "MonitorControl", "GeneratedProfiles", MonitorColorIdentity.Hash16(monitorId));
+
+    /// <summary>
+    /// Copies an external profile into the monitor's own folder (the listing source) and
+    /// returns the local path. Same-name collisions with different content are refused
+    /// instead of silently overwriting the saved copy; identical content reuses the copy.
+    /// </summary>
+    internal static string CopyProfileToLocalFolder(string sourcePath, string localDirectory)
+    {
+        Directory.CreateDirectory(localDirectory);
+        var destinationPath = Path.Combine(localDirectory, Path.GetFileName(sourcePath));
+        if (File.Exists(destinationPath) && !PathsEqual(Path.GetFullPath(sourcePath), Path.GetFullPath(destinationPath)))
+        {
+            var sourceHash = SHA256.HashData(File.ReadAllBytes(sourcePath));
+            var destinationHash = SHA256.HashData(File.ReadAllBytes(destinationPath));
+            if (!CryptographicOperations.FixedTimeEquals(sourceHash, destinationHash))
+                throw new IOException($"A different color profile already uses the file name '{Path.GetFileName(sourcePath)}' in this display's folder. Rename the imported file first.");
+            return destinationPath;
+        }
+        if (!PathsEqual(Path.GetFullPath(sourcePath), Path.GetFullPath(destinationPath)))
+            File.Copy(sourcePath, destinationPath, overwrite: false);
+        return destinationPath;
+    }
+
+    /// <summary>
+    /// Resolves a local-folder copy to its installed COLOR-directory counterpart for
+    /// set-default calls, installing it first when missing or when content differs.
+    /// Non-local paths (already installed) pass through unchanged.
+    /// </summary>
+    private static string ResolveInstalledPathForApply(string profilePath, DisplayColorTarget displayTarget)
+    {
+        var fullPath = Path.GetFullPath(profilePath);
+        var localDirectory = GetLocalGeneratedDirectory(displayTarget.Id);
+        var separator = Path.DirectorySeparatorChar;
+        var altSeparator = Path.AltDirectorySeparatorChar;
+        if (!fullPath.StartsWith(localDirectory + separator, StringComparison.OrdinalIgnoreCase) &&
+            !fullPath.StartsWith(localDirectory + altSeparator, StringComparison.OrdinalIgnoreCase))
+            return fullPath;
+
+        var installedPath = Path.Combine(GetColorDirectory(), Path.GetFileName(fullPath));
+        if (File.Exists(installedPath))
+        {
+            var localHash = SHA256.HashData(File.ReadAllBytes(fullPath));
+            var installedHash = SHA256.HashData(File.ReadAllBytes(installedPath));
+            if (CryptographicOperations.FixedTimeEquals(localHash, installedHash)) return installedPath;
+        }
+        if (!Native.InstallColorProfile(IntPtr.Zero, fullPath))
+        {
+            var error = Marshal.GetLastWin32Error();
+            if (error == 5) throw new UnauthorizedAccessException("Installing the profile requires administrator permission. Run Monitor Control as administrator, then retry.");
+            throw new InvalidOperationException($"Windows could not install the profile (Win32 error {error}).");
+        }
+        return installedPath;
     }
 
     private static IReadOnlyList<string> GetAssociatedProfilePaths(TargetDisplay target, int scope)
