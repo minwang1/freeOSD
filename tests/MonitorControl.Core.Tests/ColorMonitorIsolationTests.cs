@@ -130,7 +130,8 @@ internal static class ColorMonitorIsolationTests
         var gains = new RgbGainAdjustment(80, 90, 110);
 
         var defaultName = GeneratedRgbProfileFileName.DefaultName(hashA, "0123456789ABCDEFextra", gains);
-        Check.Equal($"MonitorControl-RGB-{hashA}-0123456789abcdef-80-90-110.icm", defaultName);
+        Check.Equal($"{hashA}-0123456789abcdef-80-90-110.icm", defaultName);
+        Check.False(defaultName.StartsWith("MonitorControl-", StringComparison.Ordinal));
         Check.True(GeneratedRgbProfileFileName.IsGeneratedFor(defaultName, hashA));
         Check.False(GeneratedRgbProfileFileName.IsGeneratedFor(defaultName, hashB));
 
@@ -393,6 +394,47 @@ internal static class ColorMonitorIsolationTests
         Check.Equal("active.icc", WindowsDisplayColorProfileService.SelectRgbBaseProfile(null, "active.icc", "srgb.icc"));
         Check.Equal("srgb.icc", WindowsDisplayColorProfileService.SelectRgbBaseProfile(null, null, "srgb.icc"));
         Check.Throws<InvalidOperationException>(() => WindowsDisplayColorProfileService.SelectRgbBaseProfile(null, null, null));
+    }
+
+    public static void SyntheticBaseIsAcceptedByWriter()
+    {
+        var directory = TempDirectory();
+        try
+        {
+            var syntheticPath = SyntheticSrgbProfile.WriteTo(Path.Combine(directory, "system-srgb-base.icc"));
+            var inspection = IccProfileInspector.Inspect(syntheticPath);
+            Check.True(IccRgbGainProfileWriter.CanAcceptBase(inspection), "synthetic base must pass writer preconditions");
+
+            var generatedPath = Path.Combine(directory, "generated.icc");
+            IccRgbGainProfileWriter.Create(syntheticPath, generatedPath, new RgbGainAdjustment(80, 90, 110), MonitorA);
+            var generated = IccProfileInspector.Inspect(generatedPath);
+            Check.Equal(new RgbGainAdjustment(80, 90, 110), generated.RgbGainAdjustment);
+            Check.Equal(MonitorColorIdentity.Hash16(MonitorA), generated.RgbGainOriginIdentityHash);
+        }
+        finally { Directory.Delete(directory, recursive: true); }
+    }
+
+    public static void CanAcceptBaseRejectsUnusableProfiles()
+    {
+        var directory = TempDirectory();
+        try
+        {
+            var source = WriteMinimalIcc(directory, "base.icc");
+            var withMhc2 = Path.Combine(directory, "mhc2.icc");
+            IccRgbGainProfileWriter.Create(source, withMhc2, new RgbGainAdjustment(100, 100, 100), MonitorA);
+            // Minimal fixture has no MHC2 tag; fabricate the rejection via a synthesized
+            // inspection record instead of a file: formula VCGT and MHC2-tagged profiles.
+            var formula = new IccProfileInspection(
+                source, 256, "Monitor (mntr)", "RGB", "XYZ", "", "", [],
+                new IccVcgtSummary("Formula", 3, 0, 0, true, null), null, null);
+            Check.False(IccRgbGainProfileWriter.CanAcceptBase(formula));
+            var mhc2 = new IccProfileInspection(
+                source, 256, "Monitor (mntr)", "RGB", "XYZ", "", "",
+                [new IccProfileTag("MHC2", 132, 36)], null, null, null);
+            Check.False(IccRgbGainProfileWriter.CanAcceptBase(mhc2));
+            Check.True(IccRgbGainProfileWriter.CanAcceptBase(IccProfileInspector.Inspect(source)));
+        }
+        finally { Directory.Delete(directory, recursive: true); }
     }
 
     public static void DisplayColorTargetFromDescriptor()

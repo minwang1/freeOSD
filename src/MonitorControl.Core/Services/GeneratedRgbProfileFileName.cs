@@ -4,11 +4,12 @@ namespace MonitorControl.Core.Services;
 
 /// <summary>
 /// Naming scheme for freeOSD-generated RGB profiles. Every generated filename carries the
-/// owning monitor's <see cref="MonitorColorIdentity.Hash16"/> segment right after the
-/// <c>MonitorControl-RGB-</c> prefix, so files for different monitors can never collide in
-/// the shared Windows COLOR directory (and a file's owner is visible from its name alone).
-/// Normalization is idempotent: the name shown in the save prompt normalizes to the same
-/// string again at install time.
+/// owning monitor's <see cref="MonitorColorIdentity.Hash16"/> segment, so files for different
+/// monitors can never collide in the shared Windows COLOR directory (and a file's owner is
+/// visible from its name alone). Default names START with the identity segment (no product
+/// prefix — the save dialog's default name belongs to the monitor, not the app brand);
+/// legacy prefixed names are still recognized when reading. Normalization is idempotent:
+/// the name shown in the save prompt normalizes to the same string again at install time.
 /// </summary>
 public static class GeneratedRgbProfileFileName
 {
@@ -21,7 +22,7 @@ public static class GeneratedRgbProfileFileName
         gains.Validate();
         if (string.IsNullOrWhiteSpace(baseContentHash16) || baseContentHash16.Length < 16)
             throw new ArgumentException("The base profile content hash must have at least 16 characters.", nameof(baseContentHash16));
-        return $"{Prefix}{identityHash16.ToLowerInvariant()}-{baseContentHash16[..16].ToLowerInvariant()}-{gains.RedPercent}-{gains.GreenPercent}-{gains.BluePercent}.icm";
+        return $"{identityHash16.ToLowerInvariant()}-{baseContentHash16[..16].ToLowerInvariant()}-{gains.RedPercent}-{gains.GreenPercent}-{gains.BluePercent}.icm";
     }
 
     /// <summary>
@@ -78,7 +79,8 @@ public static class GeneratedRgbProfileFileName
     public static bool IsGeneratedFor(string fileName, string identityHash16)
     {
         var name = Path.GetFileName(fileName);
-        return name.StartsWith(Prefix + identityHash16 + "-", StringComparison.OrdinalIgnoreCase)
+        return name.StartsWith(identityHash16 + "-", StringComparison.OrdinalIgnoreCase)
+            || name.StartsWith(Prefix + identityHash16 + "-", StringComparison.OrdinalIgnoreCase)
             || name.Contains("-" + identityHash16 + "-", StringComparison.OrdinalIgnoreCase)
             || name.Contains("-" + identityHash16 + ".", StringComparison.OrdinalIgnoreCase);
     }

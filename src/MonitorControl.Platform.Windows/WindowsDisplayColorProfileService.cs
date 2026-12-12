@@ -169,7 +169,7 @@ public sealed class WindowsDisplayColorProfileService : IDisplayColorProfileServ
             var sourcePath = SelectRgbBaseProfile(
                 backupOriginalPath,
                 activePath,
-                backupOriginalPath is null && activePath is null ? GetSystemSrgbFallbackPath() : null);
+                backupOriginalPath is null && activePath is null ? ResolveFallbackBaseProfilePath(displayTarget) : null);
             if (!File.Exists(sourcePath)) throw new FileNotFoundException("The original ICC profile used as the RGB-adjustment base is unavailable.", sourcePath);
             // The base must not be another monitor's generated file: deriving from it would
             // compound its baked-in gains into this monitor's new profile under our own stamp.
@@ -297,7 +297,7 @@ public sealed class WindowsDisplayColorProfileService : IDisplayColorProfileServ
             var sourceProfilePath = SelectRgbBaseProfile(
                 backupOriginalPath,
                 previousActivePath,
-                backupOriginalPath is null && previousActivePath is null ? GetSystemSrgbFallbackPath() : null);
+                backupOriginalPath is null && previousActivePath is null ? ResolveFallbackBaseProfilePath(displayTarget) : null);
             if (!File.Exists(sourceProfilePath))
                 throw new FileNotFoundException("The original ICC profile used as the RGB-adjustment base is no longer available.", sourceProfilePath);
             // Same provenance gate as GetDefaultRgbProfileFileNameAsync: never derive this
@@ -729,15 +729,41 @@ public sealed class WindowsDisplayColorProfileService : IDisplayColorProfileServ
         ?? throw new InvalidOperationException(
             "The display has no active ICC profile and no system sRGB fallback profile was found; import an ICC profile for this display first.");
 
-    private static string? GetSystemSrgbFallbackPath()
+    /// <summary>
+    /// Last-resort derivation base for displays with no backup and no active profile.
+    /// Probes the Windows-shipped sRGB profiles in preference order (v4 display-class first —
+    /// the class designed for display association) and keeps the first one the RGB writer
+    /// would accept; damaged/replaced system files are skipped, not trusted blindly. When no
+    /// system candidate qualifies, writes the built-in synthetic sRGB base (see
+    /// <see cref="SyntheticSrgbProfile"/>) under this monitor's generated-profiles directory —
+    /// it is a derivation source only and is never installed or associated itself. This makes
+    /// first-apply possible on every display regardless of its association state.
+    /// </summary>
+    private static string ResolveFallbackBaseProfilePath(DisplayColorTarget displayTarget)
     {
         var colorDirectory = GetColorDirectory();
-        foreach (var candidate in new[] { "sRGB Color Space Profile.icm", "sRGB.icm", "sRGB_v4_ICC_preference_displayclass.icc" })
+        foreach (var candidate in new[] { "sRGB_v4_ICC_preference_displayclass.icc", "sRGB2014.icc", "sRGB Color Space Profile.icm", "sRGB.icm" })
         {
             var path = Path.Combine(colorDirectory, candidate);
-            if (File.Exists(path)) return path;
+            if (!File.Exists(path)) continue;
+            try
+            {
+                if (IccRgbGainProfileWriter.CanAcceptBase(IccProfileInspector.Inspect(path)))
+                    return path;
+                Trace.TraceWarning($"display.icc.base.candidate-rejected display={displayTarget.DisplayName} candidate={path} reason=writer-preconditions");
+            }
+            catch (Exception ex) when (ex is InvalidDataException or IOException)
+            {
+                Trace.TraceWarning($"display.icc.base.candidate-rejected display={displayTarget.DisplayName} candidate={path} reason={ex.Message}");
+            }
         }
-        return null;
+
+        var syntheticPath = Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+            "MonitorControl", "GeneratedProfiles", MonitorColorIdentity.Hash16(displayTarget.Id), "system-srgb-base.icc");
+        SyntheticSrgbProfile.WriteTo(syntheticPath);
+        Trace.TraceInformation($"display.icc.base.synthetic display={displayTarget.DisplayName} base={syntheticPath}");
+        return syntheticPath;
     }
 
     /// <summary>

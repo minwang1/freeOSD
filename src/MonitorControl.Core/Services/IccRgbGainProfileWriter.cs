@@ -21,17 +21,18 @@ public static class IccRgbGainProfileWriter
         gains.Validate();
 
         var inspection = IccProfileInspector.Inspect(sourcePath);
-        if (!inspection.ProfileClass.StartsWith("Monitor", StringComparison.Ordinal) || inspection.ColorSpace != "RGB")
-            throw new InvalidDataException("RGB gain profiles can only be generated from an RGB monitor ICC profile.");
-        if (inspection.Mhc2Tag is not null)
-            throw new InvalidDataException("This profile contains MHC2 calibration. VCGT must not be combined with MHC2 in this version.");
-        if (inspection.VcgtSummary is { IsStructurallyValid: false })
-            throw new InvalidDataException($"The source profile's VCGT data is malformed: {inspection.VcgtSummary.ValidationMessage}");
-        if (inspection.VcgtSummary is { Encoding: "Formula" })
-            throw new InvalidDataException("Formula-based VCGT profiles cannot yet be safely combined with RGB gain adjustments.");
-        if (inspection.VcgtSummary is { Encoding: "Table" } tableSummary &&
-            (tableSummary.ChannelCount != 3 || tableSummary.EntryBits is not (8 or 16)))
+        if (!CanAcceptBase(inspection))
+        {
+            if (!inspection.ProfileClass.StartsWith("Monitor", StringComparison.Ordinal) || inspection.ColorSpace != "RGB")
+                throw new InvalidDataException("RGB gain profiles can only be generated from an RGB monitor ICC profile.");
+            if (inspection.Mhc2Tag is not null)
+                throw new InvalidDataException("This profile contains MHC2 calibration. VCGT must not be combined with MHC2 in this version.");
+            if (inspection.VcgtSummary is { IsStructurallyValid: false })
+                throw new InvalidDataException($"The source profile's VCGT data is malformed: {inspection.VcgtSummary.ValidationMessage}");
+            if (inspection.VcgtSummary is { Encoding: "Formula" })
+                throw new InvalidDataException("Formula-based VCGT profiles cannot yet be safely combined with RGB gain adjustments.");
             throw new InvalidDataException("The source VCGT table must have three RGB channels with 8-bit or 16-bit entries.");
+        }
 
         var source = File.ReadAllBytes(sourcePath);
         var originalVcgt = inspection.VcgtTag is { } sourceVcgtTag && inspection.VcgtSummary is { Encoding: "Table" } sourceVcgtSummary
@@ -89,6 +90,25 @@ public static class IccRgbGainProfileWriter
         File.Move(temporaryPath, fullDestination, overwrite: true);
         _ = IccProfileInspector.Inspect(fullDestination);
         return fullDestination;
+    }
+
+    /// <summary>
+    /// The base-profile preconditions <see cref="Create"/> enforces, as a predicate so fallback
+    /// selection can probe candidate files (system sRGB profiles, synthetic base) without
+    /// trial-and-error writes. Keep in sync with the throw sites in Create.
+    /// </summary>
+    public static bool CanAcceptBase(IccProfileInspection inspection)
+    {
+        ArgumentNullException.ThrowIfNull(inspection);
+        if (!inspection.ProfileClass.StartsWith("Monitor", StringComparison.Ordinal) || inspection.ColorSpace != "RGB")
+            return false;
+        if (inspection.Mhc2Tag is not null) return false;
+        if (inspection.VcgtSummary is { IsStructurallyValid: false }) return false;
+        if (inspection.VcgtSummary is { Encoding: "Formula" }) return false;
+        if (inspection.VcgtSummary is { Encoding: "Table" } tableSummary &&
+            (tableSummary.ChannelCount != 3 || tableSummary.EntryBits is not (8 or 16)))
+            return false;
+        return true;
     }
 
     private static byte[] CreateVcgt(RgbGainAdjustment gains, byte[]? originalVcgt, IccVcgtSummary? originalSummary)
