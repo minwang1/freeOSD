@@ -450,7 +450,10 @@ internal static class ColorMonitorIsolationTests
             Directory.CreateDirectory(colorDir);
 
             // Own files in the identity subdir and the color dir; foreign and synthetic-base files must stay out.
+            // A plain user-imported name (no identity segment) in the local folder must be included:
+            // imports copy their original filename into the folder.
             File.WriteAllBytes(Path.Combine(localDir, $"mine-{hashA}.icm"), [1]);
+            File.WriteAllBytes(Path.Combine(localDir, "imported.icc"), [1]);
             File.WriteAllBytes(Path.Combine(localDir, $"other-{hashB}.icm"), [1]);
             File.WriteAllBytes(Path.Combine(localDir, "system-srgb-base.icc"), [1]);
             File.WriteAllBytes(Path.Combine(colorDir, $"MonitorControl-RGB-{hashA}-100-100-100.icm"), [1]);
@@ -466,9 +469,10 @@ internal static class ColorMonitorIsolationTests
             var merged = WindowsDisplayColorProfileService.MergeLocalGeneratedProfiles(
                 wcsProfiles, wcsActive, localDir, colorDir, hashA);
 
-            // WCS entry deduped against the color-dir copy; local own file added; foreign/synthetic/stock stay out.
-            Check.Equal(2, merged.Count);
+            // WCS entry deduped against the color-dir copy; local own + plain imported files added; foreign/synthetic/stock stay out.
+            Check.Equal(3, merged.Count);
             Check.True(merged.Any(p => p.Path.EndsWith($"mine-{hashA}.icm", StringComparison.OrdinalIgnoreCase)));
+            Check.True(merged.Any(p => p.Path.EndsWith("imported.icc", StringComparison.OrdinalIgnoreCase)));
             Check.True(merged.Any(p => p.Path == wcsActive && p.IsDefault));
             Check.False(merged.Any(p => p.Path.Contains(hashB, StringComparison.OrdinalIgnoreCase)));
             Check.False(merged.Any(p => p.Path.Contains("system-srgb-base", StringComparison.OrdinalIgnoreCase)));

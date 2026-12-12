@@ -466,6 +466,16 @@ public sealed class WindowsDisplayColorProfileService : IDisplayColorProfileServ
             }
 
             Trace.TraceInformation($"display.icc.apply.target display={displayTarget.DisplayName} monitor={displayTarget.Id.Value} scope={scope} targetAdapter={FormatLuid(target.AdapterId)} sourceAdapter={FormatLuid(target.SourceAdapterId)} sourceId={target.SourceId} previousActive={previousActivePath} profile={profilePath}");
+            // Associate before set-default: on displays whose association list is not
+            // observable (secondary-source Dell panel), set-default without a prior
+            // association silently no-ops and readback keeps the old profile. The RGB
+            // generation path already associates first; do the same here (best-effort:
+            // log and continue into the set attempt either way).
+            Trace.TraceInformation($"display.icc.apply.association.attempt display={displayTarget.DisplayName} scope={scope} adapter={FormatLuid(target.AdapterId)} sourceId={target.SourceId} profile={installedPath}");
+            var associationResult = Native.ColorProfileAddDisplayAssociation(scope, installedPath, target.AdapterId, target.SourceId, false, false);
+            Trace.TraceInformation($"display.icc.apply.association.returned display={displayTarget.DisplayName} hresult=0x{associationResult:X8} profile={installedPath}");
+            if (associationResult < 0)
+                Trace.TraceWarning($"display.icc.apply.association.failed display={displayTarget.DisplayName} hresult=0x{associationResult:X8}; proceeding to set-default attempt");
             var rampBefore = TryReadCurrentGammaRamp(displayTarget.DisplayName);
             Trace.TraceInformation($"display.icc.apply.ramp.before display={displayTarget.DisplayName} {SummarizeRamp(rampBefore)}");
 
@@ -726,13 +736,22 @@ public sealed class WindowsDisplayColorProfileService : IDisplayColorProfileServ
         }
     }
 
-    private static string? GetActivePath(TargetDisplay target, int scope)
+    /// <summary>
+    /// The display's current default profile. Reads the standard subtype (7) first, then the
+    /// legacy subtype-0 bucket (defaults set before the subtype fix live there). Both
+    /// not-found HRESULTs mean "no default for this subtype" and yield null rather than
+    /// throwing: WCS reports FILE_NOT_FOUND for one and TAG_NOT_FOUND (0x800707DC) for the
+    /// other depending on path/scope state — treating only the first used to make first-ever
+    /// applies on untouched displays fail instantly with a COM exception.
+    /// </summary>
+    private static string? GetActivePath(TargetDisplay target, int scope) =>
+        GetActivePathSubtype(target, scope, ProfileSubtypeStandardDisplayColorMode)
+        ?? GetActivePathSubtype(target, scope, ProfileSubtypeNone);
+
+    private static string? GetActivePathSubtype(TargetDisplay target, int scope, int profileSubtype)
     {
-        var result = Native.ColorProfileGetDisplayDefault(scope, target.AdapterId, target.SourceId, ProfileTypeIcc, ProfileSubtypeStandardDisplayColorMode, out var pathPointer);
-        // A display can have an association list but no default ICC profile. WCS reports
-        // that state as HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND); treat it as no selection
-        // so profile enumeration/import can proceed. Other HRESULTs still indicate failure.
-        if (result == HResultFileNotFound)
+        var result = Native.ColorProfileGetDisplayDefault(scope, target.AdapterId, target.SourceId, ProfileTypeIcc, profileSubtype, out var pathPointer);
+        if (result == HResultFileNotFound || result == HResultTagNotFound)
         {
             if (pathPointer != IntPtr.Zero) Native.LocalFree(pathPointer);
             return null;
@@ -758,6 +777,8 @@ public sealed class WindowsDisplayColorProfileService : IDisplayColorProfileServ
     }
 
     private const int HResultFileNotFound = unchecked((int)0x80070002);
+    private const int HResultTagNotFound = unchecked((int)0x800707DC);
+    private const int ProfileSubtypeNone = 0;
 
     private static string GetColorDirectory()
     {
@@ -1042,7 +1063,7 @@ public sealed class WindowsDisplayColorProfileService : IDisplayColorProfileServ
             }
         }
 
-        void ConsiderDirectory(string directory, bool requireOwnSegment)
+        void ConsiderDirectory(string directory, Func<string, bool> include)
         {
             try
             {
@@ -1051,7 +1072,7 @@ public sealed class WindowsDisplayColorProfileService : IDisplayColorProfileServ
                 {
                     foreach (var file in Directory.EnumerateFiles(directory, pattern, SearchOption.TopDirectoryOnly))
                     {
-                        if (requireOwnSegment && !GeneratedRgbProfileFileName.IsGeneratedFor(file, identityHash16)) continue;
+                        if (!include(file)) continue;
                         Consider(file);
                     }
                 }
@@ -1062,11 +1083,14 @@ public sealed class WindowsDisplayColorProfileService : IDisplayColorProfileServ
             }
         }
 
-        // The identity subdir is ours by construction, but the synthetic base also lives
-        // there and must never surface as a selectable profile — the segment filter on the
-        // color directory applies to both sources for a single uniform rule.
-        ConsiderDirectory(localGeneratedDirectory, requireOwnSegment: true);
-        if (colorDirectory is not null) ConsiderDirectory(colorDirectory, requireOwnSegment: true);
+        // Local identity subdir: plain user-imported names belong here too (imports copy
+        // their original filename in), so inclusion is "ours unless proven foreign":
+        // own-segment names and plain names are in; the synthetic base and files carrying
+        // another monitor's generated segment are out. The color directory (test seam /
+        // legacy callers) keeps the stricter own-segment-only rule.
+        ConsiderDirectory(localGeneratedDirectory, file => BelongsToLocalFolder(file, identityHash16));
+        if (colorDirectory is not null)
+            ConsiderDirectory(colorDirectory, file => GeneratedRgbProfileFileName.IsGeneratedFor(file, identityHash16));
         return merged;
     }
 
@@ -1126,6 +1150,20 @@ public sealed class WindowsDisplayColorProfileService : IDisplayColorProfileServ
             throw new InvalidOperationException($"Windows could not install the profile (Win32 error {error}).");
         }
         return installedPath;
+    }
+
+    /// <summary>
+    /// Whether a file in this monitor's local folder belongs in its listing: own generated
+    /// names (either naming shape) and plain user-imported names are in; the synthetic base
+    /// and files carrying another monitor's generated segment are out.
+    /// </summary>
+    internal static bool BelongsToLocalFolder(string fileName, string identityHash16)
+    {
+        var name = Path.GetFileName(fileName);
+        if (name.Equals("system-srgb-base.icc", StringComparison.OrdinalIgnoreCase)) return false;
+        if (GeneratedRgbProfileFileName.IsGeneratedFor(name, identityHash16)) return true;
+        if (GeneratedRgbProfileFileName.LooksGenerated(name)) return false;
+        return true;
     }
 
     private static IReadOnlyList<string> GetAssociatedProfilePaths(TargetDisplay target, int scope)

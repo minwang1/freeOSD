@@ -102,6 +102,25 @@ internal static class SettingWriterTests
         Assert(call.Target.Id == MonitorA, "写入目标的显示器身份必须与设置键一致。");
     }
 
+    public static async Task IccApplyAcceptsInstalledReadbackForLocalRequest()
+    {
+        // Dropdown requests now carry local-folder paths; the platform resolves them to the
+        // installed COLOR-dir copy and readback returns that path. Same filename must pass.
+        var color = new FakeColorProfileService
+        {
+            ActivePathToReturn = "C:/WINDOWS/system32/spool/drivers/color/green-abc.icm"
+        };
+        var writers = CreateWriters(color: color);
+
+        var result = await Writer(writers, SettingKind.IccProfile)
+            .WriteAsync(
+                new SettingKey(MonitorA, SettingId.IccProfile),
+                SettingSource.Manual,
+                SettingValue.ProfilePath("C:/Users/yingm/AppData/Local/MonitorControl/GeneratedProfiles/abc/green-abc.icm"));
+
+        Assert(result.Succeeded, $"本地路径请求应按文件名与安装路径读回比对成功，实际 {result.Outcome}：{result.Message}");
+    }
+
     public static void StaleVcpCompletionIsRejected()
     {
         // 显示器仍选中且选择未变：允许回填。
@@ -210,8 +229,10 @@ internal static class SettingWriterTests
         public Task<IReadOnlyList<DisplayColorProfile>> GetProfilesAsync(DisplayColorTarget target, CancellationToken cancellationToken = default)
             => Task.FromResult<IReadOnlyList<DisplayColorProfile>>(Array.Empty<DisplayColorProfile>());
 
+        public string? ActivePathToReturn { get; set; }
+
         public Task<string?> GetActiveProfilePathAsync(DisplayColorTarget target, CancellationToken cancellationToken = default)
-            => Task.FromResult<string?>(null);
+            => Task.FromResult(ActivePathToReturn);
 
         public Task<DisplayColorPipelineCapabilities> GetPipelineCapabilitiesAsync(DisplayColorTarget target, CancellationToken cancellationToken = default)
             => throw new NotSupportedException("测试替身不支持管线能力查询。");

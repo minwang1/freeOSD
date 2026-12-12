@@ -267,6 +267,7 @@ internal static class Program
             (nameof(SettingWriterTests.VcpPercentUsesDeviceMaximum), SettingWriterTests.VcpPercentUsesDeviceMaximum),
             (nameof(SettingWriterTests.VcpPercentReadbackMismatchIsFailed), SettingWriterTests.VcpPercentReadbackMismatchIsFailed),
             (nameof(SettingWriterTests.RgbGainIsWrittenAsOneAtomicValue), SettingWriterTests.RgbGainIsWrittenAsOneAtomicValue),
+            (nameof(SettingWriterTests.IccApplyAcceptsInstalledReadbackForLocalRequest), SettingWriterTests.IccApplyAcceptsInstalledReadbackForLocalRequest),
             (nameof(SettingWriterTests.StaleVcpCompletionIsRejected), Sync(SettingWriterTests.StaleVcpCompletionIsRejected)),
             (nameof(AutoDimPolicyTests.DefaultsAndValidation), Sync(AutoDimPolicyTests.DefaultsAndValidation)),
             (nameof(AutoDimPolicyTests.LayoutMapUsesHalfOpenRectangles), Sync(AutoDimPolicyTests.LayoutMapUsesHalfOpenRectangles)),

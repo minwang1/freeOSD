@@ -292,9 +292,13 @@ internal static class SettingWriters
             {
                 await _service.ApplyProfileAsync(colorTarget, profilePath, cancellationToken);
                 var activeProfilePath = await _service.GetActiveProfilePathAsync(colorTarget, cancellationToken);
+                // The platform resolves local-folder copies to their installed COLOR-dir
+                // counterparts before set-default, so readback returns the installed path
+                // while the request may carry the local path. Same filename = same profile;
+                // full-path equality would false-fail every folder-sourced apply.
                 if (!string.Equals(
-                        Path.GetFullPath(activeProfilePath ?? ""),
-                        Path.GetFullPath(profilePath),
+                        Path.GetFileName(activeProfilePath ?? ""),
+                        Path.GetFileName(profilePath),
                         StringComparison.OrdinalIgnoreCase))
                 {
                     return SettingWriteResult.Failed(
