@@ -16,7 +16,12 @@ public sealed class WindowsDisplayColorProfileService : IDisplayColorProfileServ
     private const int ScopeSystemWide = 0;
     private const int ScopeCurrentUser = 1;
     private const int ProfileTypeIcc = 0;
-    private const int ProfileSubtypeNone = 0;
+    // CPST_STANDARD_DISPLAY_COLOR_MODE: the SDR display-default subtype. Passing CPST_NONE (0)
+    // here made Windows accept set-default calls yet silently not apply them on some displays
+    // (field-observed on a secondary-source Dell panel: success codes, empty readback).
+    // HDR/advanced-color displays need CPST_EXTENDED_DISPLAY_COLOR_MODE (8) — not handled yet;
+    // RGB apply is refused under HDR anyway, plain ICC apply on HDR panels may not stick.
+    private const int ProfileSubtypeStandardDisplayColorMode = 7;
     private const int CapabilityVideoCardGammaTable = 1;
     private const int CapabilityMicrosoftHardwareColorV2 = 2;
     private readonly SemaphoreSlim _gate = new(1, 1);
@@ -371,7 +376,7 @@ public sealed class WindowsDisplayColorProfileService : IDisplayColorProfileServ
                 }
 
                 defaultChangeAttempted = true;
-                var applyResult = Native.ColorProfileSetDisplayDefaultAssociation(scope, installedPath, ProfileTypeIcc, ProfileSubtypeNone, target.AdapterId, target.SourceId);
+                var applyResult = Native.ColorProfileSetDisplayDefaultAssociation(scope, installedPath, ProfileTypeIcc, ProfileSubtypeStandardDisplayColorMode, target.AdapterId, target.SourceId);
                 Trace.TraceInformation($"display.icc.rgb.apply.default-returned display={displayTarget.DisplayName} hresult=0x{applyResult:X8} profile={installedPath}");
                 EnsureHResult(applyResult, "Windows could not set the generated RGB profile as the display default");
                 var actual = GetActivePath(target, scope);
@@ -390,7 +395,7 @@ public sealed class WindowsDisplayColorProfileService : IDisplayColorProfileServ
                     // the failed default-set leaves the display without a default, as before.
                     if (previousActivePath is not null)
                     {
-                        var rollbackResult = Native.ColorProfileSetDisplayDefaultAssociation(scope, previousActivePath, ProfileTypeIcc, ProfileSubtypeNone, target.AdapterId, target.SourceId);
+                        var rollbackResult = Native.ColorProfileSetDisplayDefaultAssociation(scope, previousActivePath, ProfileTypeIcc, ProfileSubtypeStandardDisplayColorMode, target.AdapterId, target.SourceId);
                         EnsureHResult(rollbackResult, "Windows could not roll back the active profile after RGB apply failed");
                         var rolledBack = GetActivePath(target, scope);
                         if (!PathsEqual(rolledBack, previousActivePath))
@@ -446,7 +451,7 @@ public sealed class WindowsDisplayColorProfileService : IDisplayColorProfileServ
             {
                 Trace.TraceInformation($"display.icc.apply.default.started display={displayTarget.DisplayName} scope={scope} profile={profilePath} previous={previousActivePath}");
                 defaultChangeAttempted = true;
-                result = Native.ColorProfileSetDisplayDefaultAssociation(scope, profilePath, ProfileTypeIcc, ProfileSubtypeNone, target.AdapterId, target.SourceId);
+                result = Native.ColorProfileSetDisplayDefaultAssociation(scope, profilePath, ProfileTypeIcc, ProfileSubtypeStandardDisplayColorMode, target.AdapterId, target.SourceId);
                 Trace.TraceInformation($"display.icc.apply.default.returned display={displayTarget.DisplayName} hresult=0x{result:X8} profile={profilePath}");
                 EnsureHResult(result, "Windows could not set the selected display profile as the default");
                 var actual = GetActivePath(target, scope);
@@ -459,7 +464,7 @@ public sealed class WindowsDisplayColorProfileService : IDisplayColorProfileServ
                 if (!defaultChangeAttempted) throw;
                 try
                 {
-                    var rollbackResult = Native.ColorProfileSetDisplayDefaultAssociation(scope, previousActivePath, ProfileTypeIcc, ProfileSubtypeNone, target.AdapterId, target.SourceId);
+                    var rollbackResult = Native.ColorProfileSetDisplayDefaultAssociation(scope, previousActivePath, ProfileTypeIcc, ProfileSubtypeStandardDisplayColorMode, target.AdapterId, target.SourceId);
                     EnsureHResult(rollbackResult, "Windows could not restore the previous default profile after apply failed");
                     var restored = GetActivePath(target, scope);
                     if (!PathsEqual(restored, previousActivePath))
@@ -572,7 +577,7 @@ public sealed class WindowsDisplayColorProfileService : IDisplayColorProfileServ
 
     private static string? GetActivePath(TargetDisplay target, int scope)
     {
-        var result = Native.ColorProfileGetDisplayDefault(scope, target.AdapterId, target.SourceId, ProfileTypeIcc, ProfileSubtypeNone, out var pathPointer);
+        var result = Native.ColorProfileGetDisplayDefault(scope, target.AdapterId, target.SourceId, ProfileTypeIcc, ProfileSubtypeStandardDisplayColorMode, out var pathPointer);
         // A display can have an association list but no default ICC profile. WCS reports
         // that state as HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND); treat it as no selection
         // so profile enumeration/import can proceed. Other HRESULTs still indicate failure.
