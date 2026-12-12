@@ -242,6 +242,7 @@ internal static class SpanishPack
             ["选择配置文件后，可查看 ICC 文件头和校准标签摘要。"] = "Selecciona un perfil para ver su encabezado ICC y el resumen de la etiqueta de calibración.",
             ["正在只读检查 ICC 文件…"] = "Inspeccionando el archivo ICC (solo lectura)…",
             ["当前 profile 不是由本应用生成，无法从 ICC 通用数据还原其 RGB 参数。"] = "El perfil activo no lo generó esta aplicación, así que sus valores RGB no se pueden recuperar de los datos ICC genéricos.",
+            ["当前活动 profile 由其他显示器生成，其 RGB 参数未采纳。"] = "El perfil activo lo generó otra pantalla; sus valores RGB no se adoptaron.",
             ["请先扫描并选择一个显示器，再导入 ICC 配置文件。"] = "Examina y selecciona una pantalla antes de importar un perfil ICC.",
             ["正在安装并关联 ICC 配置文件…"] = "Instalando y asociando el perfil ICC…",
             ["正在恢复原 ICC 配置文件…"] = "Restaurando el perfil ICC original…",

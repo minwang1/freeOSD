@@ -12,11 +12,12 @@ public static class IccRgbGainProfileWriter
     private const uint MaximumProfileBytes = 64 * 1024 * 1024;
     private const ushort SampleCount = 256;
 
-    public static string Create(string sourcePath, string destinationPath, RgbGainAdjustment gains)
+    public static string Create(string sourcePath, string destinationPath, RgbGainAdjustment gains, MonitorId originId)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(sourcePath);
         ArgumentException.ThrowIfNullOrWhiteSpace(destinationPath);
         ArgumentNullException.ThrowIfNull(gains);
+        ArgumentException.ThrowIfNullOrWhiteSpace(originId.Value);
         gains.Validate();
 
         var inspection = IccProfileInspector.Inspect(sourcePath);
@@ -41,7 +42,7 @@ public static class IccRgbGainProfileWriter
         if (outputTagCount > 4096) throw new InvalidDataException("The source profile has too many tags to add RGB calibration metadata.");
 
         var vcgt = CreateVcgt(gains, originalVcgt, inspection.VcgtSummary);
-        var gainMetadata = CreateGainMetadata(gains);
+        var gainMetadata = CreateGainMetadata(gains, originId);
         using var output = new MemoryStream(source.Length + vcgt.Length + gainMetadata.Length + outputTagCount * TagEntrySize + 64);
         output.Write(source, 0, HeaderSize);
         Span<byte> uintBuffer = stackalloc byte[4];
@@ -136,14 +137,20 @@ public static class IccRgbGainProfileWriter
             : BinaryPrimitives.ReadUInt16BigEndian(table.AsSpan(offset, 2));
     }
 
-    private static byte[] CreateGainMetadata(RgbGainAdjustment gains)
+    /// <summary>
+    /// The v2 gain-metadata tag (32 bytes): signature, version 2, R/G/B percents, zero pad,
+    /// then the owning monitor's identity hash as ASCII hex. Provenance is what lets other
+    /// monitors refuse to read this file's gains as their own.
+    /// </summary>
+    private static byte[] CreateGainMetadata(RgbGainAdjustment gains, MonitorId originId)
     {
-        var result = new byte[16];
+        var result = new byte[32];
         "mcRG"u8.CopyTo(result);
-        BinaryPrimitives.WriteUInt32BigEndian(result.AsSpan(4, 4), 1);
+        BinaryPrimitives.WriteUInt32BigEndian(result.AsSpan(4, 4), 2);
         BinaryPrimitives.WriteUInt16BigEndian(result.AsSpan(8, 2), checked((ushort)gains.RedPercent));
         BinaryPrimitives.WriteUInt16BigEndian(result.AsSpan(10, 2), checked((ushort)gains.GreenPercent));
         BinaryPrimitives.WriteUInt16BigEndian(result.AsSpan(12, 2), checked((ushort)gains.BluePercent));
+        Encoding.ASCII.GetBytes(MonitorColorIdentity.Hash16(originId), result.AsSpan(16, 16));
         return result;
     }
 

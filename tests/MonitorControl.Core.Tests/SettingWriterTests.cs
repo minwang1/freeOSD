@@ -99,6 +99,7 @@ internal static class SettingWriterTests
         var call = color.Applied[0];
         Assert(call.Gains.RedPercent == 80 && call.Gains.GreenPercent == 90 && call.Gains.BluePercent == 100,
             $"三通道应完整传递，实际 {call.Gains.RedPercent}/{call.Gains.GreenPercent}/{call.Gains.BluePercent}。");
+        Assert(call.Target.Id == MonitorA, "写入目标的显示器身份必须与设置键一致。");
     }
 
     public static void StaleVcpCompletionIsRejected()
@@ -126,7 +127,7 @@ internal static class SettingWriterTests
             color,
             (_, _) => { },
             (_, _, _, _) => { },
-            _ => "测试显示器",
+            monitorId => new DisplayColorTarget(monitorId, "测试显示器"),
             (_, _, _, _) => Task.FromResult(SettingWriteResult.Applied()));
 
     private static ISettingWriter Writer(IReadOnlyList<ISettingWriter> writers, SettingKind kind)
@@ -202,48 +203,48 @@ internal static class SettingWriterTests
 
     private sealed class FakeColorProfileService : IDisplayColorProfileService
     {
-        public List<(string DisplayName, RgbGainAdjustment Gains, string? ProfileFileName)> Applied { get; } = new();
+        public List<(DisplayColorTarget Target, RgbGainAdjustment Gains, string? ProfileFileName)> Applied { get; } = new();
 
         public bool IsSupported => true;
 
-        public Task<IReadOnlyList<DisplayColorProfile>> GetProfilesAsync(string displayName, CancellationToken cancellationToken = default)
+        public Task<IReadOnlyList<DisplayColorProfile>> GetProfilesAsync(DisplayColorTarget target, CancellationToken cancellationToken = default)
             => Task.FromResult<IReadOnlyList<DisplayColorProfile>>(Array.Empty<DisplayColorProfile>());
 
-        public Task<string?> GetActiveProfilePathAsync(string displayName, CancellationToken cancellationToken = default)
+        public Task<string?> GetActiveProfilePathAsync(DisplayColorTarget target, CancellationToken cancellationToken = default)
             => Task.FromResult<string?>(null);
 
-        public Task<DisplayColorPipelineCapabilities> GetPipelineCapabilitiesAsync(string displayName, CancellationToken cancellationToken = default)
+        public Task<DisplayColorPipelineCapabilities> GetPipelineCapabilitiesAsync(DisplayColorTarget target, CancellationToken cancellationToken = default)
             => throw new NotSupportedException("测试替身不支持管线能力查询。");
 
-        public Task<string> ImportProfileAsync(string displayName, string sourcePath, CancellationToken cancellationToken = default)
+        public Task<string> ImportProfileAsync(DisplayColorTarget target, string sourcePath, CancellationToken cancellationToken = default)
             => throw new NotSupportedException("测试替身不支持导入配置文件。");
 
-        public Task<string> GetDefaultRgbProfileFileNameAsync(string displayName, RgbGainAdjustment gains, CancellationToken cancellationToken = default)
+        public Task<string> GetDefaultRgbProfileFileNameAsync(DisplayColorTarget target, RgbGainAdjustment gains, CancellationToken cancellationToken = default)
             => Task.FromResult("generated-rgb.icc");
 
-        public Task PreviewRgbAdjustmentAsync(string displayName, RgbGainAdjustment gains, CancellationToken cancellationToken = default)
+        public Task PreviewRgbAdjustmentAsync(DisplayColorTarget target, RgbGainAdjustment gains, CancellationToken cancellationToken = default)
             => Task.CompletedTask;
 
-        public Task RestoreRgbPreviewAsync(string displayName, CancellationToken cancellationToken = default) => Task.CompletedTask;
+        public Task RestoreRgbPreviewAsync(DisplayColorTarget target, CancellationToken cancellationToken = default) => Task.CompletedTask;
 
         public Task<string> ApplyRgbAdjustmentAsync(
-            string displayName,
+            DisplayColorTarget target,
             RgbGainAdjustment gains,
             string? profileFileName = null,
             CancellationToken cancellationToken = default)
         {
-            Applied.Add((displayName, gains, profileFileName));
+            Applied.Add((target, gains, profileFileName));
             return Task.FromResult(System.IO.Path.Combine("generated", "rgb.icc"));
         }
 
-        public Task DeleteGeneratedRgbProfileAsync(string displayName, string profilePath, CancellationToken cancellationToken = default)
+        public Task DeleteGeneratedRgbProfileAsync(DisplayColorTarget target, string profilePath, CancellationToken cancellationToken = default)
             => Task.CompletedTask;
 
-        public Task ApplyProfileAsync(string displayName, string profilePath, CancellationToken cancellationToken = default) => Task.CompletedTask;
+        public Task ApplyProfileAsync(DisplayColorTarget target, string profilePath, CancellationToken cancellationToken = default) => Task.CompletedTask;
 
-        public Task RestoreOriginalProfileAsync(string displayName, CancellationToken cancellationToken = default) => Task.CompletedTask;
+        public Task RestoreOriginalProfileAsync(DisplayColorTarget target, CancellationToken cancellationToken = default) => Task.CompletedTask;
 
-        public Task<bool> HasOriginalProfileAsync(string displayName, CancellationToken cancellationToken = default)
+        public Task<bool> HasOriginalProfileAsync(DisplayColorTarget target, CancellationToken cancellationToken = default)
             => Task.FromResult(false);
     }
 }

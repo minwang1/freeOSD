@@ -533,7 +533,9 @@ public sealed class WindowsMonitorBackend : IMonitorBackend, IMonitorLayoutProvi
                     targetName.AdapterLuidText,
                     targetName.TargetId,
                     targetName.ConnectorInstance,
-                    model));
+                    model,
+                    path.Source.Id,
+                    $"{path.Source.AdapterId.LowPart:X8}:{path.Source.AdapterId.HighPart:X8}"));
                 Trace.TraceInformation(
                     $"monitor.identity.resolved stableKeyPending display={gdiDeviceName} friendly={targetName.FriendlyName ?? "<none>"} model={model ?? "<none>"}");
             }

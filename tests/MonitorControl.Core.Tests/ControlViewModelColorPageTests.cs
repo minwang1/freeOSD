@@ -9,6 +9,7 @@ using MonitorControl.App.Services;
 using MonitorControl.App.ViewModels;
 using MonitorControl.Core.Abstractions;
 using MonitorControl.Core.Models;
+using MonitorControl.Core.Services;
 
 namespace MonitorControl.Core.Tests;
 
@@ -37,8 +38,8 @@ internal static class ControlViewModelColorPageTests
     private static DisplayColorProfile Profile(string fileName, bool isDefault) =>
         new(Path.GetFileName(fileName), @"C:/fake-color/" + fileName, isDefault);
 
-    private static IccProfileInspection MakeInspection(string path, RgbGainAdjustment? gains) =>
-        new(path, 1024, "mntr", "RGB ", "XYZ ", "", "", [], null, null, gains);
+    private static IccProfileInspection MakeInspection(string path, RgbGainAdjustment? gains, string? originHash16 = null) =>
+        new(path, 1024, "mntr", "RGB ", "XYZ ", "", "", [], null, null, gains, originHash16);
 
     private static DisplayColorPipelineCapabilities Capabilities(bool vcgt, bool calibration = true) =>
         new(1, true, vcgt, 0, true, false, 0, 0, 0, 0, true, calibration, 0);
@@ -104,12 +105,16 @@ internal static class ControlViewModelColorPageTests
         private readonly List<(string Display, string Path)> _deletedProfiles = [];
 
         public bool IsSupported { get; set; } = true;
+        // Keyed by composite (slot id, display name) — deliberately NOT by display name alone,
+        // so shared-GDI-name routing tests can tell the two monitors' files apart.
         public Dictionary<string, List<DisplayColorProfile>> ProfilesByDisplay { get; } = new();
         public Dictionary<string, string?> ActiveByDisplay { get; } = new();
         public Dictionary<string, bool> HasOriginalByDisplay { get; } = new();
+        public static string KeyOf(string slotId, string displayName) => slotId + "\n" + displayName;
+        private static string KeyOf(DisplayColorTarget target) => KeyOf(target.Id.Value, target.DisplayName);
         public DisplayColorPipelineCapabilities PipelineCapabilities { get; set; } = Capabilities(true);
         /// <summary>Optional async gate awaited inside GetProfilesAsync (stale-load tests).</summary>
-        public Func<string, Task>? GetProfilesGate { get; set; }
+        public Func<DisplayColorTarget, Task>? GetProfilesGate { get; set; }
         /// <summary>Optional async gate awaited at the start of ApplyRgbAdjustmentAsync (mid-submit switch tests).</summary>
         public Func<Task>? ApplyRgbGate { get; set; }
         /// <summary>Optional async gate awaited inside GetPipelineCapabilitiesAsync (publish-point tests).</summary>
@@ -144,113 +149,113 @@ internal static class ControlViewModelColorPageTests
             }
         }
 
-        public Task<IReadOnlyList<DisplayColorProfile>> GetProfilesAsync(string displayName, CancellationToken cancellationToken = default)
-            => GetProfilesCoreAsync(displayName);
+        public Task<IReadOnlyList<DisplayColorProfile>> GetProfilesAsync(DisplayColorTarget target, CancellationToken cancellationToken = default)
+            => GetProfilesCoreAsync(target);
 
-        private async Task<IReadOnlyList<DisplayColorProfile>> GetProfilesCoreAsync(string displayName)
+        private async Task<IReadOnlyList<DisplayColorProfile>> GetProfilesCoreAsync(DisplayColorTarget target)
         {
-            if (GetProfilesGate is not null) await GetProfilesGate(displayName);
+            if (GetProfilesGate is not null) await GetProfilesGate(target);
             lock (_gate)
             {
-                return ProfilesByDisplay.TryGetValue(displayName, out var profiles)
+                return ProfilesByDisplay.TryGetValue(KeyOf(target), out var profiles)
                     ? profiles.ToArray()
                     : Array.Empty<DisplayColorProfile>();
             }
         }
 
-        public Task<string?> GetActiveProfilePathAsync(string displayName, CancellationToken cancellationToken = default)
-            => Task.FromResult(ActiveByDisplay.TryGetValue(displayName, out var active) ? active : null);
+        public Task<string?> GetActiveProfilePathAsync(DisplayColorTarget target, CancellationToken cancellationToken = default)
+            => Task.FromResult(ActiveByDisplay.TryGetValue(KeyOf(target), out var active) ? active : null);
 
-        public async Task<DisplayColorPipelineCapabilities> GetPipelineCapabilitiesAsync(string displayName, CancellationToken cancellationToken = default)
+        public async Task<DisplayColorPipelineCapabilities> GetPipelineCapabilitiesAsync(DisplayColorTarget target, CancellationToken cancellationToken = default)
         {
             if (PipelineGate is not null) await PipelineGate();
             return PipelineCapabilities;
         }
 
-        public Task<string> ImportProfileAsync(string displayName, string sourcePath, CancellationToken cancellationToken = default)
+        public Task<string> ImportProfileAsync(DisplayColorTarget target, string sourcePath, CancellationToken cancellationToken = default)
         {
             var installedPath = @"C:/fake-color/" + Path.GetFileName(sourcePath);
             lock (_gate)
             {
-                var list = ProfilesByDisplay.GetValueOrDefault(displayName) ?? [];
-                ProfilesByDisplay[displayName] = list;
+                var list = ProfilesByDisplay.GetValueOrDefault(KeyOf(target)) ?? [];
+                ProfilesByDisplay[KeyOf(target)] = list;
                 if (list.All(profile => !string.Equals(profile.Path, installedPath, StringComparison.OrdinalIgnoreCase)))
                     list.Add(new DisplayColorProfile(Path.GetFileName(sourcePath), installedPath, false));
             }
             return Task.FromResult(installedPath);
         }
 
-        public Task<string> GetDefaultRgbProfileFileNameAsync(string displayName, RgbGainAdjustment gains, CancellationToken cancellationToken = default)
+        public Task<string> GetDefaultRgbProfileFileNameAsync(DisplayColorTarget target, RgbGainAdjustment gains, CancellationToken cancellationToken = default)
             => Task.FromResult("MonitorControl-RGB-test.icc");
 
-        public Task PreviewRgbAdjustmentAsync(string displayName, RgbGainAdjustment gains, CancellationToken cancellationToken = default)
+        public Task PreviewRgbAdjustmentAsync(DisplayColorTarget target, RgbGainAdjustment gains, CancellationToken cancellationToken = default)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            lock (_gate) _previewCalls.Add((displayName, gains));
+            lock (_gate) _previewCalls.Add((target.DisplayName, gains));
             return Task.CompletedTask;
         }
 
-        public Task RestoreRgbPreviewAsync(string displayName, CancellationToken cancellationToken = default)
+        public Task RestoreRgbPreviewAsync(DisplayColorTarget target, CancellationToken cancellationToken = default)
         {
             lock (_gate) _restorePreviewAttempts++;
             if (RestorePreviewFailure is not null) throw RestorePreviewFailure;
-            lock (_gate) _restorePreviewCalls.Add(displayName);
+            lock (_gate) _restorePreviewCalls.Add(target.DisplayName);
             return Task.CompletedTask;
         }
 
         public async Task<string> ApplyRgbAdjustmentAsync(
-            string displayName, RgbGainAdjustment gains, string? profileFileName = null,
+            DisplayColorTarget target, RgbGainAdjustment gains, string? profileFileName = null,
             CancellationToken cancellationToken = default)
         {
             if (ApplyRgbGate is not null) await ApplyRgbGate();
             var path = @"C:/fake-color/" + (profileFileName ?? "MonitorControl-RGB-test.icc");
             lock (_gate)
             {
-                _appliedRgb.Add((displayName, gains, profileFileName));
+                _appliedRgb.Add((target.DisplayName, gains, profileFileName));
                 // Mirror the real service: the generated profile becomes this display's active
                 // (default) profile, so the VM's reload + readback inspection sees it.
-                var list = ProfilesByDisplay.GetValueOrDefault(displayName) ?? [];
-                ProfilesByDisplay[displayName] = list;
+                var list = ProfilesByDisplay.GetValueOrDefault(KeyOf(target)) ?? [];
+                ProfilesByDisplay[KeyOf(target)] = list;
                 for (var i = 0; i < list.Count; i++)
                     list[i] = list[i] with { IsDefault = false };
                 list.Add(new DisplayColorProfile(Path.GetFileName(path), path, true));
-                ActiveByDisplay[displayName] = path;
+                ActiveByDisplay[KeyOf(target)] = path;
             }
             return path;
         }
 
-        public Task DeleteGeneratedRgbProfileAsync(string displayName, string profilePath, CancellationToken cancellationToken = default)
+        public Task DeleteGeneratedRgbProfileAsync(DisplayColorTarget target, string profilePath, CancellationToken cancellationToken = default)
         {
             lock (_gate)
             {
-                _deletedProfiles.Add((displayName, profilePath));
-                if (ProfilesByDisplay.TryGetValue(displayName, out var list))
+                _deletedProfiles.Add((target.DisplayName, profilePath));
+                if (ProfilesByDisplay.TryGetValue(KeyOf(target), out var list))
                     list.RemoveAll(profile => string.Equals(profile.Path, profilePath, StringComparison.OrdinalIgnoreCase));
             }
             return Task.CompletedTask;
         }
 
-        public Task ApplyProfileAsync(string displayName, string profilePath, CancellationToken cancellationToken = default)
+        public Task ApplyProfileAsync(DisplayColorTarget target, string profilePath, CancellationToken cancellationToken = default)
         {
             lock (_gate)
             {
-                _appliedProfiles.Add((displayName, profilePath));
-                ActiveByDisplay[displayName] = profilePath;
-                if (ProfilesByDisplay.TryGetValue(displayName, out var list))
+                _appliedProfiles.Add((target.DisplayName, profilePath));
+                ActiveByDisplay[KeyOf(target)] = profilePath;
+                if (ProfilesByDisplay.TryGetValue(KeyOf(target), out var list))
                     for (var i = 0; i < list.Count; i++)
                         list[i] = list[i] with { IsDefault = string.Equals(list[i].Path, profilePath, StringComparison.OrdinalIgnoreCase) };
             }
             return Task.CompletedTask;
         }
 
-        public Task RestoreOriginalProfileAsync(string displayName, CancellationToken cancellationToken = default)
+        public Task RestoreOriginalProfileAsync(DisplayColorTarget target, CancellationToken cancellationToken = default)
         {
             lock (_gate) RestoreOriginalCalls++;
             return Task.CompletedTask;
         }
 
-        public Task<bool> HasOriginalProfileAsync(string displayName, CancellationToken cancellationToken = default)
-            => Task.FromResult(HasOriginalByDisplay.TryGetValue(displayName, out var value) && value);
+        public Task<bool> HasOriginalProfileAsync(DisplayColorTarget target, CancellationToken cancellationToken = default)
+            => Task.FromResult(HasOriginalByDisplay.TryGetValue(KeyOf(target), out var value) && value);
     }
 
     private sealed class FakeAppearanceApplier : IAppearanceSettingsApplier
@@ -271,6 +276,12 @@ internal static class ControlViewModelColorPageTests
 
         /// <summary>Per-path mcRG gains the inspector seam fabricates; null = profile has none.</summary>
         public Func<string, RgbGainAdjustment?>? InspectionGains { get; set; }
+        /// <summary>
+        /// Per-path provenance token the seam fabricates. Default (null func): gains-bearing
+        /// inspections carry the currently selected monitor's own token, matching what a real
+        /// v2 file generated for that monitor would report.
+        /// </summary>
+        public Func<string, string?>? InspectionOrigin { get; set; }
         public string? PromptResult { get; set; } = "MonitorControl-RGB-test.icc";
         public bool ConfirmDeleteResult { get; set; } = true;
         public bool PromptCalled { get; private set; }
@@ -309,7 +320,13 @@ internal static class ControlViewModelColorPageTests
             Vm.InspectColorProfileForTests = path =>
             {
                 Interlocked.Increment(ref _inspectorCalls);
-                return MakeInspection(path, InspectionGains?.Invoke(path));
+                var gains = InspectionGains?.Invoke(path);
+                // An explicitly set InspectionOrigin may deliberately return null (unprovenanced);
+                // only the unset default falls back to the selected monitor's own token.
+                var origin = InspectionOrigin is not null
+                    ? InspectionOrigin(path)
+                    : gains is null ? null : MonitorColorIdentity.Hash16(Vm.SelectedMonitor!.Id);
+                return MakeInspection(path, gains, origin);
             };
             Vm.PromptRgbProfileFileNameAsync = _ =>
             {
@@ -380,17 +397,17 @@ internal static class ControlViewModelColorPageTests
 
     private static void ConfigureTwoProfiles(FakeColorProfileService service)
     {
-        service.ProfilesByDisplay[DisplayA] =
+        service.ProfilesByDisplay[FakeColorProfileService.KeyOf(SlotA, DisplayA)] =
         [
             Profile("srgb.icc", true),
             Profile("other.icc", false)
         ];
-        service.ActiveByDisplay[DisplayA] = @"C:/fake-color/srgb.icc";
-        service.ProfilesByDisplay[DisplayB] =
+        service.ActiveByDisplay[FakeColorProfileService.KeyOf(SlotA, DisplayA)] = @"C:/fake-color/srgb.icc";
+        service.ProfilesByDisplay[FakeColorProfileService.KeyOf(SlotB, DisplayB)] =
         [
             Profile("b-only.icc", true)
         ];
-        service.ActiveByDisplay[DisplayB] = @"C:/fake-color/b-only.icc";
+        service.ActiveByDisplay[FakeColorProfileService.KeyOf(SlotB, DisplayB)] = @"C:/fake-color/b-only.icc";
     }
 
     // --- Tests ----------------------------------------------------------------
@@ -413,8 +430,8 @@ internal static class ControlViewModelColorPageTests
     public static async Task EmptyProfileListLeavesSelectionNull()
     {
         using var harness = new VmHarness(service => ConfigureTwoProfiles(service));
-        harness.ColorService.ProfilesByDisplay[DisplayA] = [];
-        harness.ColorService.ActiveByDisplay[DisplayA] = null;
+        harness.ColorService.ProfilesByDisplay[FakeColorProfileService.KeyOf(SlotA, DisplayA)] = [];
+        harness.ColorService.ActiveByDisplay[FakeColorProfileService.KeyOf(SlotA, DisplayA)] = null;
         await harness.InitializeAsync();
 
         Check.Equal(0, harness.Vm.DisplayColorProfiles.Count);
@@ -556,7 +573,7 @@ internal static class ControlViewModelColorPageTests
         using var harness = new VmHarness(service =>
         {
             ConfigureTwoProfiles(service);
-            service.ProfilesByDisplay[DisplayA] =
+            service.ProfilesByDisplay[FakeColorProfileService.KeyOf(SlotA, DisplayA)] =
             [
                 Profile("srgb.icc", true),
                 Profile("MonitorControl-RGB-old.icc", false),
@@ -579,7 +596,7 @@ internal static class ControlViewModelColorPageTests
         using var harness = new VmHarness(service =>
         {
             ConfigureTwoProfiles(service);
-            service.ProfilesByDisplay[DisplayA] =
+            service.ProfilesByDisplay[FakeColorProfileService.KeyOf(SlotA, DisplayA)] =
             [
                 Profile("srgb.icc", true),
                 Profile("MonitorControl-RGB-old.icc", false)
@@ -657,9 +674,9 @@ internal static class ControlViewModelColorPageTests
 
         var gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        harness.ColorService.GetProfilesGate = displayName =>
+        harness.ColorService.GetProfilesGate = target =>
         {
-            if (displayName == DisplayA) { entered.TrySetResult(); return gate.Task; }
+            if (target.DisplayName == DisplayA) { entered.TrySetResult(); return gate.Task; }
             return Task.CompletedTask;
         };
 
@@ -687,9 +704,9 @@ internal static class ControlViewModelColorPageTests
         var gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var callsA = 0;
-        harness.ColorService.GetProfilesGate = displayName =>
+        harness.ColorService.GetProfilesGate = target =>
         {
-            if (displayName == DisplayA && Interlocked.Increment(ref callsA) == 1)
+            if (target.DisplayName == DisplayA && Interlocked.Increment(ref callsA) == 1)
             {
                 entered.TrySetResult();
                 return gate.Task;
@@ -743,8 +760,8 @@ internal static class ControlViewModelColorPageTests
         // Block B's load so the synchronous post-switch state is observable deterministically
         // (with instant fakes the whole load could otherwise finish inside the setter).
         var gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        harness.ColorService.GetProfilesGate = displayName =>
-            displayName == DisplayB ? gate.Task : Task.CompletedTask;
+        harness.ColorService.GetProfilesGate = target =>
+            target.DisplayName == DisplayB ? gate.Task : Task.CompletedTask;
         harness.SelectMonitor(SlotB);
 
         Check.Equal(100, harness.Vm.RedRgbGainPercent);
@@ -781,7 +798,7 @@ internal static class ControlViewModelColorPageTests
         using var harness = new VmHarness(service =>
         {
             ConfigureTwoProfiles(service);
-            service.ProfilesByDisplay[DisplayA] =
+            service.ProfilesByDisplay[FakeColorProfileService.KeyOf(SlotA, DisplayA)] =
             [
                 Profile("srgb.icc", true),
                 Profile("MonitorControl-RGB-old.icc", false)
@@ -975,9 +992,9 @@ internal static class ControlViewModelColorPageTests
 
         var gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        harness.ColorService.GetProfilesGate = displayName =>
+        harness.ColorService.GetProfilesGate = target =>
         {
-            if (displayName == DisplayA)
+            if (target.DisplayName == DisplayA)
             {
                 entered.TrySetResult();
                 return gate.Task;
@@ -1002,12 +1019,18 @@ internal static class ControlViewModelColorPageTests
         using var harness = new VmHarness(
             service =>
             {
-                service.ProfilesByDisplay[DisplayA] =
+                service.ProfilesByDisplay[FakeColorProfileService.KeyOf(SlotA, DisplayA)] =
                 [
                     Profile("srgb.icc", true),
                     Profile("other.icc", false)
                 ];
-                service.ActiveByDisplay[DisplayA] = @"C:/fake-color/srgb.icc";
+                service.ActiveByDisplay[FakeColorProfileService.KeyOf(SlotA, DisplayA)] = @"C:/fake-color/srgb.icc";
+                service.ProfilesByDisplay[FakeColorProfileService.KeyOf(SlotB, DisplayA)] =
+                [
+                    Profile("srgb.icc", true),
+                    Profile("other.icc", false)
+                ];
+                service.ActiveByDisplay[FakeColorProfileService.KeyOf(SlotB, DisplayA)] = @"C:/fake-color/srgb.icc";
             },
             monitors:
             [
@@ -1064,7 +1087,7 @@ internal static class ControlViewModelColorPageTests
         await harness.InitializeAsync();
         var statusBefore = harness.Vm.DisplayColorProfileStatus;
 
-        harness.ColorService.ProfilesByDisplay[DisplayA] =
+        harness.ColorService.ProfilesByDisplay[FakeColorProfileService.KeyOf(SlotA, DisplayA)] =
         [
             Profile("srgb.icc", true),
             Profile("other.icc", false),
@@ -1115,8 +1138,8 @@ internal static class ControlViewModelColorPageTests
         Check.True(harness.Vm.DisplayColorProfileInspectionStatus.Contains("正在只读检查", StringComparison.Ordinal));
 
         // The display now reports no profiles: the pick is superseded by an empty load.
-        harness.ColorService.ProfilesByDisplay[DisplayA] = [];
-        harness.ColorService.ActiveByDisplay[DisplayA] = null;
+        harness.ColorService.ProfilesByDisplay[FakeColorProfileService.KeyOf(SlotA, DisplayA)] = [];
+        harness.ColorService.ActiveByDisplay[FakeColorProfileService.KeyOf(SlotA, DisplayA)] = null;
         Exec(harness.Vm.RefreshDisplayColorProfilesCommand);
         await harness.WaitForAsync(() => harness.Vm.DisplayColorProfiles.Count == 0, "empty snapshot published");
 
@@ -1137,7 +1160,7 @@ internal static class ControlViewModelColorPageTests
         harness.ResetCounters();
 
         var gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        harness.ColorService.GetProfilesGate = displayName => displayName == DisplayB ? gate.Task : Task.CompletedTask;
+        harness.ColorService.GetProfilesGate = target => target.DisplayName == DisplayB ? gate.Task : Task.CompletedTask;
         harness.SelectMonitor(SlotB);
 
         harness.Vm.SelectedDisplayColorProfile = profileFromA;
@@ -1206,5 +1229,116 @@ internal static class ControlViewModelColorPageTests
 
         Check.Equal(0, harness.ColorService.PreviewCount);
         Check.False(harness.Vm.IsRgbAdjustmentPending);
+    }
+
+    // --- Monitor isolation (provenance) ------------------------------------------
+
+    /// <summary>A generated profile belonging to another monitor is never adopted as this monitor's applied state.</summary>
+    public static async Task InspectionOriginMismatchDoesNotAdoptGains()
+    {
+        using var harness = new VmHarness(ConfigureTwoProfiles)
+        {
+            InspectionGains = _ => new RgbGainAdjustment(120, 90, 80),
+            InspectionOrigin = _ => MonitorColorIdentity.Hash16(new MonitorId(SlotB))
+        };
+        await harness.InitializeAsync();
+
+        Check.Equal(100, harness.Vm.RedRgbGainPercent);
+        Check.Equal(100, harness.Vm.GreenRgbGainPercent);
+        Check.Equal(100, harness.Vm.BlueRgbGainPercent);
+        Check.True(harness.Vm.IsRgbAdjustmentPending, "foreign gains must not become the applied mirror");
+    }
+
+    /// <summary>Unprovenanced gains (origin null) are not adopted either — no legacy compatibility adoption.</summary>
+    public static async Task InspectionNoOriginGainsNotAdopted()
+    {
+        using var harness = new VmHarness(ConfigureTwoProfiles)
+        {
+            InspectionGains = _ => new RgbGainAdjustment(120, 90, 80),
+            InspectionOrigin = _ => null
+        };
+        await harness.InitializeAsync();
+
+        Check.Equal(100, harness.Vm.RedRgbGainPercent);
+        Check.True(harness.Vm.IsRgbAdjustmentPending);
+    }
+
+    /// <summary>Own-origin v2 gains adopt exactly as before (applied mirror + clean draft follow).</summary>
+    public static async Task InspectionMatchingOriginAdoptsGains()
+    {
+        using var harness = new VmHarness(ConfigureTwoProfiles)
+        {
+            InspectionGains = _ => new RgbGainAdjustment(120, 90, 80),
+            InspectionOrigin = _ => MonitorColorIdentity.Hash16(new MonitorId(SlotA))
+        };
+        await harness.InitializeAsync();
+
+        Check.Equal(120, harness.Vm.RedRgbGainPercent);
+        Check.Equal(90, harness.Vm.GreenRgbGainPercent);
+        Check.Equal(80, harness.Vm.BlueRgbGainPercent);
+        Check.False(harness.Vm.IsRgbAdjustmentPending);
+    }
+
+    /// <summary>Preset capture stores gains only for own-origin profiles; foreign-origin active profiles store their path.</summary>
+    public static async Task PresetCaptureOriginGateStoresGainsOrPath()
+    {
+        using var harness = new VmHarness(ConfigureTwoProfiles);
+        await harness.InitializeAsync();
+
+        var activeFile = Path.Combine(Path.GetTempPath(), "freeosd-capture-" + Guid.NewGuid().ToString("N") + ".icm");
+        File.WriteAllBytes(activeFile, [1, 2, 3]);
+        try
+        {
+            harness.ColorService.ActiveByDisplay[FakeColorProfileService.KeyOf(SlotA, DisplayA)] = activeFile;
+            harness.InspectionGains = _ => new RgbGainAdjustment(80, 90, 110);
+
+            harness.InspectionOrigin = _ => MonitorColorIdentity.Hash16(new MonitorId(SlotB));
+            harness.Vm.ProfileName = "ForeignCapture";
+            Exec(harness.Vm.SaveProfileCommand);
+            await harness.WaitForAsync(
+                () => harness.Profiles.LoadAllAsync().GetAwaiter().GetResult().Any(p => p.Name == "ForeignCapture"),
+                "foreign-origin preset saved");
+            var foreign = (await harness.Profiles.LoadAllAsync()).First(p => p.Name == "ForeignCapture");
+            Check.True(foreign.RgbGainAdjustment is null, "foreign gains must not be captured as this monitor's preset gains");
+            Check.Equal(activeFile, foreign.ColorProfilePath);
+
+            harness.InspectionOrigin = _ => MonitorColorIdentity.Hash16(new MonitorId(SlotA));
+            harness.Vm.ProfileName = "OwnCapture";
+            await harness.WaitForAsync(() => harness.Vm.SaveProfileCommand.CanExecute(null), "save command ready again");
+            Exec(harness.Vm.SaveProfileCommand);
+            await harness.WaitForAsync(
+                () => harness.Profiles.LoadAllAsync().GetAwaiter().GetResult().Any(p => p.Name == "OwnCapture"),
+                "own-origin preset saved");
+            var own = (await harness.Profiles.LoadAllAsync()).First(p => p.Name == "OwnCapture");
+            Check.Equal(new RgbGainAdjustment(80, 90, 110), own.RgbGainAdjustment);
+            Check.True(own.ColorProfilePath is null);
+        }
+        finally { File.Delete(activeFile); }
+    }
+
+    /// <summary>Two monitors sharing one GDI display name route color operations by identity, not by name.</summary>
+    public static async Task SharedDisplayNameRoutesProfilesByIdentity()
+    {
+        using var harness = new VmHarness(
+            service =>
+            {
+                service.ProfilesByDisplay[FakeColorProfileService.KeyOf(SlotA, DisplayA)] = [Profile("a-only.icc", true)];
+                service.ActiveByDisplay[FakeColorProfileService.KeyOf(SlotA, DisplayA)] = @"C:/fake-color/a-only.icc";
+                service.ProfilesByDisplay[FakeColorProfileService.KeyOf(SlotB, DisplayA)] = [Profile("b-only.icc", true)];
+                service.ActiveByDisplay[FakeColorProfileService.KeyOf(SlotB, DisplayA)] = @"C:/fake-color/b-only.icc";
+            },
+            monitors:
+            [
+                new MonitorDescriptor(new MonitorId(SlotA), "DELL U2415", ConnectionDescription: DisplayA),
+                new MonitorDescriptor(new MonitorId(SlotB), "Mi Monitor", ConnectionDescription: DisplayA)
+            ]);
+        await harness.InitializeAsync();
+        Check.Equal(@"C:/fake-color/a-only.icc", harness.Vm.SelectedDisplayColorProfile!.Path);
+
+        harness.SelectMonitor(SlotB);
+        await harness.WaitForColorIdleAsync();
+
+        Check.Equal(1, harness.Vm.DisplayColorProfiles.Count);
+        Check.Equal(@"C:/fake-color/b-only.icc", harness.Vm.SelectedDisplayColorProfile!.Path);
     }
 }

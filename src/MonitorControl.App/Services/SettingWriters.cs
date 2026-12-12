@@ -23,7 +23,7 @@ internal static class SettingWriters
         IDisplayColorProfileService? colorProfileService,
         Action<MonitorId, string> invalidateSnapshot,
         Action<MonitorId, byte, uint?, bool> notifyExternalWrite,
-        Func<MonitorId, string?> displayNameResolver,
+        Func<MonitorId, DisplayColorTarget?> colorTargetResolver,
         Func<MonitorId, SettingSource, SettingValue, CancellationToken, Task<SettingWriteResult>> displayModeRunner)
     {
         var writers = new List<ISettingWriter>
@@ -38,8 +38,8 @@ internal static class SettingWriters
 
         if (colorProfileService is not null)
         {
-            writers.Add(new RgbGainSettingWriter(colorProfileService, displayNameResolver));
-            writers.Add(new IccProfileSettingWriter(colorProfileService, displayNameResolver));
+            writers.Add(new RgbGainSettingWriter(colorProfileService, colorTargetResolver));
+            writers.Add(new IccProfileSettingWriter(colorProfileService, colorTargetResolver));
         }
 
         writers.Add(new DisplayModeSettingWriter(displayModeRunner));
@@ -199,14 +199,14 @@ internal static class SettingWriters
     private sealed class RgbGainSettingWriter : ISettingWriter
     {
         private readonly IDisplayColorProfileService _service;
-        private readonly Func<MonitorId, string?> _displayNameResolver;
+        private readonly Func<MonitorId, DisplayColorTarget?> _colorTargetResolver;
 
         public RgbGainSettingWriter(
             IDisplayColorProfileService service,
-            Func<MonitorId, string?> displayNameResolver)
+            Func<MonitorId, DisplayColorTarget?> colorTargetResolver)
         {
             _service = service;
-            _displayNameResolver = displayNameResolver;
+            _colorTargetResolver = colorTargetResolver;
         }
 
         public SettingKind Kind => SettingKind.RgbGain;
@@ -222,7 +222,7 @@ internal static class SettingWriters
                 return SettingWriteResult.Failed($"{key.SettingId}：需要 RGB 增益值。");
             }
 
-            if (_displayNameResolver(key.MonitorId) is not { } displayName)
+            if (_colorTargetResolver(key.MonitorId) is not { } colorTarget)
             {
                 return SettingWriteResult.Failed("无法确定显示器名称。");
             }
@@ -231,7 +231,7 @@ internal static class SettingWriters
             {
                 // 三通道一起下发：禁止按通道拆分写入，否则一次仲裁会被放大成三次设备写入。
                 await _service.ApplyRgbAdjustmentAsync(
-                    displayName,
+                    colorTarget,
                     ToGains(rgb),
                     rgb.ProfileFileName,
                     cancellationToken);
@@ -260,14 +260,14 @@ internal static class SettingWriters
     private sealed class IccProfileSettingWriter : ISettingWriter
     {
         private readonly IDisplayColorProfileService _service;
-        private readonly Func<MonitorId, string?> _displayNameResolver;
+        private readonly Func<MonitorId, DisplayColorTarget?> _colorTargetResolver;
 
         public IccProfileSettingWriter(
             IDisplayColorProfileService service,
-            Func<MonitorId, string?> displayNameResolver)
+            Func<MonitorId, DisplayColorTarget?> colorTargetResolver)
         {
             _service = service;
-            _displayNameResolver = displayNameResolver;
+            _colorTargetResolver = colorTargetResolver;
         }
 
         public SettingKind Kind => SettingKind.IccProfile;
@@ -283,15 +283,15 @@ internal static class SettingWriters
                 return SettingWriteResult.Failed($"{key.SettingId}：需要配置文件路径。");
             }
 
-            if (_displayNameResolver(key.MonitorId) is not { } displayName)
+            if (_colorTargetResolver(key.MonitorId) is not { } colorTarget)
             {
                 return SettingWriteResult.Failed("无法确定显示器名称。");
             }
 
             try
             {
-                await _service.ApplyProfileAsync(displayName, profilePath, cancellationToken);
-                var activeProfilePath = await _service.GetActiveProfilePathAsync(displayName, cancellationToken);
+                await _service.ApplyProfileAsync(colorTarget, profilePath, cancellationToken);
+                var activeProfilePath = await _service.GetActiveProfilePathAsync(colorTarget, cancellationToken);
                 if (!string.Equals(
                         Path.GetFullPath(activeProfilePath ?? ""),
                         Path.GetFullPath(profilePath),

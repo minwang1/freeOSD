@@ -26,7 +26,7 @@ public sealed partial class ControlViewModel
                 _displayColorProfileService,
                 InvalidateVcpSnapshot,
                 (monitorId, code, value, verified) => _curveScheduler?.NotifyExternalVcpWrite(monitorId, code, value, verified),
-                ResolveDisplayName,
+                ResolveColorTarget,
                 RunDisplayModeTrialForSettingAsync)));
 
         // 来源变化可能让临时 RGB 预览凌驾于仲裁输出之上，这里订阅结果变化以便及时恢复。
@@ -34,8 +34,8 @@ public sealed partial class ControlViewModel
         return coordinator;
     }
 
-    private string? ResolveDisplayName(MonitorId monitorId) =>
-        GetSelectedDisplayName(Monitors.FirstOrDefault(monitor => monitor.Id == monitorId));
+    private DisplayColorTarget? ResolveColorTarget(MonitorId monitorId) =>
+        DisplayColorTarget.FromDescriptor(Monitors.FirstOrDefault(monitor => monitor.Id == monitorId));
 
     /// <summary>已解析快照，供诊断与界面显示当前生效来源。</summary>
     internal IReadOnlyDictionary<SettingKey, ResolvedSetting> ResolvedSettings => _settings.ResolvedSnapshot;

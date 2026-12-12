@@ -18,7 +18,9 @@ internal sealed record TargetKeyInputs(
     string AdapterLuidText,
     uint TargetId,
     uint ConnectorInstance,
-    string? Model = null);
+    string? Model = null,
+    uint SourceId = 0,
+    string? SourceAdapterLuidText = null);
 
 /// <summary>Everything discovery learned about one physical monitor, keyed by its stable key.</summary>
 internal sealed record MonitorInfoEntry(

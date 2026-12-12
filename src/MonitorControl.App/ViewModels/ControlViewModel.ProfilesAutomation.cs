@@ -83,16 +83,25 @@ public sealed partial class ControlViewModel : ObservableObject
                 var hdrState = await _displaySettingsBackend.GetHdrStateAsync(monitor.Id);
                 hdrEnabled = hdrState.IsSupported ? hdrState.IsEnabled : null;
             }
-            if (_displayColorProfileService?.IsSupported == true && GetSelectedDisplayName(monitor) is { } displayName)
+            if (_displayColorProfileService?.IsSupported == true && DisplayColorTarget.FromDescriptor(monitor) is { } colorTarget)
             {
-                var activePath = await _displayColorProfileService.GetActiveProfilePathAsync(displayName);
+                var activePath = await _displayColorProfileService.GetActiveProfilePathAsync(colorTarget);
                 if (!string.IsNullOrWhiteSpace(activePath) && File.Exists(activePath))
                 {
                     try
                     {
                         var inspection = await Task.Run(() => InspectColorProfile(activePath));
-                        if (inspection.RgbGainAdjustment is { } appliedRgb) rgb = appliedRgb;
-                        else colorProfilePath = activePath;
+                        // 溯源门（与页面采纳一致）：只有本屏生成的活动配置才把增益存入预设；
+                        // 他方生成文件只存其路径，应用时由平台溯源门拒绝跨屏套用。
+                        if (inspection.RgbGainAdjustment is { } appliedRgb &&
+                            MonitorColorIdentity.MatchesOrigin(inspection.RgbGainOriginIdentityHash, monitor.Id))
+                            rgb = appliedRgb;
+                        else
+                        {
+                            colorProfilePath = activePath;
+                            if (inspection.RgbGainAdjustment is not null)
+                                DiagnosticLog.Write("WARN", "profile.capture.icc-origin-mismatch", $"profile={ProfileName.Trim()}; colorProfile={activePath}; action=save-active-profile-path");
+                        }
                     }
                     catch (Exception inspectionException)
                     {
