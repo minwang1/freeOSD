@@ -161,16 +161,21 @@ public sealed class WindowsDisplayColorProfileService : IDisplayColorProfileServ
             var target = ResolveTarget(displayTarget);
             var scopeResult = Native.ColorProfileGetDisplayUserScope(target.AdapterId, target.SourceId, out var scope);
             EnsureHResult(scopeResult, "Could not determine the active color-profile scope");
-            var activePath = GetActivePath(target, scope)
-                ?? throw new InvalidOperationException("The display has no active ICC profile to use as an RGB-adjustment base.");
+            // No active profile (empty association list) is not fatal: the system sRGB
+            // profile becomes the derivation base (see SelectRgbBaseProfile).
+            var activePath = GetActivePath(target, scope);
             var backups = await LoadBackupsAsync(cancellationToken).ConfigureAwait(false);
-            var sourcePath = backups.TryGetValue(displayTarget.Id.Value, out var backup) ? backup.OriginalProfilePath : activePath;
+            var backupOriginalPath = backups.TryGetValue(displayTarget.Id.Value, out var backup) ? backup.OriginalProfilePath : null;
+            var sourcePath = SelectRgbBaseProfile(
+                backupOriginalPath,
+                activePath,
+                backupOriginalPath is null && activePath is null ? GetSystemSrgbFallbackPath() : null);
             if (!File.Exists(sourcePath)) throw new FileNotFoundException("The original ICC profile used as the RGB-adjustment base is unavailable.", sourcePath);
             // The base must not be another monitor's generated file: deriving from it would
             // compound its baked-in gains into this monitor's new profile under our own stamp.
             // A legacy (v1, unprovenanced) file that IS this display's current active profile
             // is allowed as the base — it is the user's current state, explicitly adjusted.
-            EnsureBaseProfileOrigin(sourcePath, activePath, displayTarget);
+            EnsureBaseProfileOrigin(sourcePath, activePath ?? string.Empty, displayTarget);
             var contentHash = Convert.ToHexString(SHA256.HashData(await File.ReadAllBytesAsync(sourcePath, cancellationToken).ConfigureAwait(false))).ToLowerInvariant();
             return GeneratedRgbProfileFileName.DefaultName(MonitorColorIdentity.Hash16(displayTarget.Id), contentHash, gains);
         }
@@ -281,18 +286,24 @@ public sealed class WindowsDisplayColorProfileService : IDisplayColorProfileServ
             var target = ResolveTarget(displayTarget);
             var scopeResult = Native.ColorProfileGetDisplayUserScope(target.AdapterId, target.SourceId, out var scope);
             EnsureHResult(scopeResult, "Could not determine the active color-profile scope");
-            var previousActivePath = GetActivePath(target, scope)
-                ?? throw new InvalidOperationException("The display has no active ICC profile to use as a safe RGB-adjustment base.");
+            // A display with no associated ICC profile at all (empty WCS list, no default)
+            // has no active base: fall back to the system sRGB profile as the derivation
+            // base instead of failing before the save dialog can even appear.
+            var previousActivePath = GetActivePath(target, scope);
             var availableBefore = await GetProfilesAsync(displayTarget, cancellationToken).ConfigureAwait(false);
             var backups = await LoadBackupsAsync(cancellationToken).ConfigureAwait(false);
             var hadBackup = backups.TryGetValue(displayTarget.Id.Value, out var savedBackup);
-            var sourceProfilePath = hadBackup ? savedBackup!.OriginalProfilePath : previousActivePath;
+            var backupOriginalPath = hadBackup ? savedBackup!.OriginalProfilePath : null;
+            var sourceProfilePath = SelectRgbBaseProfile(
+                backupOriginalPath,
+                previousActivePath,
+                backupOriginalPath is null && previousActivePath is null ? GetSystemSrgbFallbackPath() : null);
             if (!File.Exists(sourceProfilePath))
                 throw new FileNotFoundException("The original ICC profile used as the RGB-adjustment base is no longer available.", sourceProfilePath);
             // Same provenance gate as GetDefaultRgbProfileFileNameAsync: never derive this
             // monitor's profile from another monitor's generated file (legacy current-active
             // base excepted, see EnsureBaseProfileOrigin).
-            EnsureBaseProfileOrigin(sourceProfilePath, previousActivePath, displayTarget);
+            EnsureBaseProfileOrigin(sourceProfilePath, previousActivePath ?? string.Empty, displayTarget);
 
             var contentHash = Convert.ToHexString(SHA256.HashData(await File.ReadAllBytesAsync(sourceProfilePath, cancellationToken).ConfigureAwait(false))).ToLowerInvariant();
             var identityHash16 = MonitorColorIdentity.Hash16(displayTarget.Id);
@@ -336,7 +347,10 @@ public sealed class WindowsDisplayColorProfileService : IDisplayColorProfileServ
             {
                 if (!hadBackup)
                 {
-                    backups[displayTarget.Id.Value] = new ColorProfileBackup(scope, previousActivePath, availableBefore.Select(profile => profile.Path).ToArray());
+                    // Record the base actually used (previous active, or the system sRGB
+                    // fallback when the display had no active profile) so repeat applies
+                    // derive from the same clean base instead of compounding gains.
+                    backups[displayTarget.Id.Value] = new ColorProfileBackup(scope, sourceProfilePath, availableBefore.Select(profile => profile.Path).ToArray());
                     await SaveBackupsAsync(backups, cancellationToken).ConfigureAwait(false);
                     addedBackup = true;
                 }
@@ -357,17 +371,22 @@ public sealed class WindowsDisplayColorProfileService : IDisplayColorProfileServ
                 if (!defaultChangeAttempted) throw;
                 try
                 {
-                    var rollbackResult = Native.ColorProfileSetDisplayDefaultAssociation(scope, previousActivePath, ProfileTypeIcc, ProfileSubtypeNone, target.AdapterId, target.SourceId);
-                    EnsureHResult(rollbackResult, "Windows could not roll back the active profile after RGB apply failed");
-                    var rolledBack = GetActivePath(target, scope);
-                    if (!PathsEqual(rolledBack, previousActivePath))
-                        throw new InvalidOperationException($"RGB apply failed and rollback readback did not match. Expected '{previousActivePath}', actual '{rolledBack}'.");
+                    // With no previous active profile there is no default to roll back to;
+                    // the failed default-set leaves the display without a default, as before.
+                    if (previousActivePath is not null)
+                    {
+                        var rollbackResult = Native.ColorProfileSetDisplayDefaultAssociation(scope, previousActivePath, ProfileTypeIcc, ProfileSubtypeNone, target.AdapterId, target.SourceId);
+                        EnsureHResult(rollbackResult, "Windows could not roll back the active profile after RGB apply failed");
+                        var rolledBack = GetActivePath(target, scope);
+                        if (!PathsEqual(rolledBack, previousActivePath))
+                            throw new InvalidOperationException($"RGB apply failed and rollback readback did not match. Expected '{previousActivePath}', actual '{rolledBack}'.");
+                    }
                     if (addedBackup)
                     {
                         backups.Remove(displayTarget.Id.Value);
                         await SaveBackupsAsync(backups, cancellationToken).ConfigureAwait(false);
                     }
-                    Trace.TraceWarning($"display.icc.rgb.apply.rolled_back display={displayTarget.DisplayName} previous={previousActivePath} error={applyException.Message}");
+                    Trace.TraceWarning($"display.icc.rgb.apply.rolled_back display={displayTarget.DisplayName} previous={previousActivePath ?? "<none>"} error={applyException.Message}");
                     throw;
                 }
                 catch (Exception rollbackException) when (!ReferenceEquals(rollbackException, applyException))
@@ -682,6 +701,28 @@ public sealed class WindowsDisplayColorProfileService : IDisplayColorProfileServ
     }
 
     private static string FormatLuid(Native.Luid luid) => $"{luid.LowPart:X8}:{luid.HighPart:X8}";
+
+    /// <summary>
+    /// Picks the RGB derivation base: the recorded original (if any), else the currently
+    /// active profile, else the system sRGB fallback. Throws only when all three are absent —
+    /// a display with no associated ICC profile at all (empty WCS list) must still be able to
+    /// create its first generated profile instead of failing before the save dialog.
+    /// </summary>
+    internal static string SelectRgbBaseProfile(string? backupOriginalPath, string? activePath, string? systemFallbackPath) =>
+        backupOriginalPath ?? activePath ?? systemFallbackPath
+        ?? throw new InvalidOperationException(
+            "The display has no active ICC profile and no system sRGB fallback profile was found; import an ICC profile for this display first.");
+
+    private static string? GetSystemSrgbFallbackPath()
+    {
+        var colorDirectory = GetColorDirectory();
+        foreach (var candidate in new[] { "sRGB Color Space Profile.icm", "sRGB.icm", "sRGB_v4_ICC_preference_displayclass.icc" })
+        {
+            var path = Path.Combine(colorDirectory, candidate);
+            if (File.Exists(path)) return path;
+        }
+        return null;
+    }
 
     /// <summary>
     /// Provenance gate for the RGB-adjustment <em>base</em> profile. Stricter than a plain

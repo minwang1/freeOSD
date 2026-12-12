@@ -377,6 +377,16 @@ internal static class ColorMonitorIsolationTests
         finally { Directory.Delete(directory, recursive: true); }
     }
 
+    public static void RgbBaseProfileFallsBackToSystemSrgb()
+    {
+        // Backup anchor wins, then the active profile, then the system fallback — a display
+        // with no associated ICC profile at all (empty WCS list) must still get a base.
+        Check.Equal("backup.icc", WindowsDisplayColorProfileService.SelectRgbBaseProfile("backup.icc", "active.icc", "srgb.icc"));
+        Check.Equal("active.icc", WindowsDisplayColorProfileService.SelectRgbBaseProfile(null, "active.icc", "srgb.icc"));
+        Check.Equal("srgb.icc", WindowsDisplayColorProfileService.SelectRgbBaseProfile(null, null, "srgb.icc"));
+        Check.Throws<InvalidOperationException>(() => WindowsDisplayColorProfileService.SelectRgbBaseProfile(null, null, null));
+    }
+
     public static void DisplayColorTargetFromDescriptor()
     {
         var monitor = new MonitorDescriptor(MonitorA, "DELL U2415", ConnectionDescription: @"\\.\DISPLAY1");

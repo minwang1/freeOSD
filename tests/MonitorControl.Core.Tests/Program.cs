@@ -210,6 +210,7 @@ internal static class Program
             (nameof(ColorMonitorIsolationTests.GeneratedOriginGateFailsClosed), Sync(ColorMonitorIsolationTests.GeneratedOriginGateFailsClosed)),
             (nameof(ColorMonitorIsolationTests.BaseGateAllowsLegacyActiveBaseButRefusesForeign), Sync(ColorMonitorIsolationTests.BaseGateAllowsLegacyActiveBaseButRefusesForeign)),
             (nameof(ColorMonitorIsolationTests.DeletableGeneratedProfileValidation), Sync(ColorMonitorIsolationTests.DeletableGeneratedProfileValidation)),
+            (nameof(ColorMonitorIsolationTests.RgbBaseProfileFallsBackToSystemSrgb), Sync(ColorMonitorIsolationTests.RgbBaseProfileFallsBackToSystemSrgb)),
             (nameof(ControlViewModelColorPageTests.InspectionOriginMismatchDoesNotAdoptGains), ControlViewModelColorPageTests.InspectionOriginMismatchDoesNotAdoptGains),
             (nameof(ControlViewModelColorPageTests.InspectionNoOriginGainsNotAdopted), ControlViewModelColorPageTests.InspectionNoOriginGainsNotAdopted),
             (nameof(ControlViewModelColorPageTests.InspectionMatchingOriginAdoptsGains), ControlViewModelColorPageTests.InspectionMatchingOriginAdoptsGains),
