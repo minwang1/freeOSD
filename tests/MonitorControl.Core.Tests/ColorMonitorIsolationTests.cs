@@ -477,6 +477,29 @@ internal static class ColorMonitorIsolationTests
         finally { Directory.Delete(directory, recursive: true); }
     }
 
+    public static void VcgtRampParsingMatchesWriterOutput()
+    {
+        var directory = TempDirectory();
+        try
+        {
+            var source = WriteMinimalIcc(directory, "base.icc");
+            var generated = Path.Combine(directory, "generated.icc");
+            var gains = new RgbGainAdjustment(80, 90, 110);
+            IccRgbGainProfileWriter.Create(source, generated, gains, MonitorA);
+
+            var ramp = WindowsDisplayColorProfileService.TryReadVcgtRamp(generated);
+            Check.True(ramp is not null && ramp.Length == 768);
+            // No source vcgt in the minimal base: expected ramp is identity scaled by gains.
+            Check.Equal((ushort)52428, ramp![255]);   // red 1.0 * 0.80
+            Check.Equal((ushort)58982, ramp[511]);    // green 1.0 * 0.90 (away-from-zero midpoint)
+            Check.Equal((ushort)65535, ramp[767]);    // blue 1.0 * 1.10 clamped
+            Check.True(ramp[128] < ramp[255], "ramp must be monotonic within a channel");
+            Check.True(WindowsDisplayColorProfileService.TryReadVcgtRamp(source) is null, "base without vcgt parses as null");
+            Check.True(WindowsDisplayColorProfileService.TryReadVcgtRamp(Path.Combine(directory, "missing.icc")) is null);
+        }
+        finally { Directory.Delete(directory, recursive: true); }
+    }
+
     public static void DisplayColorTargetFromDescriptor()
     {
         var monitor = new MonitorDescriptor(MonitorA, "DELL U2415", ConnectionDescription: @"\\.\DISPLAY1");

@@ -1,3 +1,4 @@
+using System.Buffers.Binary;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
@@ -325,6 +326,7 @@ public sealed class WindowsDisplayColorProfileService : IDisplayColorProfileServ
             // monitor's profile from another monitor's generated file (legacy current-active
             // base excepted, see EnsureBaseProfileOrigin).
             EnsureBaseProfileOrigin(sourceProfilePath, previousActivePath ?? string.Empty, displayTarget);
+            Trace.TraceInformation($"display.icc.apply.target display={displayTarget.DisplayName} monitor={displayTarget.Id.Value} scope={scope} targetAdapter={FormatLuid(target.AdapterId)} sourceAdapter={FormatLuid(target.SourceAdapterId)} sourceId={target.SourceId} previousActive={previousActivePath ?? "<none>"} base={sourceProfilePath} hadBackup={hadBackup}");
 
             var contentHash = Convert.ToHexString(SHA256.HashData(await File.ReadAllBytesAsync(sourceProfilePath, cancellationToken).ConfigureAwait(false))).ToLowerInvariant();
             var identityHash16 = MonitorColorIdentity.Hash16(displayTarget.Id);
@@ -353,9 +355,12 @@ public sealed class WindowsDisplayColorProfileService : IDisplayColorProfileServ
 
             var available = availableBefore;
             var isAssociated = available.Any(profile => PathsEqual(profile.Path, installedPath));
+            Trace.TraceInformation($"display.icc.apply.association.before display={displayTarget.DisplayName} scope={scope} isAssociated={isAssociated} listed={available.Count}");
             if (!isAssociated)
             {
+                Trace.TraceInformation($"display.icc.apply.association.attempt display={displayTarget.DisplayName} scope={scope} adapter={FormatLuid(target.AdapterId)} sourceId={target.SourceId} profile={installedPath}");
                 var associationResult = Native.ColorProfileAddDisplayAssociation(scope, installedPath, target.AdapterId, target.SourceId, false, false);
+                Trace.TraceInformation($"display.icc.apply.association.returned display={displayTarget.DisplayName} hresult=0x{associationResult:X8}");
                 EnsureHResult(associationResult, "Windows installed the generated RGB profile but could not associate it with this display");
                 var verifiedProfiles = await GetProfilesAsync(displayTarget, cancellationToken).ConfigureAwait(false);
                 if (!verifiedProfiles.Any(profile => PathsEqual(profile.Path, installedPath)) &&
@@ -364,7 +369,9 @@ public sealed class WindowsDisplayColorProfileService : IDisplayColorProfileServ
                     // Some displays accept the association call under the target adapter but
                     // never list it there (observed on a secondary-source Dell panel); retry
                     // once under the source adapter before giving up on listing.
+                    Trace.TraceInformation($"display.icc.apply.association.retry display={displayTarget.DisplayName} scope={scope} adapter={FormatLuid(target.SourceAdapterId)} sourceId={target.SourceId} profile={installedPath}");
                     var retryResult = Native.ColorProfileAddDisplayAssociation(scope, installedPath, target.SourceAdapterId, target.SourceId, false, false);
+                    Trace.TraceInformation($"display.icc.apply.association.retry-returned display={displayTarget.DisplayName} hresult=0x{retryResult:X8}");
                     EnsureHResult(retryResult, "Windows installed the generated RGB profile but could not associate it with this display");
                     verifiedProfiles = await GetProfilesAsync(displayTarget, cancellationToken).ConfigureAwait(false);
                 }
@@ -376,6 +383,9 @@ public sealed class WindowsDisplayColorProfileService : IDisplayColorProfileServ
                     Trace.TraceWarning($"display.icc.rgb.apply.association.unlisted display={displayTarget.DisplayName} profile={installedPath}; proceeding to set-default readback verification");
                 }
             }
+
+            var rampBefore = TryReadCurrentGammaRamp(displayTarget.DisplayName);
+            Trace.TraceInformation($"display.icc.apply.ramp.before display={displayTarget.DisplayName} {SummarizeRamp(rampBefore)}");
 
             var addedBackup = false;
             var defaultChangeAttempted = false;
@@ -396,6 +406,8 @@ public sealed class WindowsDisplayColorProfileService : IDisplayColorProfileServ
                 Trace.TraceInformation($"display.icc.rgb.apply.default-returned display={displayTarget.DisplayName} hresult=0x{applyResult:X8} profile={installedPath}");
                 EnsureHResult(applyResult, "Windows could not set the generated RGB profile as the display default");
                 var actual = GetActivePath(target, scope);
+                var rampAfter = TryReadCurrentGammaRamp(displayTarget.DisplayName);
+                TraceRampVerification("display.icc.rgb.apply", displayTarget.DisplayName, rampBefore, rampAfter, TryReadVcgtRamp(installedPath));
                 if (!PathsEqual(actual, installedPath))
                     throw new InvalidOperationException($"Windows returned a different active profile after RGB apply. Expected '{installedPath}', actual '{actual}'.");
 
@@ -427,7 +439,7 @@ public sealed class WindowsDisplayColorProfileService : IDisplayColorProfileServ
                 }
                 catch (Exception rollbackException) when (!ReferenceEquals(rollbackException, applyException))
                 {
-                    throw new AggregateException("RGB profile apply failed and restoring the previous active profile also failed. Use Restore Original Profile to retry recovery.", applyException, rollbackException);
+                    throw new AggregateException("RGB profile apply failed and restoring the previous active profile also failed. Restore it manually via Windows Color Management.", applyException, rollbackException);
                 }
             }
         }
@@ -462,6 +474,10 @@ public sealed class WindowsDisplayColorProfileService : IDisplayColorProfileServ
                 await SaveBackupsAsync(backups, cancellationToken).ConfigureAwait(false);
             }
 
+            Trace.TraceInformation($"display.icc.apply.target display={displayTarget.DisplayName} monitor={displayTarget.Id.Value} scope={scope} targetAdapter={FormatLuid(target.AdapterId)} sourceAdapter={FormatLuid(target.SourceAdapterId)} sourceId={target.SourceId} previousActive={previousActivePath} profile={profilePath}");
+            var rampBefore = TryReadCurrentGammaRamp(displayTarget.DisplayName);
+            Trace.TraceInformation($"display.icc.apply.ramp.before display={displayTarget.DisplayName} {SummarizeRamp(rampBefore)}");
+
             var defaultChangeAttempted = false;
             try
             {
@@ -471,6 +487,8 @@ public sealed class WindowsDisplayColorProfileService : IDisplayColorProfileServ
                 Trace.TraceInformation($"display.icc.apply.default.returned display={displayTarget.DisplayName} hresult=0x{result:X8} profile={profilePath}");
                 EnsureHResult(result, "Windows could not set the selected display profile as the default");
                 var actual = GetActivePath(target, scope);
+                var rampAfter = TryReadCurrentGammaRamp(displayTarget.DisplayName);
+                TraceRampVerification("display.icc.apply", displayTarget.DisplayName, rampBefore, rampAfter, TryReadVcgtRamp(profilePath));
                 if (!PathsEqual(actual, profilePath))
                     throw new InvalidOperationException($"Windows returned a different active profile after applying. Expected '{profilePath}', actual '{actual}'.");
                 Trace.TraceInformation($"display.icc.apply.completed display={displayTarget.DisplayName} active={actual}");
@@ -495,7 +513,7 @@ public sealed class WindowsDisplayColorProfileService : IDisplayColorProfileServ
                 }
                 catch (Exception rollbackException) when (!ReferenceEquals(rollbackException, applyException))
                 {
-                    throw new AggregateException("Applying the selected profile failed and restoring the previous profile also failed. Use Restore Original Profile to recover.", applyException, rollbackException);
+                    throw new AggregateException("Applying the selected profile failed and restoring the previous profile also failed. Restore it manually via Windows Color Management.", applyException, rollbackException);
                 }
             }
         }
@@ -589,6 +607,83 @@ public sealed class WindowsDisplayColorProfileService : IDisplayColorProfileServ
             Trace.TraceInformation($"display.icc.rgb.profile.deleted display={displayTarget.DisplayName} profile={fullPath} red={gains?.RedPercent.ToString() ?? "legacy"} green={gains?.GreenPercent.ToString() ?? "legacy"} blue={gains?.BluePercent.ToString() ?? "legacy"}");
         }
         finally { _gate.Release(); }
+    }
+
+    /// <summary>Reads the display's current gamma ramp via a temporary device context; null when unreadable. Diagnostic only — never affects apply success.</summary>
+    private static ushort[]? TryReadCurrentGammaRamp(string displayName)
+    {
+        try
+        {
+            var displayDc = Native.CreateDisplayDc("DISPLAY", displayName, null, IntPtr.Zero);
+            if (displayDc == IntPtr.Zero) return null;
+            try
+            {
+                var ramp = new ushort[3 * 256];
+                return Native.GetDeviceGammaRamp(displayDc, ramp) ? ramp : null;
+            }
+            finally { Native.DeleteDeviceDc(displayDc); }
+        }
+        catch (Exception ex)
+        {
+            Trace.TraceWarning($"display.icc.ramp.read-failed display={displayName} error={ex.Message}");
+            return null;
+        }
+    }
+
+    private static string SummarizeRamp(ushort[]? ramp) =>
+        ramp is null || ramp.Length < 768
+            ? "ramp=<unreadable>"
+            : $"rampHash={RampDigest(ramp)} r[128]={ramp[128]} g[128]={ramp[384]} b[128]={ramp[640]} b[255]={ramp[767]}";
+
+    private static string RampDigest(ushort[] ramp)
+    {
+        var bytes = new byte[ramp.Length * 2];
+        Buffer.BlockCopy(ramp, 0, bytes, 0, bytes.Length);
+        return Convert.ToHexString(SHA256.HashData(bytes))[..8].ToLowerInvariant();
+    }
+
+    /// <summary>Logs whether the device gamma ramp actually changed across a set-default, and whether it matches the profile's vcgt table.</summary>
+    private static void TraceRampVerification(string stage, string displayName, ushort[]? rampBefore, ushort[]? rampAfter, ushort[]? expectedRamp)
+    {
+        var changed = rampBefore is not null && rampAfter is not null && !rampBefore.SequenceEqual(rampAfter);
+        var matchesExpected = expectedRamp is null || rampAfter is null
+            ? "<unknown>"
+            : rampAfter.SequenceEqual(expectedRamp).ToString();
+        Trace.TraceInformation(
+            $"{stage}.ramp.verdict display={displayName} changed={changed} matchesExpectedVcgt={matchesExpected} before={SummarizeRamp(rampBefore)} after={SummarizeRamp(rampAfter)}");
+    }
+
+    /// <summary>Parses the 256×3 16-bit table entries of a profile's vcgt tag (writer format); null when absent/unsupported.</summary>
+    internal static ushort[]? TryReadVcgtRamp(string profilePath)
+    {
+        try
+        {
+            var bytes = File.ReadAllBytes(profilePath);
+            if (bytes.Length < 132) return null;
+            var tagCount = BinaryPrimitives.ReadUInt32BigEndian(bytes.AsSpan(128, 4));
+            for (var i = 0; i < tagCount; i++)
+            {
+                var entry = 132 + i * 12;
+                if (entry + 12 > bytes.Length) return null;
+                if (Encoding.ASCII.GetString(bytes.AsSpan(entry, 4)) != "vcgt") continue;
+                var offset = BinaryPrimitives.ReadUInt32BigEndian(bytes.AsSpan(entry + 4, 4));
+                var size = BinaryPrimitives.ReadUInt32BigEndian(bytes.AsSpan(entry + 8, 4));
+                if (offset + 18 > bytes.Length || size < 18 + 3 * 256 * 2) return null;
+                if (BinaryPrimitives.ReadUInt32BigEndian(bytes.AsSpan((int)offset + 8, 4)) != 0) return null;
+                if (BinaryPrimitives.ReadUInt16BigEndian(bytes.AsSpan((int)offset + 12, 2)) != 3 ||
+                    BinaryPrimitives.ReadUInt16BigEndian(bytes.AsSpan((int)offset + 14, 2)) != 256 ||
+                    BinaryPrimitives.ReadUInt16BigEndian(bytes.AsSpan((int)offset + 16, 2)) != 2) return null;
+                var ramp = new ushort[3 * 256];
+                for (var sample = 0; sample < ramp.Length; sample++)
+                    ramp[sample] = BinaryPrimitives.ReadUInt16BigEndian(bytes.AsSpan((int)offset + 18 + sample * 2, 2));
+                return ramp;
+            }
+            return null;
+        }
+        catch (Exception ex) when (ex is IOException or InvalidDataException or ArgumentException)
+        {
+            return null;
+        }
     }
 
     private static string? GetActivePath(TargetDisplay target, int scope)
