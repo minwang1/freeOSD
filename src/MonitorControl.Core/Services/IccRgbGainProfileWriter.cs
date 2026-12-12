@@ -38,8 +38,29 @@ public static class IccRgbGainProfileWriter
         var originalVcgt = inspection.VcgtTag is { } sourceVcgtTag && inspection.VcgtSummary is { Encoding: "Table" } sourceVcgtSummary
             ? source.AsSpan(checked((int)sourceVcgtTag.Offset), checked((int)sourceVcgtTag.Size)).ToArray()
             : null;
-        var tags = inspection.Tags.Where(tag => tag.Signature is not "vcgt" and not "mcRG").ToList();
-        var outputTagCount = checked(tags.Count + 2);
+        // The output is a vcgt calibration profile, shaped like the files Windows' own
+        // calibration writes (matrix/TRC tags + calibration curves, no LUT lookups):
+        // LUT-based bases (A2B*/B2A* transform tags and the v4 input-gamma rig0) are stripped,
+        // because Windows' calibration loader ignores vcgt on profiles carrying a LUT
+        // transform (field-observed: set-default reads back fine yet the gamma ramp never
+        // changes). A stale LUT would also encode the base's old calibration, contradicting
+        // the new vcgt we are about to write.
+        var strippedLut = inspection.Tags.Any(tag => IsLutTag(tag.Signature));
+        var workingTags = inspection.Tags
+            .Where(tag => tag.Signature is not "vcgt" and not "mcRG" && !IsLutTag(tag.Signature))
+            .Select(tag => (tag.Signature, Data: source.AsSpan(checked((int)tag.Offset), checked((int)tag.Size)).ToArray()))
+            .ToList();
+        // LUT-based bases typically carry no TRC tags at all; a matrix profile without them
+        // is not loadable as a display calibration profile, so inject the synthetic sRGB
+        // gamma curves (shared triple, same data) when the trio is absent.
+        if (!workingTags.Any(tag => tag.Signature is "rTRC" or "gTRC" or "bTRC"))
+        {
+            var gamma = SyntheticSrgbProfile.Gamma22CurveData();
+            workingTags.Add(("rTRC", gamma));
+            workingTags.Add(("gTRC", gamma));
+            workingTags.Add(("bTRC", gamma));
+        }
+        var outputTagCount = checked(workingTags.Count + 2);
         if (outputTagCount > 4096) throw new InvalidDataException("The source profile has too many tags to add RGB calibration metadata.");
 
         var vcgt = CreateVcgt(gains, originalVcgt, inspection.VcgtSummary);
@@ -52,12 +73,12 @@ public static class IccRgbGainProfileWriter
         output.Position = HeaderSize + 4L + (long)outputTagCount * TagEntrySize;
 
         var entries = new List<(string Signature, uint Offset, uint Size)>(outputTagCount);
-        foreach (var tag in tags)
+        foreach (var (signature, data) in workingTags)
         {
             Align4(output);
             var offset = checked((uint)output.Position);
-            output.Write(source, checked((int)tag.Offset), checked((int)tag.Size));
-            entries.Add((tag.Signature, offset, tag.Size));
+            output.Write(data);
+            entries.Add((signature, offset, checked((uint)data.Length)));
         }
 
         Align4(output);
@@ -82,6 +103,12 @@ public static class IccRgbGainProfileWriter
         }
         // The profile ID refers to the old payload and must not survive a content change.
         bytes.AsSpan(84, 16).Clear();
+        if (strippedLut)
+        {
+            // The output is now a matrix/TRC profile; its PCS must say XYZ, not the
+            // LUT profile's Lab connection space copied in the header.
+            "XYZ "u8.CopyTo(bytes.AsSpan(20, 4));
+        }
 
         var fullDestination = Path.GetFullPath(destinationPath);
         Directory.CreateDirectory(Path.GetDirectoryName(fullDestination)!);
@@ -110,6 +137,11 @@ public static class IccRgbGainProfileWriter
             return false;
         return true;
     }
+
+    private static bool IsLutTag(string signature) =>
+        signature.StartsWith("A2B", StringComparison.Ordinal) ||
+        signature.StartsWith("B2A", StringComparison.Ordinal) ||
+        signature == "rig0";
 
     private static byte[] CreateVcgt(RgbGainAdjustment gains, byte[]? originalVcgt, IccVcgtSummary? originalSummary)
     {

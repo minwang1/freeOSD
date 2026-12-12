@@ -407,9 +407,11 @@ public sealed class WindowsDisplayColorProfileService : IDisplayColorProfileServ
                 EnsureHResult(applyResult, "Windows could not set the generated RGB profile as the display default");
                 var actual = GetActivePath(target, scope);
                 var rampAfter = TryReadCurrentGammaRamp(displayTarget.DisplayName);
-                TraceRampVerification("display.icc.rgb.apply", displayTarget.DisplayName, rampBefore, rampAfter, TryReadVcgtRamp(installedPath));
+                var expectedRamp = TryReadVcgtRamp(installedPath);
+                TraceRampVerification("display.icc.rgb.apply", displayTarget.DisplayName, rampBefore, rampAfter, expectedRamp);
                 if (!PathsEqual(actual, installedPath))
                     throw new InvalidOperationException($"Windows returned a different active profile after RGB apply. Expected '{installedPath}', actual '{actual}'.");
+                EnsureVcgtLoaded("display.icc.rgb.apply", displayTarget.DisplayName, rampAfter, expectedRamp);
 
                 Trace.TraceInformation($"display.icc.rgb.apply.completed display={displayTarget.DisplayName} scope={scope} base={sourceProfilePath} active={actual} red={gains.RedPercent} green={gains.GreenPercent} blue={gains.BluePercent}");
                 return installedPath;
@@ -488,9 +490,11 @@ public sealed class WindowsDisplayColorProfileService : IDisplayColorProfileServ
                 EnsureHResult(result, "Windows could not set the selected display profile as the default");
                 var actual = GetActivePath(target, scope);
                 var rampAfter = TryReadCurrentGammaRamp(displayTarget.DisplayName);
-                TraceRampVerification("display.icc.apply", displayTarget.DisplayName, rampBefore, rampAfter, TryReadVcgtRamp(profilePath));
+                var expectedRamp = TryReadVcgtRamp(profilePath);
+                TraceRampVerification("display.icc.apply", displayTarget.DisplayName, rampBefore, rampAfter, expectedRamp);
                 if (!PathsEqual(actual, profilePath))
                     throw new InvalidOperationException($"Windows returned a different active profile after applying. Expected '{profilePath}', actual '{actual}'.");
+                EnsureVcgtLoaded("display.icc.apply", displayTarget.DisplayName, rampAfter, expectedRamp);
                 Trace.TraceInformation($"display.icc.apply.completed display={displayTarget.DisplayName} active={actual}");
             }
             catch (Exception applyException)
@@ -607,6 +611,39 @@ public sealed class WindowsDisplayColorProfileService : IDisplayColorProfileServ
             Trace.TraceInformation($"display.icc.rgb.profile.deleted display={displayTarget.DisplayName} profile={fullPath} red={gains?.RedPercent.ToString() ?? "legacy"} green={gains?.GreenPercent.ToString() ?? "legacy"} blue={gains?.BluePercent.ToString() ?? "legacy"}");
         }
         finally { _gate.Release(); }
+    }
+
+    /// <summary>
+    /// Belt-and-suspenders for displays where Windows accepts the default association but its
+    /// calibration loader never loads the profile's vcgt into the gamma ramp (field-observed
+    /// on a secondary-source Dell panel: set-default reads back fine, ramp stays identity).
+    /// When the ramp does not already match the expected vcgt, write it directly (the same
+    /// mechanism preview uses). The effect lasts until Windows resets the ramp (logon/display
+    /// mode change); the stored default remains correct for CM-aware apps either way.
+    /// Diagnostic-grade: failures are logged, never thrown.
+    /// </summary>
+    private static void EnsureVcgtLoaded(string stage, string displayName, ushort[]? rampAfter, ushort[]? expectedRamp)
+    {
+        if (expectedRamp is null) return;
+        if (rampAfter is not null && rampAfter.SequenceEqual(expectedRamp)) return;
+        var applied = TrySetGammaRamp(displayName, expectedRamp);
+        Trace.TraceWarning($"{stage}.ramp.self-loaded display={displayName} applied={applied} (default accepted but loader did not apply vcgt; wrote gamma ramp directly)");
+    }
+
+    internal static bool TrySetGammaRamp(string displayName, ushort[] ramp)
+    {
+        try
+        {
+            var displayDc = Native.CreateDisplayDc("DISPLAY", displayName, null, IntPtr.Zero);
+            if (displayDc == IntPtr.Zero) return false;
+            try { return Native.SetDeviceGammaRamp(displayDc, ramp); }
+            finally { Native.DeleteDeviceDc(displayDc); }
+        }
+        catch (Exception ex)
+        {
+            Trace.TraceWarning($"display.icc.ramp.self-load-failed display={displayName} error={ex.Message}");
+            return false;
+        }
     }
 
     /// <summary>Reads the display's current gamma ramp via a temporary device context; null when unreadable. Diagnostic only — never affects apply success.</summary>

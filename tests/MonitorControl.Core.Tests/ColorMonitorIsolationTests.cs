@@ -500,6 +500,53 @@ internal static class ColorMonitorIsolationTests
         finally { Directory.Delete(directory, recursive: true); }
     }
 
+    /// <summary>Minimal mntr ICC carrying one fake LUT tag (A2B0), for writer stripping tests.</summary>
+    private static string WriteIccWithLutTag(string directory)
+    {
+        var bytes = new byte[256];
+        BinaryPrimitives.WriteUInt32BigEndian(bytes.AsSpan(0, 4), 256);
+        Encoding.ASCII.GetBytes("mntr", bytes.AsSpan(12, 4));
+        Encoding.ASCII.GetBytes("RGB ", bytes.AsSpan(16, 4));
+        Encoding.ASCII.GetBytes("Lab ", bytes.AsSpan(20, 4));
+        Encoding.ASCII.GetBytes("acsp", bytes.AsSpan(36, 4));
+        BinaryPrimitives.WriteUInt32BigEndian(bytes.AsSpan(128, 4), 1);
+        Encoding.ASCII.GetBytes("A2B0", bytes.AsSpan(132, 4));
+        BinaryPrimitives.WriteUInt32BigEndian(bytes.AsSpan(136, 4), 144);
+        BinaryPrimitives.WriteUInt32BigEndian(bytes.AsSpan(140, 4), 16);
+        var path = Path.Combine(directory, "lut-base.icc");
+        File.WriteAllBytes(path, bytes);
+        return path;
+    }
+
+    public static void WriterStripsLutTagsAndInjectsMissingTrcs()
+    {
+        var directory = TempDirectory();
+        try
+        {
+            var source = WriteIccWithLutTag(directory);
+            var destination = Path.Combine(directory, "generated.icc");
+            IccRgbGainProfileWriter.Create(source, destination, new RgbGainAdjustment(80, 90, 110), MonitorA);
+
+            var inspection = IccProfileInspector.Inspect(destination);
+            Check.False(inspection.Tags.Any(tag => tag.Signature.StartsWith("A2B", StringComparison.Ordinal)),
+                "LUT transform tags must be stripped so Windows loads the vcgt curves");
+            Check.Equal("XYZ", inspection.ConnectionSpace);
+            Check.True(inspection.Tags.Any(tag => tag.Signature == "rTRC") &&
+                       inspection.Tags.Any(tag => tag.Signature == "gTRC") &&
+                       inspection.Tags.Any(tag => tag.Signature == "bTRC"),
+                "missing TRC trio must be injected");
+            Check.Equal(new RgbGainAdjustment(80, 90, 110), inspection.RgbGainAdjustment);
+            Check.Equal(MonitorColorIdentity.Hash16(MonitorA), inspection.RgbGainOriginIdentityHash);
+        }
+        finally { Directory.Delete(directory, recursive: true); }
+    }
+
+    public static void SelfLoadGammaRampFailsSoftForUnknownDisplay()
+    {
+        // Diagnostic path must never throw: an unknown display (or non-Windows host) yields false.
+        Check.False(WindowsDisplayColorProfileService.TrySetGammaRamp("nonexistent-display-xyz", new ushort[768]));
+    }
+
     public static void DisplayColorTargetFromDescriptor()
     {
         var monitor = new MonitorDescriptor(MonitorA, "DELL U2415", ConnectionDescription: @"\\.\DISPLAY1");

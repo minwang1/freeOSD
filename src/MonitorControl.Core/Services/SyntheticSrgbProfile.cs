@@ -107,6 +107,9 @@ public static class SyntheticSrgbProfile
         return data;
     }
 
+    /// <summary>The shared 2.2 gamma curveType payload (also injected by the writer when a LUT base carries no TRC tags).</summary>
+    internal static byte[] Gamma22CurveData() => CreateGammaCurve();
+
     private static byte[] CreateGammaCurve()
     {
         var data = new byte[14];
