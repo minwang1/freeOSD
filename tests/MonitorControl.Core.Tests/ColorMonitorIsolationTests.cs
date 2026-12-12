@@ -134,12 +134,20 @@ internal static class ColorMonitorIsolationTests
         Check.True(GeneratedRgbProfileFileName.IsGeneratedFor(defaultName, hashA));
         Check.False(GeneratedRgbProfileFileName.IsGeneratedFor(defaultName, hashB));
 
-        // Custom names gain the identity segment; normalization is idempotent.
+        // Free-form custom names keep the user's text first; the identity segment is appended.
         var custom = GeneratedRgbProfileFileName.NormalizeCustom("My Cal.icc", hashA);
-        Check.Equal($"MonitorControl-RGB-{hashA}-My Cal.icc", custom);
+        Check.Equal($"My Cal-{hashA}.icc", custom);
         Check.Equal(custom, GeneratedRgbProfileFileName.NormalizeCustom(custom, hashA));
+        Check.True(GeneratedRgbProfileFileName.IsGeneratedFor(custom, hashA));
+        Check.False(GeneratedRgbProfileFileName.IsGeneratedFor(custom, hashB));
+        Check.True(GeneratedRgbProfileFileName.LooksGenerated(custom));
 
-        // Another monitor's segment is replaced, not kept.
+        // A user-typed name with Dell-style leading text stays leading after normalization.
+        var dellCustom = GeneratedRgbProfileFileName.NormalizeCustom("dell RGB.icm", hashA);
+        Check.True(dellCustom.StartsWith("dell RGB-", StringComparison.Ordinal));
+        Check.True(GeneratedRgbProfileFileName.IsGeneratedFor(dellCustom, hashA));
+
+        // Prefixed names: another monitor's segment is replaced, not kept.
         var foreign = GeneratedRgbProfileFileName.NormalizeCustom($"MonitorControl-RGB-{hashB}-My Cal.icc", hashA);
         Check.Equal($"MonitorControl-RGB-{hashA}-My Cal.icc", foreign);
 

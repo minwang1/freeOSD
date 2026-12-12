@@ -337,8 +337,23 @@ public sealed class WindowsDisplayColorProfileService : IDisplayColorProfileServ
                 var associationResult = Native.ColorProfileAddDisplayAssociation(scope, installedPath, target.AdapterId, target.SourceId, false, false);
                 EnsureHResult(associationResult, "Windows installed the generated RGB profile but could not associate it with this display");
                 var verifiedProfiles = await GetProfilesAsync(displayTarget, cancellationToken).ConfigureAwait(false);
+                if (!verifiedProfiles.Any(profile => PathsEqual(profile.Path, installedPath)) &&
+                    (target.SourceAdapterId.LowPart != target.AdapterId.LowPart || target.SourceAdapterId.HighPart != target.AdapterId.HighPart))
+                {
+                    // Some displays accept the association call under the target adapter but
+                    // never list it there (observed on a secondary-source Dell panel); retry
+                    // once under the source adapter before giving up on listing.
+                    var retryResult = Native.ColorProfileAddDisplayAssociation(scope, installedPath, target.SourceAdapterId, target.SourceId, false, false);
+                    EnsureHResult(retryResult, "Windows installed the generated RGB profile but could not associate it with this display");
+                    verifiedProfiles = await GetProfilesAsync(displayTarget, cancellationToken).ConfigureAwait(false);
+                }
                 if (!verifiedProfiles.Any(profile => PathsEqual(profile.Path, installedPath)))
-                    throw new InvalidOperationException("Windows returned success, but the generated RGB profile is not listed for the display.");
+                {
+                    // Listing is not the success criterion — the set-default readback below is.
+                    // Some displays never list freshly associated profiles yet accept them as
+                    // default; proceed and let readback decide (rollback covers failure).
+                    Trace.TraceWarning($"display.icc.rgb.apply.association.unlisted display={displayTarget.DisplayName} profile={installedPath}; proceeding to set-default readback verification");
+                }
             }
 
             var addedBackup = false;
@@ -476,7 +491,8 @@ public sealed class WindowsDisplayColorProfileService : IDisplayColorProfileServ
             var fullPath = Path.GetFullPath(profilePath);
             var colorDirectory = Path.GetFullPath(GetColorDirectory());
             if (!PathsEqual(Path.GetDirectoryName(fullPath), colorDirectory) ||
-                !Path.GetFileName(fullPath).StartsWith("MonitorControl-RGB-", StringComparison.OrdinalIgnoreCase) ||
+                !(Path.GetFileName(fullPath).StartsWith(GeneratedRgbProfileFileName.Prefix, StringComparison.OrdinalIgnoreCase) ||
+                  GeneratedRgbProfileFileName.IsGeneratedFor(fullPath, MonitorColorIdentity.Hash16(displayTarget.Id))) ||
                 !File.Exists(fullPath))
                 throw new InvalidOperationException("Only an installed Monitor Control RGB profile can be deleted here.");
 
@@ -505,7 +521,7 @@ public sealed class WindowsDisplayColorProfileService : IDisplayColorProfileServ
             foreach (var target in targets)
             {
                 cancellationToken.ThrowIfCancellationRequested();
-                var display = new TargetDisplay(target.AdapterId, target.SourceId);
+                var display = new TargetDisplay(target.AdapterId, target.SourceId, target.SourceAdapterId);
                 var scopeResult = Native.ColorProfileGetDisplayUserScope(display.AdapterId, display.SourceId, out var scope);
                 EnsureHResult(scopeResult, "Could not determine an active display's profile scope");
                 if (PathsEqual(GetActivePath(display, scope), fullPath))
@@ -520,7 +536,7 @@ public sealed class WindowsDisplayColorProfileService : IDisplayColorProfileServ
             foreach (var (targetDisplay, stableKey) in targetsWithKeys)
             {
                 cancellationToken.ThrowIfCancellationRequested();
-                var display = new TargetDisplay(targetDisplay.AdapterId, targetDisplay.SourceId);
+                var display = new TargetDisplay(targetDisplay.AdapterId, targetDisplay.SourceId, targetDisplay.SourceAdapterId);
                 var scopeResult = Native.ColorProfileGetDisplayUserScope(display.AdapterId, display.SourceId, out var scope);
                 EnsureHResult(scopeResult, "Could not determine an active display's profile scope");
                 if (!GetAssociatedProfilePaths(display, scope).Any(path => PathsEqual(path, fullPath))) continue;
@@ -619,7 +635,7 @@ public sealed class WindowsDisplayColorProfileService : IDisplayColorProfileServ
         var simple = withKeys.Select(item => (item.Display.DisplayName, item.StableKey)).ToArray();
         var index = ChooseCandidateIndex(displayTarget, simple);
         var chosen = withKeys[index].Display;
-        return new TargetDisplay(chosen.AdapterId, chosen.SourceId);
+        return new TargetDisplay(chosen.AdapterId, chosen.SourceId, chosen.SourceAdapterId);
     }
 
     /// <summary>
@@ -736,8 +752,7 @@ public sealed class WindowsDisplayColorProfileService : IDisplayColorProfileServ
     /// </summary>
     internal static void EnsureBaseProfileOrigin(string sourcePath, string currentActivePath, DisplayColorTarget displayTarget)
     {
-        var looksGenerated = Path.GetFileName(sourcePath)
-            .StartsWith(GeneratedRgbProfileFileName.Prefix, StringComparison.OrdinalIgnoreCase);
+        var looksGenerated = GeneratedRgbProfileFileName.LooksGenerated(sourcePath);
         var isCurrentActive = PathsEqual(sourcePath, currentActivePath);
         IccProfileInspection inspection;
         try { inspection = IccProfileInspector.Inspect(sourcePath); }
@@ -766,7 +781,7 @@ public sealed class WindowsDisplayColorProfileService : IDisplayColorProfileServ
     internal static RgbGainAdjustment? ValidateDeletableGeneratedProfile(
         IccProfileInspection inspection, string fileName, DisplayColorTarget displayTarget)
     {
-        var looksGenerated = fileName.StartsWith(GeneratedRgbProfileFileName.Prefix, StringComparison.OrdinalIgnoreCase);
+        var looksGenerated = GeneratedRgbProfileFileName.LooksGenerated(fileName);
         if (inspection.RgbGainAdjustment is { } gains)
         {
             gains.Validate();
@@ -789,8 +804,7 @@ public sealed class WindowsDisplayColorProfileService : IDisplayColorProfileServ
     /// </summary>
     internal static void EnsureGeneratedProfileOrigin(string profilePath, DisplayColorTarget displayTarget)
     {
-        var looksGenerated = Path.GetFileName(profilePath)
-            .StartsWith(GeneratedRgbProfileFileName.Prefix, StringComparison.OrdinalIgnoreCase);
+        var looksGenerated = GeneratedRgbProfileFileName.LooksGenerated(profilePath);
         IccProfileInspection inspection;
         try { inspection = IccProfileInspector.Inspect(profilePath); }
         catch (Exception ex) when (ex is InvalidDataException or IOException)
@@ -842,7 +856,7 @@ public sealed class WindowsDisplayColorProfileService : IDisplayColorProfileServ
                 ViewGdiDeviceName = string.Empty
             };
             if (Native.DisplayConfigGetDeviceInfo(ref request) == 0)
-                targets.Add(new ActiveTargetDisplay(request.ViewGdiDeviceName, path.Target.AdapterId, path.Source.Id, path.Target.Id));
+                targets.Add(new ActiveTargetDisplay(request.ViewGdiDeviceName, path.Target.AdapterId, path.Source.Id, path.Target.Id, path.Source.AdapterId));
         }
         return targets;
     }
@@ -867,8 +881,8 @@ public sealed class WindowsDisplayColorProfileService : IDisplayColorProfileServ
     private static bool PathsEqual(string? left, string? right) =>
         string.Equals(left, right, StringComparison.OrdinalIgnoreCase);
 
-    private readonly record struct TargetDisplay(Native.Luid AdapterId, uint SourceId);
-    private sealed record ActiveTargetDisplay(string DisplayName, Native.Luid AdapterId, uint SourceId, uint TargetId);
+    private readonly record struct TargetDisplay(Native.Luid AdapterId, uint SourceId, Native.Luid SourceAdapterId);
+    private sealed record ActiveTargetDisplay(string DisplayName, Native.Luid AdapterId, uint SourceId, uint TargetId, Native.Luid SourceAdapterId);
 
     private static class Native
     {

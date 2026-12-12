@@ -1328,4 +1328,23 @@ internal static class ControlViewModelColorPageTests
         Check.Equal(1, harness.Vm.DisplayColorProfiles.Count);
         Check.Equal(@"C:/fake-color/b-only.icc", harness.Vm.SelectedDisplayColorProfile!.Path);
     }
+
+    /// <summary>A custom-named generated profile (user text first, identity segment last) passes the delete gate on its own monitor.</summary>
+    public static async Task CustomNamedGeneratedProfilePassesDeleteGate()
+    {
+        var hashA = MonitorColorIdentity.Hash16(new MonitorId(SlotA));
+        using var harness = new VmHarness(service =>
+        {
+            ConfigureTwoProfiles(service);
+            service.ProfilesByDisplay[FakeColorProfileService.KeyOf(SlotA, DisplayA)] =
+            [
+                Profile("srgb.icc", true),
+                new DisplayColorProfile("my-cal", $@"C:/fake-color/my-cal-{hashA}.icm", false)
+            ];
+        });
+        await harness.InitializeAsync();
+
+        harness.Vm.SelectedDisplayColorProfile = harness.Vm.DisplayColorProfiles.First(p => p.Name == "my-cal");
+        Check.True(harness.Vm.CanDeleteSelectedGeneratedRgbProfile);
+    }
 }

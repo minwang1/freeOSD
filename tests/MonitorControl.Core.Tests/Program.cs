@@ -216,6 +216,7 @@ internal static class Program
             (nameof(ControlViewModelColorPageTests.InspectionMatchingOriginAdoptsGains), ControlViewModelColorPageTests.InspectionMatchingOriginAdoptsGains),
             (nameof(ControlViewModelColorPageTests.PresetCaptureOriginGateStoresGainsOrPath), ControlViewModelColorPageTests.PresetCaptureOriginGateStoresGainsOrPath),
             (nameof(ControlViewModelColorPageTests.SharedDisplayNameRoutesProfilesByIdentity), ControlViewModelColorPageTests.SharedDisplayNameRoutesProfilesByIdentity),
+            (nameof(ControlViewModelColorPageTests.CustomNamedGeneratedProfilePassesDeleteGate), ControlViewModelColorPageTests.CustomNamedGeneratedProfilePassesDeleteGate),
             (nameof(MonitorCapabilityModelTests.ExampleResponseYieldsTheModel), Sync(MonitorCapabilityModelTests.ExampleResponseYieldsTheModel)),
             (nameof(MonitorCapabilityModelTests.LabelIsOptionalAndCaseInsensitive), Sync(MonitorCapabilityModelTests.LabelIsOptionalAndCaseInsensitive)),
             (nameof(MonitorCapabilityModelTests.WhitespaceIsIgnored), Sync(MonitorCapabilityModelTests.WhitespaceIsIgnored)),

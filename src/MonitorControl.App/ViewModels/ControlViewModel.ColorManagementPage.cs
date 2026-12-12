@@ -8,6 +8,7 @@ using System.Threading.Tasks;
 using System.Windows.Input;
 using MonitorControl.App.Diagnostics;
 using MonitorControl.Core.Models;
+using MonitorControl.Core.Services;
 
 namespace MonitorControl.App.ViewModels;
 
@@ -210,8 +211,9 @@ public sealed partial class ControlViewModel
     public ICommand ImportDisplayColorProfileCommand { get; }
     public ICommand DeleteGeneratedRgbProfileCommand { get; }
     public bool CanDeleteSelectedGeneratedRgbProfile => _displayColorProfileService?.IsSupported == true &&
-        SelectedMonitor is not null && SelectedDisplayColorProfile is { IsDefault: false } profile &&
-        Path.GetFileName(profile.Path).StartsWith("MonitorControl-RGB-", StringComparison.OrdinalIgnoreCase);
+        SelectedMonitor is { } monitor && SelectedDisplayColorProfile is { IsDefault: false } profile &&
+        (Path.GetFileName(profile.Path).StartsWith(GeneratedRgbProfileFileName.Prefix, StringComparison.OrdinalIgnoreCase) ||
+         GeneratedRgbProfileFileName.IsGeneratedFor(profile.Path, MonitorColorIdentity.Hash16(monitor.Id)));
     public Func<string, Task<string?>>? PromptRgbProfileFileNameAsync { get; set; }
     public Func<string, Task<bool>>? ConfirmGeneratedRgbProfileDeletionAsync { get; set; }
     public Func<Task<string?>>? PickDisplayColorProfileFileAsync { get; set; }
