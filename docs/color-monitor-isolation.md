@@ -14,7 +14,7 @@
 
 ## 生成文件命名与存放
 
-- 默认名：`MonitorControl-RGB-{identityHash16}-{baseHash16}-{R}-{G}-{B}.icm`；自定义名经 `GeneratedRgbProfileFileName.NormalizeCustom` 归一化时插入（或替换错误的）身份段，幂等。跨屏同名碰撞由构造成分（身份段 + 本地子目录）消除；系统 COLOR 目录是 Windows 全局目录，靠文件名身份段实现互不覆盖。
+- 默认名：`MonitorControl-RGB-{identityHash16}-{baseHash16}-{R}-{G}-{B}.icm`；自定义名经 `GeneratedRgbProfileFileName.NormalizeCustom` 归一化：已带前缀的名字在前缀后规范身份段，用户自由输入的名字保持原样在前、身份段追加在扩展名前（`{你的名字}-{identityHash16}.icm`），归一化幂等。跨屏同名碰撞由构造成分（身份段 + 本地子目录）消除；系统 COLOR 目录是 Windows 全局目录，靠文件名身份段实现互不覆盖。删除识别兼容两种形态（前缀名或尾部身份段）。
 - 本地副本：`GeneratedProfiles/{identityHash16}/<name>`（旧扁平副本不再读取/删除）。
 
 ## 备份库 v2
