@@ -242,9 +242,5 @@ internal static class SettingWriterTests
 
         public Task ApplyProfileAsync(DisplayColorTarget target, string profilePath, CancellationToken cancellationToken = default) => Task.CompletedTask;
 
-        public Task RestoreOriginalProfileAsync(DisplayColorTarget target, CancellationToken cancellationToken = default) => Task.CompletedTask;
-
-        public Task<bool> HasOriginalProfileAsync(DisplayColorTarget target, CancellationToken cancellationToken = default)
-            => Task.FromResult(false);
     }
 }

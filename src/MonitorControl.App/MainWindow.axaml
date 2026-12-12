@@ -422,7 +422,7 @@
                     <Border Background="{arc:ArcDesignTokenResource Surface}" BorderBrush="{arc:ArcDesignTokenResource BorderSubtle}" BorderThickness="1" CornerRadius="{arc:ArcDesignTokenResource RadiusPanel}" Padding="22">
                         <StackPanel Spacing="12">
                             <TextBlock Text="{loc:Loc 'RGB 色彩调整（SDR）'}" FontSize="{arc:ArcDesignTokenResource TypeLG}" FontWeight="SemiBold" />
-                            <TextBlock Text="{loc:Loc '拖动停止后会临时预览颜色；点击应用时可命名并保存 SDR RGB ICC profile。100% 为中性，范围 50–150%。首次应用会保存原始 ICC，可随时恢复。HDR 模式暂不支持此校准方式。'}"
+                            <TextBlock Text="{loc:Loc '拖动停止后会临时预览颜色；点击应用时可命名并保存 SDR RGB ICC profile。100% 为中性，范围 50–150%。首次调整会保存原始 ICC 作为基底。HDR 模式暂不支持此校准方式。'}"
                                        Foreground="{arc:ArcDesignTokenResource TextSecondary}" TextWrapping="Wrap" />
                             <Grid ColumnDefinitions="Auto,*,Auto" ColumnSpacing="12">
                                 <arc:Slider x:Name="RedRgbSlider" Grid.Column="1" Minimum="50" Maximum="150" SmallChange="1" Label="{loc:Loc '红色'}"
@@ -439,7 +439,6 @@
                             <StackPanel Orientation="Horizontal" Spacing="10">
                                 <arc:Button Content="{loc:Loc '应用 RGB 调整'}" Command="{Binding ApplyRgbAdjustmentCommand}" Variant="Primary" />
                                 <arc:Button Content="{loc:Loc '重置为 100%'}" Command="{Binding ResetRgbAdjustmentCommand}" />
-                                <arc:Button Content="{loc:Loc '恢复原配置'}" Command="{Binding RestoreDisplayColorProfileCommand}" />
                             </StackPanel>
                             <TextBlock Text="{Binding RgbGainPendingStatus}" Foreground="{arc:ArcDesignTokenResource Foreground}" />
                             <TextBlock Text="{Binding RgbGainStatus}" Foreground="{arc:ArcDesignTokenResource TextSecondary}" TextWrapping="Wrap" />
@@ -469,7 +468,6 @@
                             </Grid>
                             <StackPanel Orientation="Horizontal" Spacing="10">
                                 <arc:Button Content="{loc:Loc '应用配置文件'}" Command="{Binding ApplyDisplayColorProfileCommand}" Variant="Primary" />
-                                <arc:Button Content="{loc:Loc '恢复原配置'}" Command="{Binding RestoreDisplayColorProfileCommand}" />
                             </StackPanel>
                             <TextBlock Text="{Binding DisplayColorProfileStatus}" Foreground="{arc:ArcDesignTokenResource TextSecondary}" TextWrapping="Wrap" />
                             <TextBlock Text="{Binding DisplayColorProfileInspectionStatus}" Foreground="{arc:ArcDesignTokenResource Foreground}" TextWrapping="Wrap" />

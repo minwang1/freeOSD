@@ -311,7 +311,7 @@ internal static class SpanishPack
             ["输出未变化，跳过写入（{0}）。"] = "La salida no cambió, así que no se necesitó escribir ({0}).",
             ["刷新列表"] = "Actualizar lista",
             ["退出"] = "Salir",
-            ["拖动停止后会临时预览颜色；点击应用时可命名并保存 SDR RGB ICC profile。100% 为中性，范围 50–150%。首次应用会保存原始 ICC，可随时恢复。HDR 模式暂不支持此校准方式。"] = "Al soltar el deslizador se previsualiza el color temporalmente; al aplicar puedes ponerle nombre y guardar un perfil ICC RGB SDR. 100 % es neutro, rango 50–150 %. La primera aplicación guarda el ICC original, que se puede restaurar en cualquier momento. El modo HDR aún no admite este método de calibración.",
+            ["拖动停止后会临时预览颜色；点击应用时可命名并保存 SDR RGB ICC profile。100% 为中性，范围 50–150%。首次调整会保存原始 ICC 作为基底。HDR 模式暂不支持此校准方式。"] = "Al soltar el deslizador se previsualiza el color temporalmente; al aplicar puedes ponerle nombre y guardar un perfil ICC RGB SDR. 100 % es neutro, rango 50–150 %. El primer ajuste guarda el ICC original como base. El modo HDR aún no admite este método de calibración.",
             ["无法识别时区“{0}”。"] = "Zona horaria no reconocida \"{0}\".",
             ["写入失败：{0}"] = "Error de escritura: {0}",
             ["已按位置重新生成{0}（{1}）{2}。"] = "Se regeneró {0} para esta ubicación ({1}){2}.",

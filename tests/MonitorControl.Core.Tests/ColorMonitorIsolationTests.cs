@@ -7,6 +7,7 @@ using System.Text;
 using System.Threading.Tasks;
 using MonitorControl.Core.Models;
 using MonitorControl.Core.Services;
+using MonitorControl.Platform.Windows;
 
 namespace MonitorControl.Core.Tests;
 
@@ -167,9 +168,126 @@ internal static class ColorMonitorIsolationTests
             Check.Equal(@"C:\color\a-original.icc", loaded[MonitorA.Value].OriginalProfilePath);
             Check.Equal(@"C:\color\b-original.icc", loaded[MonitorB.Value.ToUpperInvariant()].OriginalProfilePath);
 
-            // A damaged store loads empty instead of throwing (page must stay usable).
+            // A damaged store must throw, never masquerade as empty (an empty load followed
+            // by a save would overwrite every other monitor's backup with one entry).
             await File.WriteAllTextAsync(path, "{not json");
+            await Check.ThrowsAsync<InvalidDataException>(() => store.LoadAsync());
+        }
+        finally { Directory.Delete(directory, recursive: true); }
+    }
+
+    public static async Task BackupStoreRejectsDamagedFiles()
+    {
+        var directory = TempDirectory();
+        try
+        {
+            var path = Path.Combine(directory, "color-profile-backups.v2.json");
+            var store = new ColorProfileBackupStore(path);
+
+            // Case-duplicate keys (hand-damaged JSON) are corruption, not an empty store.
+            await File.WriteAllTextAsync(path,
+                "{\"some-id\":{\"Scope\":1,\"OriginalProfilePath\":\"C:/a.icc\",\"OriginalAssociatedProfiles\":[]}," +
+                "\"SOME-ID\":{\"Scope\":1,\"OriginalProfilePath\":\"C:/b.icc\",\"OriginalAssociatedProfiles\":[]}}");
+            await Check.ThrowsAsync<InvalidDataException>(() => store.LoadAsync());
+
+            // Null entries are dropped instead of crashing later callers.
+            await File.WriteAllTextAsync(path, "{\"some-id\":null}");
             Check.Equal(0, (await store.LoadAsync()).Count);
+        }
+        finally { Directory.Delete(directory, recursive: true); }
+    }
+
+    public static void CandidateChoicePrefersExactKeyAndToleratesMissingEnumeration()
+    {
+        var targetA = new DisplayColorTarget(MonitorA, @"\\.\DISPLAY1");
+        (string GdiName, string? StableKey)[] CloneCandidates =
+        [
+            (@"\\.\DISPLAY1", MonitorA.Value),
+            (@"\\.\DISPLAY1", MonitorB.Value)
+        ];
+        // Cloned topology: each physical panel has its own key; exact match picks the right one.
+        Check.Equal(1, WindowsDisplayColorProfileService.ChooseCandidateIndex(
+            new DisplayColorTarget(MonitorB, @"\\.\DISPLAY1"), CloneCandidates));
+        Check.Equal(0, WindowsDisplayColorProfileService.ChooseCandidateIndex(targetA, CloneCandidates));
+
+        // Transient enumeration miss: single candidate, no key computed this round → route by name.
+        (string GdiName, string? StableKey)[] Unidentified = [(@"\\.\DISPLAY1", null)];
+        Check.Equal(0, WindowsDisplayColorProfileService.ChooseCandidateIndex(targetA, Unidentified));
+
+        // A candidate positively identified as a different monitor is a genuine mismatch.
+        (string GdiName, string? StableKey)[] Foreign = [(@"\\.\DISPLAY1", MonitorB.Value)];
+        Check.Throws<InvalidOperationException>(() => WindowsDisplayColorProfileService.ChooseCandidateIndex(targetA, Foreign));
+
+        // Slot-fallback identity routes to the unique candidate.
+        (string GdiName, string? StableKey)[] OneForeign = [(@"\\.\DISPLAY1", MonitorB.Value)];
+        Check.Equal(0, WindowsDisplayColorProfileService.ChooseCandidateIndex(
+            new DisplayColorTarget(SlotFallback, @"\\.\DISPLAY1"), OneForeign));
+
+        // No candidate at all throws.
+        Check.Throws<InvalidOperationException>(() => WindowsDisplayColorProfileService.ChooseCandidateIndex(
+            targetA, Array.Empty<(string GdiName, string? StableKey)>()));
+    }
+
+    public static void StableKeyJoinUsesTargetSideIdentity()
+    {
+        // Two cloned paths share GDI name and adapter but target different panels; the join
+        // must key on target id, not on the (shared) source.
+        TargetKeyInputs Entry(uint targetId, string keyMarker) => new(
+            @"\\.\DISPLAY1", null, null, null, null, null, null, null, "AAAA0001:00000001", targetId, 0);
+        var keyed = new (TargetKeyInputs Inputs, string StableKey)[]
+        {
+            (Entry(5, "a"), MonitorA.Value),
+            (Entry(9, "b"), MonitorB.Value)
+        };
+
+        Check.Equal(MonitorA.Value, WindowsDisplayColorProfileService.FindStableKey(@"\\.\DISPLAY1", "AAAA0001:00000001", 5, keyed));
+        Check.Equal(MonitorB.Value, WindowsDisplayColorProfileService.FindStableKey(@"\\.\DISPLAY1", "AAAA0001:00000001", 9, keyed));
+        Check.True(WindowsDisplayColorProfileService.FindStableKey(@"\\.\DISPLAY1", "AAAA0001:00000001", 7, keyed) is null);
+    }
+
+    public static void GeneratedOriginGateFailsClosed()
+    {
+        var directory = TempDirectory();
+        try
+        {
+            var targetA = new DisplayColorTarget(MonitorA, @"\\.\DISPLAY1");
+            var source = WriteMinimalIcc(directory, "base.icc");
+
+            // Own-origin v2 file passes.
+            var own = Path.Combine(directory, "own.icc");
+            IccRgbGainProfileWriter.Create(source, own, new RgbGainAdjustment(80, 90, 110), MonitorA);
+            WindowsDisplayColorProfileService.EnsureGeneratedProfileOrigin(own, targetA);
+
+            // Foreign-origin v2 file is refused.
+            var foreign = Path.Combine(directory, "foreign.icc");
+            IccRgbGainProfileWriter.Create(source, foreign, new RgbGainAdjustment(80, 90, 110), MonitorB);
+            Check.Throws<InvalidOperationException>(() =>
+                WindowsDisplayColorProfileService.EnsureGeneratedProfileOrigin(foreign, targetA));
+
+            // Stripped-metadata copy (mcRG shrunk to v1 shape, generated-looking name) is refused.
+            var stripped = Path.Combine(directory, "MonitorControl-RGB-stripped.icc");
+            File.Copy(own, stripped);
+            var bytes = File.ReadAllBytes(stripped);
+            var tagCount = BinaryPrimitives.ReadUInt32BigEndian(bytes.AsSpan(128, 4));
+            for (var i = 0; i < tagCount; i++)
+            {
+                var entry = 132 + i * 12;
+                if (Encoding.ASCII.GetString(bytes.AsSpan(entry, 4)) == "mcRG")
+                    BinaryPrimitives.WriteUInt32BigEndian(bytes.AsSpan(entry + 8, 4), 16);
+            }
+            File.WriteAllBytes(stripped, bytes);
+            Check.Throws<InvalidOperationException>(() =>
+                WindowsDisplayColorProfileService.EnsureGeneratedProfileOrigin(stripped, targetA));
+
+            // Unreadable file with a generated-looking name fails closed; a plain unreadable
+            // user file passes the gate (and fails later at its own validation).
+            var garbageGenerated = Path.Combine(directory, "MonitorControl-RGB-garbage.icc");
+            File.WriteAllBytes(garbageGenerated, [1, 2, 3]);
+            Check.Throws<InvalidOperationException>(() =>
+                WindowsDisplayColorProfileService.EnsureGeneratedProfileOrigin(garbageGenerated, targetA));
+            var garbagePlain = Path.Combine(directory, "user.icc");
+            File.WriteAllBytes(garbagePlain, [1, 2, 3]);
+            WindowsDisplayColorProfileService.EnsureGeneratedProfileOrigin(garbagePlain, targetA);
         }
         finally { Directory.Delete(directory, recursive: true); }
     }

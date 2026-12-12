@@ -111,7 +111,6 @@ public sealed partial class ControlViewModel : ObservableObject
         if (ImportDisplayColorProfileCommand is AsyncCommand import) import.RaiseCanExecuteChanged();
         if (DeleteGeneratedRgbProfileCommand is AsyncCommand delete) delete.RaiseCanExecuteChanged();
         if (ApplyDisplayColorProfileCommand is AsyncCommand apply) apply.RaiseCanExecuteChanged();
-        if (RestoreDisplayColorProfileCommand is AsyncCommand restore) restore.RaiseCanExecuteChanged();
     }
 
     private static (string Name, uint Minimum, VcpValueOption[] Options) Describe(byte code) => code switch

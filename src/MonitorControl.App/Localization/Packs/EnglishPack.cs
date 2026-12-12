@@ -311,7 +311,7 @@ internal static class EnglishPack
             ["输出未变化，跳过写入（{0}）。"] = "Output unchanged, so no write was needed ({0}).",
             ["刷新列表"] = "Refresh list",
             ["退出"] = "Exit",
-            ["拖动停止后会临时预览颜色；点击应用时可命名并保存 SDR RGB ICC profile。100% 为中性，范围 50–150%。首次应用会保存原始 ICC，可随时恢复。HDR 模式暂不支持此校准方式。"] = "Releasing the slider previews the color temporarily; applying lets you name and save an SDR RGB ICC profile. 100% is neutral, range 50–150%. The first apply saves the original ICC, which can be restored at any time. HDR is not supported by this calibration method yet.",
+            ["拖动停止后会临时预览颜色；点击应用时可命名并保存 SDR RGB ICC profile。100% 为中性，范围 50–150%。首次调整会保存原始 ICC 作为基底。HDR 模式暂不支持此校准方式。"] = "Releasing the slider previews the color temporarily; applying lets you name and save an SDR RGB ICC profile. 100% is neutral, range 50–150%. The first adjustment saves the original ICC as the base. HDR is not supported by this calibration method yet.",
             ["无法识别时区“{0}”。"] = "Unrecognized time zone \"{0}\".",
             ["写入失败：{0}"] = "Write failed: {0}",
             ["已按位置重新生成{0}（{1}）{2}。"] = "Regenerated {0} for this location ({1}){2}.",

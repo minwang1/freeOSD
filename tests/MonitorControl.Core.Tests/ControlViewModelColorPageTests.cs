@@ -109,7 +109,6 @@ internal static class ControlViewModelColorPageTests
         // so shared-GDI-name routing tests can tell the two monitors' files apart.
         public Dictionary<string, List<DisplayColorProfile>> ProfilesByDisplay { get; } = new();
         public Dictionary<string, string?> ActiveByDisplay { get; } = new();
-        public Dictionary<string, bool> HasOriginalByDisplay { get; } = new();
         public static string KeyOf(string slotId, string displayName) => slotId + "\n" + displayName;
         private static string KeyOf(DisplayColorTarget target) => KeyOf(target.Id.Value, target.DisplayName);
         public DisplayColorPipelineCapabilities PipelineCapabilities { get; set; } = Capabilities(true);
@@ -123,7 +122,6 @@ internal static class ControlViewModelColorPageTests
         public Exception? RestorePreviewFailure { get; set; }
         private int _restorePreviewAttempts;
         public int RestorePreviewAttempts { get { lock (_gate) return _restorePreviewAttempts; } }
-        public int RestoreOriginalCalls { get; private set; }
 
         public int PreviewCount { get { lock (_gate) return _previewCalls.Count; } }
         public IReadOnlyList<(string Display, RgbGainAdjustment Gains)> PreviewCallsSnapshot()
@@ -145,7 +143,6 @@ internal static class ControlViewModelColorPageTests
                 _appliedRgb.Clear();
                 _appliedProfiles.Clear();
                 _deletedProfiles.Clear();
-                RestoreOriginalCalls = 0;
             }
         }
 
@@ -247,15 +244,6 @@ internal static class ControlViewModelColorPageTests
             }
             return Task.CompletedTask;
         }
-
-        public Task RestoreOriginalProfileAsync(DisplayColorTarget target, CancellationToken cancellationToken = default)
-        {
-            lock (_gate) RestoreOriginalCalls++;
-            return Task.CompletedTask;
-        }
-
-        public Task<bool> HasOriginalProfileAsync(DisplayColorTarget target, CancellationToken cancellationToken = default)
-            => Task.FromResult(HasOriginalByDisplay.TryGetValue(KeyOf(target), out var value) && value);
     }
 
     private sealed class FakeAppearanceApplier : IAppearanceSettingsApplier
@@ -423,7 +411,6 @@ internal static class ControlViewModelColorPageTests
         Check.True(harness.Vm.IsDisplayColorProfileSupported);
         Check.True(harness.Vm.ApplyRgbAdjustmentCommand.CanExecute(null),
             "supported VCGT + calibration loader + no HDR should allow RGB apply");
-        Check.False(harness.Vm.HasOriginalDisplayColorProfile);
     }
 
     /// <summary>A display with no associated profiles loads an empty list and no selection.</summary>
@@ -767,7 +754,6 @@ internal static class ControlViewModelColorPageTests
         Check.Equal(100, harness.Vm.RedRgbGainPercent);
         Check.Equal(0, harness.Vm.DisplayColorProfiles.Count);
         Check.True(harness.Vm.SelectedDisplayColorProfile is null);
-        Check.False(harness.Vm.HasOriginalDisplayColorProfile);
 
         gate.SetResult();
         await harness.WaitForColorIdleAsync();
@@ -1300,7 +1286,8 @@ internal static class ControlViewModelColorPageTests
                 "foreign-origin preset saved");
             var foreign = (await harness.Profiles.LoadAllAsync()).First(p => p.Name == "ForeignCapture");
             Check.True(foreign.RgbGainAdjustment is null, "foreign gains must not be captured as this monitor's preset gains");
-            Check.Equal(activeFile, foreign.ColorProfilePath);
+            Check.True(foreign.ColorProfilePath is null,
+                "foreign generated path must not be stored either — it could never apply, and storing it fakes a successful color capture");
 
             harness.InspectionOrigin = _ => MonitorColorIdentity.Hash16(new MonitorId(SlotA));
             harness.Vm.ProfileName = "OwnCapture";

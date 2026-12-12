@@ -9,10 +9,12 @@ namespace MonitorControl.Core.Services;
 /// SHA-256 over the monitor's stable identity string (<see cref="MonitorId.Value"/>).
 /// The same token is embedded in generated filenames, the per-monitor local-copy directory,
 /// and the <c>mcRG</c> v2 ICC tag, so every layer compares the same value. The full
-/// <see cref="MonitorId.Value"/> (including any <c>+cN</c> twin suffix) is hashed — twins that
-/// share a stable key share color files, exactly as they share preset/curve storage
-/// (see docs/monitor-identity-and-isolation.md). This is a provenance token, not a secret:
-/// it proves which monitor a file was generated for, it does not authenticate the file.
+/// <see cref="MonitorId.Value"/> (including any <c>+cN</c> twin suffix) is hashed, following
+/// preset/curve keying exactly: co-present serial-less twins get distinct tokens and cannot
+/// use each other's files; a lone unit uses the bare key and therefore shares the token any
+/// lone unit of that model would produce (see docs/monitor-identity-and-isolation.md).
+/// This is a provenance token, not a secret: it proves which monitor a file was generated
+/// for, it does not authenticate the file.
 /// </summary>
 public static class MonitorColorIdentity
 {

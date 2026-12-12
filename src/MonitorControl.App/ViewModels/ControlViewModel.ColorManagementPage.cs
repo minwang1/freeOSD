@@ -17,7 +17,7 @@ public sealed partial class ControlViewModel
     // see docs/color-page-unidirectional-data-flow.md):
     // stored truth is _displayColorProfilesSnapshot + _selectedDisplayColorProfile, the RGB draft
     // triple, the applied mirror (_applied* + _hasKnownAppliedRgbGains), the pipeline capability
-    // booleans, _hasOriginalDisplayColorProfile and the four status strings. Everything else the
+    // booleans and the four status strings. Everything else the
     // page shows — Can* gates, labels, IsRgbAdjustmentPending — is derived and is notified only
     // from NotifyColorManagementDerivedState. RefreshColorManagementPageState is the single
     // rebuild entry point; it rebuilds the visible collection from the snapshot and restores the
@@ -53,7 +53,6 @@ public sealed partial class ControlViewModel
     private bool _supportsVcgtAdjustment;
     private bool _calibrationLoaderEnabled;
     private string _rgbGainStatus = DefaultRgbGainStatus;
-    private bool _hasOriginalDisplayColorProfile;
     // While the color page state is rebuilt, bound pickers push write-backs (selection changes
     // from collection swaps) into the intent setter; those must be ignored so a rebuild can never
     // re-inspect or otherwise act as a side effect. Same-thread re-entry is handled by the flag;
@@ -202,14 +201,12 @@ public sealed partial class ControlViewModel
     public ICommand ApplyRgbAdjustmentCommand { get; }
     public ICommand ResetRgbAdjustmentCommand { get; }
     public bool IsDisplayColorProfileSupported => _displayColorProfileService?.IsSupported == true;
-    public bool HasOriginalDisplayColorProfile { get => _hasOriginalDisplayColorProfile; private set => SetField(ref _hasOriginalDisplayColorProfile, value); }
     /// <summary>Derived enablement for the RGB sliders: a monitor must be selected (and support reported).</summary>
     public bool CanEditRgbAdjustment => IsDisplayColorProfileSupported && SelectedMonitor is not null;
     /// <summary>Derived enablement for the profile picker: a monitor must be selected (and support reported).</summary>
     public bool CanSelectDisplayColorProfile => IsDisplayColorProfileSupported && SelectedMonitor is not null;
     public ICommand RefreshDisplayColorProfilesCommand { get; }
     public ICommand ApplyDisplayColorProfileCommand { get; }
-    public ICommand RestoreDisplayColorProfileCommand { get; }
     public ICommand ImportDisplayColorProfileCommand { get; }
     public ICommand DeleteGeneratedRgbProfileCommand { get; }
     public bool CanDeleteSelectedGeneratedRgbProfile => _displayColorProfileService?.IsSupported == true &&
@@ -281,14 +278,12 @@ public sealed partial class ControlViewModel
         OnPropertyChanged(nameof(IsRgbAdjustmentPending));
         OnPropertyChanged(nameof(RgbGainPendingStatus));
         OnPropertyChanged(nameof(IsDisplayColorProfileSupported));
-        OnPropertyChanged(nameof(HasOriginalDisplayColorProfile));
         OnPropertyChanged(nameof(CanEditRgbAdjustment));
         OnPropertyChanged(nameof(CanSelectDisplayColorProfile));
         OnPropertyChanged(nameof(CanDeleteSelectedGeneratedRgbProfile));
         OnPropertyChanged(nameof(HasPendingRgbPreview));
         if (RefreshDisplayColorProfilesCommand is AsyncCommand refresh) refresh.RaiseCanExecuteChanged();
         if (ApplyDisplayColorProfileCommand is AsyncCommand apply) apply.RaiseCanExecuteChanged();
-        if (RestoreDisplayColorProfileCommand is AsyncCommand restore) restore.RaiseCanExecuteChanged();
         if (ImportDisplayColorProfileCommand is AsyncCommand import) import.RaiseCanExecuteChanged();
         if (DeleteGeneratedRgbProfileCommand is AsyncCommand delete) delete.RaiseCanExecuteChanged();
         if (ApplyRgbAdjustmentCommand is AsyncCommand applyRgb) applyRgb.RaiseCanExecuteChanged();
@@ -311,7 +306,6 @@ public sealed partial class ControlViewModel
         SetAppliedRgbGainsCore(RgbGainAdjustment.Neutral, known: false);
         _supportsVcgtAdjustment = false;
         _calibrationLoaderEnabled = false;
-        _hasOriginalDisplayColorProfile = false;
         _isRgbGainDraftDirty = false;
         _displayColorProfileStatus = DefaultColorProfileStatus;
         _displayColorProfileInspectionStatus = DefaultColorProfileInspectionStatus;

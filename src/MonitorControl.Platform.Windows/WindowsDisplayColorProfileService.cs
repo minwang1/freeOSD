@@ -166,6 +166,9 @@ public sealed class WindowsDisplayColorProfileService : IDisplayColorProfileServ
             var backups = await LoadBackupsAsync(cancellationToken).ConfigureAwait(false);
             var sourcePath = backups.TryGetValue(displayTarget.Id.Value, out var backup) ? backup.OriginalProfilePath : activePath;
             if (!File.Exists(sourcePath)) throw new FileNotFoundException("The original ICC profile used as the RGB-adjustment base is unavailable.", sourcePath);
+            // The base must not be another monitor's generated file: deriving from it would
+            // compound its baked-in gains into this monitor's new profile under our own stamp.
+            EnsureGeneratedProfileOrigin(sourcePath, displayTarget);
             var contentHash = Convert.ToHexString(SHA256.HashData(await File.ReadAllBytesAsync(sourcePath, cancellationToken).ConfigureAwait(false))).ToLowerInvariant();
             return GeneratedRgbProfileFileName.DefaultName(MonitorColorIdentity.Hash16(displayTarget.Id), contentHash, gains);
         }
@@ -284,6 +287,9 @@ public sealed class WindowsDisplayColorProfileService : IDisplayColorProfileServ
             var sourceProfilePath = hadBackup ? savedBackup!.OriginalProfilePath : previousActivePath;
             if (!File.Exists(sourceProfilePath))
                 throw new FileNotFoundException("The original ICC profile used as the RGB-adjustment base is no longer available.", sourceProfilePath);
+            // Same provenance gate as GetDefaultRgbProfileFileNameAsync: never derive this
+            // monitor's profile from another monitor's generated file.
+            EnsureGeneratedProfileOrigin(sourceProfilePath, displayTarget);
 
             var contentHash = Convert.ToHexString(SHA256.HashData(await File.ReadAllBytesAsync(sourceProfilePath, cancellationToken).ConfigureAwait(false))).ToLowerInvariant();
             var identityHash16 = MonitorColorIdentity.Hash16(displayTarget.Id);
@@ -438,43 +444,6 @@ public sealed class WindowsDisplayColorProfileService : IDisplayColorProfileServ
         finally { _gate.Release(); }
     }
 
-    public async Task RestoreOriginalProfileAsync(DisplayColorTarget displayTarget, CancellationToken cancellationToken = default)
-    {
-        EnsureSupported();
-        await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
-        try
-        {
-            var backups = await LoadBackupsAsync(cancellationToken).ConfigureAwait(false);
-            if (!backups.TryGetValue(displayTarget.Id.Value, out var backup)) throw new InvalidOperationException("There is no saved original profile for this display.");
-            var target = ResolveTarget(displayTarget);
-            var associatedProfiles = GetProfilesAsync(displayTarget, cancellationToken).GetAwaiter().GetResult();
-            if (!associatedProfiles.Any(profile => PathsEqual(profile.Path, backup.OriginalProfilePath)))
-            {
-                var associateResult = Native.ColorProfileAddDisplayAssociation(backup.Scope, backup.OriginalProfilePath, target.AdapterId, target.SourceId, false, false);
-                EnsureHResult(associateResult, "Windows could not associate the original display profile for restoration");
-            }
-            var result = Native.ColorProfileSetDisplayDefaultAssociation(backup.Scope, backup.OriginalProfilePath, ProfileTypeIcc, ProfileSubtypeNone, target.AdapterId, target.SourceId);
-            EnsureHResult(result, "Windows could not set the original display profile as the default");
-            foreach (var profile in GetProfilesAsync(displayTarget, cancellationToken).GetAwaiter().GetResult())
-            {
-                if (!backup.OriginalAssociatedProfiles.Any(path => PathsEqual(path, profile.Path)))
-                    Native.ColorProfileRemoveDisplayAssociation(backup.Scope, profile.Path, target.AdapterId, target.SourceId, false);
-            }
-            var actual = GetActivePath(target, backup.Scope);
-            if (!PathsEqual(actual, backup.OriginalProfilePath))
-                throw new InvalidOperationException($"Original profile restoration could not be verified. Expected '{backup.OriginalProfilePath}', actual '{actual}'.");
-            backups.Remove(displayTarget.Id.Value);
-            await SaveBackupsAsync(backups, cancellationToken).ConfigureAwait(false);
-        }
-        finally { _gate.Release(); }
-    }
-
-    public async Task<bool> HasOriginalProfileAsync(DisplayColorTarget displayTarget, CancellationToken cancellationToken = default)
-    {
-        var backups = await LoadBackupsAsync(cancellationToken).ConfigureAwait(false);
-        return backups.ContainsKey(displayTarget.Id.Value);
-    }
-
     public async Task DeleteGeneratedRgbProfileAsync(DisplayColorTarget displayTarget, string profilePath, CancellationToken cancellationToken = default)
     {
         EnsureSupported();
@@ -500,10 +469,10 @@ public sealed class WindowsDisplayColorProfileService : IDisplayColorProfileServ
 
             var targetsWithKeys = GetActiveTargetsWithKeys();
             var targets = targetsWithKeys.Select(item => item.Display).ToArray();
-            if (!targets.Any(target => string.Equals(target.DisplayName, displayTarget.DisplayName, StringComparison.OrdinalIgnoreCase)))
-                throw new InvalidOperationException($"Could not find active display '{displayTarget.DisplayName}'.");
-            if (!(await GetProfilesAsync(displayTarget, cancellationToken).ConfigureAwait(false)).Any(profile => PathsEqual(profile.Path, fullPath)))
-                throw new InvalidOperationException("The selected profile is not associated with this display.");
+            // The requesting display must still resolve (identity-verified), but the file need
+            // not still be associated with it: a retry after a failed uninstall lands here with
+            // associations already removed, and must be allowed to finish the job.
+            _ = ResolveTarget(displayTarget);
             var backups = await LoadBackupsAsync(cancellationToken).ConfigureAwait(false);
             var protectedPaths = backups.Values
                 .SelectMany(backup => new[] { backup.OriginalProfilePath }.Concat(backup.OriginalAssociatedProfiles))
@@ -615,24 +584,61 @@ public sealed class WindowsDisplayColorProfileService : IDisplayColorProfileServ
     /// Resolves the requested monitor to one Windows display path, verified by stable identity:
     /// candidates share the GDI name, and only the candidate whose EDID stable key equals the
     /// requested <see cref="DisplayColorTarget.Id"/> may be used. A name-only first match is
-    /// never accepted for verifiable identities (two physical monitors can share one GDI name).
-    /// Slot-fallback identities (session-only, unverifiable) route only when exactly one
-    /// candidate exists — the same session semantics presets/curves already have for them.
+    /// never accepted when the enumeration actually identified the candidates (two physical
+    /// monitors can share one GDI name). Slot-fallback identities (session-only, unverifiable)
+    /// route only when exactly one candidate exists — the same session semantics
+    /// presets/curves already have for them.
     /// </summary>
     private static TargetDisplay ResolveTarget(DisplayColorTarget displayTarget)
     {
-        var candidates = GetActiveTargetsWithKeys()
-            .Where(item => string.Equals(item.Display.DisplayName, displayTarget.DisplayName, StringComparison.OrdinalIgnoreCase))
-            .ToArray();
-        if (candidates.Length == 0)
+        var withKeys = GetActiveTargetsWithKeys();
+        var simple = withKeys.Select(item => (item.Display.DisplayName, item.StableKey)).ToArray();
+        var index = ChooseCandidateIndex(displayTarget, simple);
+        var chosen = withKeys[index].Display;
+        return new TargetDisplay(chosen.AdapterId, chosen.SourceId);
+    }
+
+    /// <summary>
+    /// Pure candidate decision (headless-testable): find the candidate for
+    /// <paramref name="displayTarget"/> among (GDI name, stable key) pairs.
+    /// Exact stable-key match wins. Otherwise:
+    ///  - slot-fallback identities route when exactly one candidate shares the name;
+    ///  - a single candidate whose key is unknown (identity enumeration missed it this round)
+    ///    also routes — a transient enumeration miss must not brick the color page when the
+    ///    name is unambiguous; a candidate positively identified as a different monitor
+    ///    (known key, not requested) is a genuine mismatch and throws;
+    ///  - anything else (no candidate, or several unidentified candidates) throws.
+    /// </summary>
+    internal static int ChooseCandidateIndex(
+        DisplayColorTarget displayTarget,
+        IReadOnlyList<(string GdiName, string? StableKey)> candidates)
+    {
+        var named = new List<int>();
+        for (var i = 0; i < candidates.Count; i++)
+        {
+            if (string.Equals(candidates[i].GdiName, displayTarget.DisplayName, StringComparison.OrdinalIgnoreCase))
+                named.Add(i);
+        }
+        if (named.Count == 0)
             throw new InvalidOperationException($"Could not find an active Windows display path for '{displayTarget.DisplayName}' (monitor {displayTarget.Id.Value}).");
 
-        var exact = candidates.FirstOrDefault(item =>
-            item.StableKey is not null && string.Equals(item.StableKey, displayTarget.Id.Value, StringComparison.OrdinalIgnoreCase));
-        if (exact.Display is not null) return new TargetDisplay(exact.Display.AdapterId, exact.Display.SourceId);
+        foreach (var index in named)
+        {
+            if (candidates[index].StableKey is not null &&
+                string.Equals(candidates[index].StableKey, displayTarget.Id.Value, StringComparison.OrdinalIgnoreCase))
+                return index;
+        }
 
-        if (!MonitorColorIdentity.IsVerifiable(displayTarget.Id) && candidates.Length == 1)
-            return new TargetDisplay(candidates[0].Display.AdapterId, candidates[0].Display.SourceId);
+        if (named.Count == 1)
+        {
+            var only = candidates[named[0]];
+            if (!MonitorColorIdentity.IsVerifiable(displayTarget.Id) || only.StableKey is null)
+            {
+                if (only.StableKey is null && MonitorColorIdentity.IsVerifiable(displayTarget.Id))
+                    Trace.TraceWarning($"display.icc.identity.unresolved display={displayTarget.DisplayName} monitor={displayTarget.Id.Value}; routing by unique display name");
+                return named[0];
+            }
+        }
 
         throw new InvalidOperationException(
             $"Display '{displayTarget.DisplayName}' does not match monitor identity '{displayTarget.Id.Value}'; refusing to operate on a possibly different display.");
@@ -640,8 +646,9 @@ public sealed class WindowsDisplayColorProfileService : IDisplayColorProfileServ
 
     /// <summary>
     /// Every active display path joined with its EDID stable key (null when no identity could
-    /// be computed for it). The join key is (source adapter, source id) from the same
-    /// DisplayConfig enumeration — never the GDI name alone.
+    /// be computed for it). The join key is target-side (GDI name, target adapter LUID,
+    /// target id) from the same DisplayConfig enumeration: cloned paths share a source but
+    /// have distinct targets, so a source-side join would assign both paths the first key.
     /// </summary>
     private static IReadOnlyList<(ActiveTargetDisplay Display, string? StableKey)> GetActiveTargetsWithKeys()
     {
@@ -650,36 +657,51 @@ public sealed class WindowsDisplayColorProfileService : IDisplayColorProfileServ
         var result = new List<(ActiveTargetDisplay Display, string? StableKey)>(actives.Count);
         foreach (var active in actives)
         {
-            string? stableKey = null;
-            foreach (var pair in keyed)
-            {
-                if (pair.Inputs.SourceId == active.SourceId &&
-                    string.Equals(pair.Inputs.SourceAdapterLuidText, FormatLuid(active.SourceAdapterId), StringComparison.OrdinalIgnoreCase) &&
-                    string.Equals(pair.Inputs.GdiName, active.DisplayName, StringComparison.OrdinalIgnoreCase))
-                {
-                    stableKey = pair.StableKey;
-                    break;
-                }
-            }
-            result.Add((active, stableKey));
+            result.Add((active, FindStableKey(active.DisplayName, FormatLuid(active.AdapterId), active.TargetId, keyed)));
         }
         return result;
+    }
+
+    internal static string? FindStableKey(
+        string gdiName, string targetAdapterLuidText, uint targetId,
+        IReadOnlyList<(TargetKeyInputs Inputs, string StableKey)> keyed)
+    {
+        foreach (var pair in keyed)
+        {
+            if (pair.Inputs.TargetId == targetId &&
+                string.Equals(pair.Inputs.AdapterLuidText, targetAdapterLuidText, StringComparison.OrdinalIgnoreCase) &&
+                string.Equals(pair.Inputs.GdiName, gdiName, StringComparison.OrdinalIgnoreCase))
+                return pair.StableKey;
+        }
+        return null;
     }
 
     private static string FormatLuid(Native.Luid luid) => $"{luid.LowPart:X8}:{luid.HighPart:X8}";
 
     /// <summary>
-    /// Provenance gate for generated files: a file carrying freeOSD gain metadata may be
-    /// applied/imported/deleted only for the monitor whose identity token it embeds.
-    /// Unparseable files pass here and fail at their own later validation points.
+    /// Provenance gate for generated files: a file that is (or claims to be) freeOSD-generated
+    /// may be applied/imported/deleted only for the monitor whose identity token it embeds.
+    /// Fail-closed for generated-looking files: an unreadable file carrying the generated
+    /// name pattern, a stripped <c>mcRG</c> tag, or a v1 tag are all refused. Plain user ICC
+    /// files (no generated pattern, no mcRG tag) pass and keep their later validation.
+    /// Internal for headless tests; the gate itself performs only file IO.
     /// </summary>
-    private static void EnsureGeneratedProfileOrigin(string profilePath, DisplayColorTarget displayTarget)
+    internal static void EnsureGeneratedProfileOrigin(string profilePath, DisplayColorTarget displayTarget)
     {
+        var looksGenerated = Path.GetFileName(profilePath)
+            .StartsWith(GeneratedRgbProfileFileName.Prefix, StringComparison.OrdinalIgnoreCase);
         IccProfileInspection inspection;
         try { inspection = IccProfileInspector.Inspect(profilePath); }
-        catch (Exception ex) when (ex is InvalidDataException or IOException) { return; }
+        catch (Exception ex) when (ex is InvalidDataException or IOException)
+        {
+            if (looksGenerated)
+                throw new InvalidOperationException(
+                    $"The profile appears to be a generated RGB profile but could not be verified for monitor {displayTarget.Id.Value}.", ex);
+            return;
+        }
         var hasGainMetadata = inspection.Tags.Any(tag => tag.Signature == "mcRG");
-        if (hasGainMetadata && !MonitorColorIdentity.MatchesOrigin(inspection.RgbGainOriginIdentityHash, displayTarget.Id))
+        if ((hasGainMetadata || looksGenerated) &&
+            !MonitorColorIdentity.MatchesOrigin(inspection.RgbGainOriginIdentityHash, displayTarget.Id))
             throw new InvalidOperationException(
                 $"The profile was generated for a different display and cannot be used for monitor {displayTarget.Id.Value}.");
     }
@@ -719,7 +741,7 @@ public sealed class WindowsDisplayColorProfileService : IDisplayColorProfileServ
                 ViewGdiDeviceName = string.Empty
             };
             if (Native.DisplayConfigGetDeviceInfo(ref request) == 0)
-                targets.Add(new ActiveTargetDisplay(request.ViewGdiDeviceName, path.Target.AdapterId, path.Source.Id, path.Source.AdapterId));
+                targets.Add(new ActiveTargetDisplay(request.ViewGdiDeviceName, path.Target.AdapterId, path.Source.Id, path.Target.Id));
         }
         return targets;
     }
@@ -745,7 +767,7 @@ public sealed class WindowsDisplayColorProfileService : IDisplayColorProfileServ
         string.Equals(left, right, StringComparison.OrdinalIgnoreCase);
 
     private readonly record struct TargetDisplay(Native.Luid AdapterId, uint SourceId);
-    private sealed record ActiveTargetDisplay(string DisplayName, Native.Luid AdapterId, uint SourceId, Native.Luid SourceAdapterId);
+    private sealed record ActiveTargetDisplay(string DisplayName, Native.Luid AdapterId, uint SourceId, uint TargetId);
 
     private static class Native
     {

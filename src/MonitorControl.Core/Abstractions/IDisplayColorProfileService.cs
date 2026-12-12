@@ -22,6 +22,4 @@ public interface IDisplayColorProfileService
     Task<string> ApplyRgbAdjustmentAsync(DisplayColorTarget target, RgbGainAdjustment gains, string? profileFileName = null, CancellationToken cancellationToken = default);
     Task DeleteGeneratedRgbProfileAsync(DisplayColorTarget target, string profilePath, CancellationToken cancellationToken = default);
     Task ApplyProfileAsync(DisplayColorTarget target, string profilePath, CancellationToken cancellationToken = default);
-    Task RestoreOriginalProfileAsync(DisplayColorTarget target, CancellationToken cancellationToken = default);
-    Task<bool> HasOriginalProfileAsync(DisplayColorTarget target, CancellationToken cancellationToken = default);
 }

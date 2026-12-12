@@ -27,23 +27,43 @@ public sealed class ColorProfileBackupStore(string backupPath)
 
     public string BackupPath => _backupPath;
 
+    /// <summary>
+    /// Loads the store. A missing file is an empty store; a damaged or locked file is an
+    /// error (<see cref="InvalidDataException"/>) — callers must not treat it as empty and
+    /// then save over it, which would overwrite every other monitor's backup with one entry.
+    /// Null/blank entries in hand-damaged JSON are dropped rather than propagated.
+    /// </summary>
     public async Task<Dictionary<string, ColorProfileBackup>> LoadAsync(CancellationToken cancellationToken = default)
     {
         if (!File.Exists(_backupPath)) return new Dictionary<string, ColorProfileBackup>(StringComparer.OrdinalIgnoreCase);
+        Dictionary<string, ColorProfileBackup>? loaded;
         try
         {
             await using var stream = File.OpenRead(_backupPath);
-            var loaded = await JsonSerializer.DeserializeAsync<Dictionary<string, ColorProfileBackup>>(stream, cancellationToken: cancellationToken).ConfigureAwait(false);
-            // Deserialization produces a case-sensitive dictionary; identities compare
-            // case-insensitively everywhere else, so rebuild with the same comparer.
-            return loaded is null
-                ? new Dictionary<string, ColorProfileBackup>(StringComparer.OrdinalIgnoreCase)
-                : new Dictionary<string, ColorProfileBackup>(loaded, StringComparer.OrdinalIgnoreCase);
+            loaded = await JsonSerializer.DeserializeAsync<Dictionary<string, ColorProfileBackup>>(stream, cancellationToken: cancellationToken).ConfigureAwait(false);
         }
         catch (Exception ex) when (ex is JsonException or IOException)
         {
-            // A damaged backup file must never block the page; worst case there is no restore point.
-            return new Dictionary<string, ColorProfileBackup>(StringComparer.OrdinalIgnoreCase);
+            throw new InvalidDataException($"The color profile backup store could not be read ({_backupPath}); refusing to overwrite it.", ex);
+        }
+        if (loaded is null) return new Dictionary<string, ColorProfileBackup>(StringComparer.OrdinalIgnoreCase);
+        try
+        {
+            // Deserialization produces a case-sensitive dictionary; identities compare
+            // case-insensitively everywhere else, so rebuild with the same comparer.
+            // Case-duplicate keys in damaged JSON surface here as ArgumentException.
+            var result = new Dictionary<string, ColorProfileBackup>(StringComparer.OrdinalIgnoreCase);
+            foreach (var (key, value) in loaded)
+            {
+                if (value is null || string.IsNullOrWhiteSpace(value.OriginalProfilePath)) continue;
+                if (!result.TryAdd(key, value))
+                    throw new InvalidDataException($"The color profile backup store contains duplicate keys for '{key}' ({_backupPath}); refusing to overwrite it.");
+            }
+            return result;
+        }
+        catch (ArgumentException ex)
+        {
+            throw new InvalidDataException($"The color profile backup store is damaged ({_backupPath}); refusing to overwrite it.", ex);
         }
     }
 

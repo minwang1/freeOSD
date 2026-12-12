@@ -77,6 +77,7 @@ public sealed partial class ControlViewModel : ObservableObject
                 activeMode.RefreshRateDenominator, activeMode.ScanLineOrdering, activeMode.Orientation);
             RgbGainAdjustment? rgb = null;
             string? colorProfilePath = null;
+            var foreignColorSkipped = false;
             bool? hdrEnabled = null;
             if (_displaySettingsBackend is not null && IsHdrSupported)
             {
@@ -92,16 +93,19 @@ public sealed partial class ControlViewModel : ObservableObject
                     {
                         var inspection = await Task.Run(() => InspectColorProfile(activePath));
                         // 溯源门（与页面采纳一致）：只有本屏生成的活动配置才把增益存入预设；
-                        // 他方生成文件只存其路径，应用时由平台溯源门拒绝跨屏套用。
+                        // 他方生成文件（或无溯源的旧版生成文件）两者都不存——存路径也注定被
+                        // 平台应用门拒绝，只会留下一个永远应用失败的预设还误报保存成功。
+                        // 普通用户 ICC（无 mcRG）仍按路径保存。
+                        var hasGainMetadata = inspection.Tags.Any(tag => tag.Signature == "mcRG");
                         if (inspection.RgbGainAdjustment is { } appliedRgb &&
                             MonitorColorIdentity.MatchesOrigin(inspection.RgbGainOriginIdentityHash, monitor.Id))
                             rgb = appliedRgb;
-                        else
+                        else if (hasGainMetadata || inspection.RgbGainAdjustment is not null)
                         {
-                            colorProfilePath = activePath;
-                            if (inspection.RgbGainAdjustment is not null)
-                                DiagnosticLog.Write("WARN", "profile.capture.icc-origin-mismatch", $"profile={ProfileName.Trim()}; colorProfile={activePath}; action=save-active-profile-path");
+                            foreignColorSkipped = true;
+                            DiagnosticLog.Write("WARN", "profile.capture.icc-origin-mismatch", $"profile={ProfileName.Trim()}; colorProfile={activePath}; action=skip-color-settings");
                         }
+                        else colorProfilePath = activePath;
                     }
                     catch (Exception inspectionException)
                     {
@@ -116,7 +120,9 @@ public sealed partial class ControlViewModel : ObservableObject
             }
             if (values.Count == 0 && rgb is null && colorProfilePath is null && displayModePreference is null)
             {
-                ProfileStatus = "没有可保存的已确认控件值或当前活动 ICC/RGB 设置。";
+                ProfileStatus = foreignColorSkipped
+                    ? "当前活动配置由其他显示器生成，未保存其颜色设置；且没有可保存的其他设置。"
+                    : "没有可保存的已确认控件值或当前活动 ICC/RGB 设置。";
                 return;
             }
 
@@ -135,7 +141,8 @@ public sealed partial class ControlViewModel : ObservableObject
                 (profile.HdrEnabled is { } savedHdr ? $"及 HDR（{(savedHdr ? "开启" : "关闭")}）" : "") +
                 (profile.RgbGainAdjustment is { } savedRgb ? $"及 RGB（{savedRgb.RedPercent}/{savedRgb.GreenPercent}/{savedRgb.BluePercent}%）" : "") +
                 (profile.ColorProfilePath is { } savedColorPath ? $"及 ICC（{Path.GetFileName(savedColorPath)}）" : "") +
-                (displayModePreference is { } savedMode ? $"及显示模式（{savedMode.Width}×{savedMode.Height} @ {savedMode.RefreshRateNumerator / (double)savedMode.RefreshRateDenominator:0.##} Hz）" : "") + ".";
+                (displayModePreference is { } savedMode ? $"及显示模式（{savedMode.Width}×{savedMode.Height} @ {savedMode.RefreshRateNumerator / (double)savedMode.RefreshRateDenominator:0.##} Hz）" : "") +
+                (foreignColorSkipped ? "（当前活动配置由其他显示器生成，未保存其颜色设置。）" : "") + ".";
         }
         catch (Exception exception) { ProfileStatus = $"保存预设失败：{exception.Message}"; }
     }
