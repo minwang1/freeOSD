@@ -437,6 +437,46 @@ internal static class ColorMonitorIsolationTests
         finally { Directory.Delete(directory, recursive: true); }
     }
 
+    public static void LocalGeneratedProfilesMergeIntoListing()
+    {
+        var directory = TempDirectory();
+        try
+        {
+            var hashA = MonitorColorIdentity.Hash16(MonitorA);
+            var hashB = MonitorColorIdentity.Hash16(MonitorB);
+            var localDir = Path.Combine(directory, "GeneratedProfiles", hashA);
+            var colorDir = Path.Combine(directory, "color");
+            Directory.CreateDirectory(localDir);
+            Directory.CreateDirectory(colorDir);
+
+            // Own files in the identity subdir and the color dir; foreign and synthetic-base files must stay out.
+            File.WriteAllBytes(Path.Combine(localDir, $"mine-{hashA}.icm"), [1]);
+            File.WriteAllBytes(Path.Combine(localDir, $"other-{hashB}.icm"), [1]);
+            File.WriteAllBytes(Path.Combine(localDir, "system-srgb-base.icc"), [1]);
+            File.WriteAllBytes(Path.Combine(colorDir, $"MonitorControl-RGB-{hashA}-100-100-100.icm"), [1]);
+            File.WriteAllBytes(Path.Combine(colorDir, $"MonitorControl-RGB-{hashB}-100-100-100.icm"), [1]);
+            File.WriteAllBytes(Path.Combine(colorDir, "sRGB2014.icc"), [1]);
+
+            var wcsActive = Path.Combine(colorDir, $"MonitorControl-RGB-{hashA}-100-100-100.icm");
+            var wcsProfiles = new List<DisplayColorProfile>
+            {
+                new("wcs-entry", wcsActive, true)
+            };
+
+            var merged = WindowsDisplayColorProfileService.MergeLocalGeneratedProfiles(
+                wcsProfiles, wcsActive, localDir, colorDir, hashA);
+
+            // WCS entry deduped against the color-dir copy; local own file added; foreign/synthetic/stock stay out.
+            Check.Equal(2, merged.Count);
+            Check.True(merged.Any(p => p.Path.EndsWith($"mine-{hashA}.icm", StringComparison.OrdinalIgnoreCase)));
+            Check.True(merged.Any(p => p.Path == wcsActive && p.IsDefault));
+            Check.False(merged.Any(p => p.Path.Contains(hashB, StringComparison.OrdinalIgnoreCase)));
+            Check.False(merged.Any(p => p.Path.Contains("system-srgb-base", StringComparison.OrdinalIgnoreCase)));
+            Check.False(merged.Any(p => p.Path.Contains("sRGB2014", StringComparison.OrdinalIgnoreCase)));
+        }
+        finally { Directory.Delete(directory, recursive: true); }
+    }
+
     public static void DisplayColorTargetFromDescriptor()
     {
         var monitor = new MonitorDescriptor(MonitorA, "DELL U2415", ConnectionDescription: @"\\.\DISPLAY1");

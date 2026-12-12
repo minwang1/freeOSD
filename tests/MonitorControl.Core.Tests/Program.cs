@@ -213,6 +213,7 @@ internal static class Program
             (nameof(ColorMonitorIsolationTests.RgbBaseProfileFallsBackToSystemSrgb), Sync(ColorMonitorIsolationTests.RgbBaseProfileFallsBackToSystemSrgb)),
             (nameof(ColorMonitorIsolationTests.SyntheticBaseIsAcceptedByWriter), Sync(ColorMonitorIsolationTests.SyntheticBaseIsAcceptedByWriter)),
             (nameof(ColorMonitorIsolationTests.CanAcceptBaseRejectsUnusableProfiles), Sync(ColorMonitorIsolationTests.CanAcceptBaseRejectsUnusableProfiles)),
+            (nameof(ColorMonitorIsolationTests.LocalGeneratedProfilesMergeIntoListing), Sync(ColorMonitorIsolationTests.LocalGeneratedProfilesMergeIntoListing)),
             (nameof(ControlViewModelColorPageTests.InspectionOriginMismatchDoesNotAdoptGains), ControlViewModelColorPageTests.InspectionOriginMismatchDoesNotAdoptGains),
             (nameof(ControlViewModelColorPageTests.InspectionNoOriginGainsNotAdopted), ControlViewModelColorPageTests.InspectionNoOriginGainsNotAdopted),
             (nameof(ControlViewModelColorPageTests.InspectionMatchingOriginAdoptsGains), ControlViewModelColorPageTests.InspectionMatchingOriginAdoptsGains),

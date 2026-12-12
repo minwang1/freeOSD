@@ -61,7 +61,23 @@ public sealed class WindowsDisplayColorProfileService : IDisplayColorProfileServ
                 }
                 if (!profiles.Any(profile => profile.IsDefault) && !string.IsNullOrWhiteSpace(active))
                     profiles.Insert(0, new DisplayColorProfile(Path.GetFileNameWithoutExtension(active), active, true));
-                Trace.TraceInformation($"display.icc.profiles.enumerated display={displayTarget.DisplayName} scope={currentScope} count={count} active={active ?? "<none>"} paths={string.Join("|", profiles.Select(profile => profile.Path))}");
+                // Some displays never list associations in WCS (observed: secondary-source
+                // Dell panel — AddDisplayAssociation succeeds but enumeration stays empty).
+                // Merge this monitor's locally saved generated files so previously saved
+                // profiles remain visible/selectable regardless of WCS listing behavior.
+                try
+                {
+                    var identityHash16 = MonitorColorIdentity.Hash16(displayTarget.Id);
+                    var localDirectory = Path.Combine(
+                        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                        "MonitorControl", "GeneratedProfiles", identityHash16);
+                    profiles = MergeLocalGeneratedProfiles(profiles, active, localDirectory, GetColorDirectory(), identityHash16);
+                }
+                catch (Exception ex)
+                {
+                    Trace.TraceWarning($"display.icc.profiles.local-merge-failed display={displayTarget.DisplayName} error={ex.Message}");
+                }
+                Trace.TraceInformation($"display.icc.profiles.enumerated display={displayTarget.DisplayName} scope={currentScope} count={profiles.Count} active={active ?? "<none>"} paths={string.Join("|", profiles.Select(profile => profile.Path))}");
                 return profiles.OrderByDescending(profile => profile.IsDefault).ThenBy(profile => profile.Name, StringComparer.CurrentCultureIgnoreCase).ToArray();
             }
             finally { if (profileNames != IntPtr.Zero) Native.LocalFree(profileNames); }
@@ -850,6 +866,73 @@ public sealed class WindowsDisplayColorProfileService : IDisplayColorProfileServ
             !MonitorColorIdentity.MatchesOrigin(inspection.RgbGainOriginIdentityHash, displayTarget.Id))
             throw new InvalidOperationException(
                 $"The profile was generated for a different display and cannot be used for monitor {displayTarget.Id.Value}.");
+    }
+
+    /// <summary>
+    /// Merges this monitor's locally saved generated profiles into the WCS association list.
+    /// Sources: the per-identity local-copies directory and the system color directory,
+    /// keeping only files whose names carry this monitor's identity segment
+    /// (<see cref="GeneratedRgbProfileFileName.IsGeneratedFor"/>) — which also excludes the
+    /// synthetic base file and other monitors' generated profiles. Deduplicates by full path
+    /// against the WCS entries; the active profile is marked default. Pure file IO, no Win32
+    /// calls (headless-testable). A failing source directory yields the unmerged remainder.
+    /// </summary>
+    internal static List<DisplayColorProfile> MergeLocalGeneratedProfiles(
+        List<DisplayColorProfile> wcsProfiles,
+        string? activePath,
+        string localGeneratedDirectory,
+        string colorDirectory,
+        string identityHash16)
+    {
+        var merged = new List<DisplayColorProfile>(wcsProfiles);
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var existing in merged)
+        {
+            try { seen.Add(Path.GetFullPath(existing.Path)); }
+            catch (Exception ex) when (ex is ArgumentException or IOException or NotSupportedException) { /* keep entry, just unindexed */ }
+        }
+
+        void Consider(string fullPath)
+        {
+            try
+            {
+                var normalized = Path.GetFullPath(fullPath);
+                if (!seen.Add(normalized)) return;
+                merged.Add(new DisplayColorProfile(
+                    Path.GetFileNameWithoutExtension(normalized), normalized, PathsEqual(normalized, activePath)));
+            }
+            catch (Exception ex) when (ex is ArgumentException or IOException or NotSupportedException)
+            {
+                Trace.TraceWarning($"display.icc.profiles.local-merge-skip path={fullPath} error={ex.Message}");
+            }
+        }
+
+        void ConsiderDirectory(string directory, bool requireOwnSegment)
+        {
+            try
+            {
+                if (!Directory.Exists(directory)) return;
+                foreach (var pattern in new[] { "*.icm", "*.icc" })
+                {
+                    foreach (var file in Directory.EnumerateFiles(directory, pattern, SearchOption.TopDirectoryOnly))
+                    {
+                        if (requireOwnSegment && !GeneratedRgbProfileFileName.IsGeneratedFor(file, identityHash16)) continue;
+                        Consider(file);
+                    }
+                }
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                Trace.TraceWarning($"display.icc.profiles.local-merge-dir-failed dir={directory} error={ex.Message}");
+            }
+        }
+
+        // The identity subdir is ours by construction, but the synthetic base also lives
+        // there and must never surface as a selectable profile — the segment filter on the
+        // color directory applies to both sources for a single uniform rule.
+        ConsiderDirectory(localGeneratedDirectory, requireOwnSegment: true);
+        ConsiderDirectory(colorDirectory, requireOwnSegment: true);
+        return merged;
     }
 
     private static IReadOnlyList<string> GetAssociatedProfilePaths(TargetDisplay target, int scope)
