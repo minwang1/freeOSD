@@ -20,6 +20,8 @@
 - **Restore 保留绕过协调器（有意）**：Core 没有表达「原始备份」的 `SettingValue`/写入器，走协调器需新增 Core 契约，超出页面重构范围；`InvalidateAppliedValueAsync` 语义逐字保留，理由写在流程注释里。
 - **跨文件写者收敛**：预设应用的 RGB 采纳入 partial 的 `AdoptAppliedRgbGains`（镜像+草稿 Core 移动、清脏、写状态、Notify），调用方随后显式 `ScheduleRgbPreview()` 一次——仅当增益与采纳前草稿不同（复审修正：无条件调度会让重复应用相同增益的预设也发预览并覆盖状态行，且对已校准 ramp 重复缩放）；值变化时「预览文案约 350ms 后覆盖预设状态行」仍为既知怪癖（本轮只注明不修）；预设保存捕获的已应用镜像读取走 `GetKnownAppliedRgbGains()` 助手。另：选择意图 setter 忽略 null（同设置页 picker 先例）——编组延迟到达的 null 写回若发生在 Refresh 恢复选中之后，epoch/抑制无法识别，而内部清空选中走核心 setter，不受影响。
 
+- **平台调用携带身份**（后续隔离补强，见 `docs/color-monitor-isolation.md`）：服务接口从裸显示名改为 `DisplayColorTarget`，平台按稳定键校验目标后才操作；生成文件的增益采纳与预设捕获另有溯源门。本页代次守卫仍以 (代次, MonitorId, 显示名) 为准，与平台身份校验互补。
+
 ## 有意行为变化（仅竞态/边缘路径）
 
 1. 过期 load/inspect 结果丢弃而非覆盖（此前可交错写状态）；

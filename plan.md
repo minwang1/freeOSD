@@ -120,7 +120,8 @@ tests/
   3. 将生成的 profile 安装并关联为默认项；沿用现有备份，应用失败立即回滚并读回确认。中性值使用 identity VCGT 曲线。
   4. 加入取消/重置、重复应用、切换显示器和恢复原 profile 的状态处理；只允许逐项删除符合本应用标识的非活动 RGB profile，不删除用户导入 profile。
   5. 由用户在实际显示器上验证单通道及组合调整、恢复、HDR 开关影响，并用日志确认配置文件路径和关联读回；未验证的 GPU/驱动组合明确标为未支持/未验证。
-- RGB 流程稳定后再做：亮度/白点高级校准、基于可信测量元数据的 MHC2/HDR 实机兼容验证、多显示器独立 profile 生命周期。预设/自动化联动已实现但仍需实机验证。任何扩展都不得修改用户原 ICC 或跳过原 profile 恢复。
+- RGB 流程稳定后再做：亮度/白点高级校准、基于可信测量元数据的 MHC2/HDR 实机兼容验证。预设/自动化联动已实现但仍需实机验证。任何扩展都不得修改用户原 ICC 或跳过原 profile 恢复。
+- 多显示器独立色彩文件生命周期已实现隔离（色彩文件按显示器隔离分支，见 `docs/color-monitor-isolation.md`）：生成文件与备份按稳定键身份令牌键控/溯源，他屏文件不可应用、采纳或删除；Windows 实机验证待办。
 - 验收：Windows build 20348+；HDR 关闭且系统 VCGT 能力/校准加载器可用时，RGB 每通道及组合调整能生成独立 VCGT profile、应用并恢复原 profile，日志能确认目标设备和活动 profile；用户已确认颜色可见变化。HDR 下不应用 VCGT。RGB 可见效果在当前 Windows 显示器上已验证；MHC2/HDR 和多显示器效果仍未验证。
 - RGB 参数及当前活动 ICC profile 已纳入保存预设和默认预设自动化路径；前台自动化日志记录规则命中或回退来源，并跳过输入源时不再将其误记为失败；滑块停止后尝试临时 Gamma Ramp 预览，点击应用后才生成带用户确认文件名的 profile；设置页提供单个生成 profile 删除，保护活动项/原始备份。仍需在用户环境验证 ICC/RGB 自动化、临时预览、删除、重启恢复和显示器切换行为。
 - 技术评估见 [`docs/windows-gpu-color-correction-spike.md`](docs/windows-gpu-color-correction-spike.md)。
@@ -257,6 +258,7 @@ P6 发布、性能与旧实现退役
 | 多语言界面（简体中文/繁体中文/英文/西班牙语/日语） | 已实现，待增量构建与实机验证 | 语言清单与词条表改为数据驱动：`LanguageCatalog` 提供全部 `LanguagePack`（`Texts` 精确词条 + `Fragments` 词组级回退 + `ListSeparator` 列表分隔符），`LocalizationService` 只解析当前语言包，XAML 与调用点不变。新增一种语言 = `UiLanguage` 枚举成员 + `LanguageCodes` 持久化代码常量 + 一个语言包文件 + 目录注册一行；选择器、持久化与格式化调用点均不需要按语言分支。已移除全部 `== UiLanguage.English ? … : …` 二元分支与 `Localize2` 兼容壳；持久化改用 `zh-Hans`/`zh-Hant`/`en`/`es`/`ja`，并兼容旧枚举名（`Chinese`/`English`/`TraditionalChinese`）与地区变体。 |
 | 根目录 Git 忽略规则 | 已完成 | 已忽略 .NET `bin/obj`、IDE 文件|
 | 色彩管理页单向数据流（UDF） | 已实现（worktree `refactor/color-page-unidirectional`），增量构建通过，契约检查 264/264，待 Windows 实机验证 | 按设置/预设页轻量模式：快照+选中/草稿/已应用镜像为真存储，单一重建入口 `RefreshColorManagementPageState`，意图 setter + 核心 setter + 写回抑制/epoch；load/inspect/apply/import/restore/delete 全部代次守卫（含提交后复查、`_hasOriginal` 赋值复查、检查捕获含显示器身份、快照与状态文案最终发布、加载期用户选择保留、过期检查恢复默认状态、旧屏预览恢复失败不盖新屏文案），切显示器按 Id 或显示名变化同步重置，检查采纳不再覆盖脏草稿/不再调度预览，弹窗期切屏中止操作。详见 `docs/color-page-unidirectional-data-flow.md`。硬件手工清单（拖动预览→应用→恢复、HDR 门控、双屏 A→B→A、带待定预览退出）未执行。 |
+| 色彩文件显示器隔离 | 已实现（worktree `feat/color-monitor-isolation`，基于色彩页 UDF 分支），增量构建通过，契约检查 277/277，待 Windows 实机验证 | 服务接口改传 `DisplayColorTarget` 并按稳定键校验目标；备份库 v2 按 `MonitorId.Value` 键控（旧按显示名文件不迁移、明确弃置）；生成文件名与 `mcRG` v2 嵌入同一身份哈希（旧 v1 不再采纳）；应用/导入/删除/采纳/预设捕获五处溯源门；双胞胎与槽位回退沿既有语义。详见 `docs/color-monitor-isolation.md`。Windows 双屏实机清单未执行。 |
 | Windows/Linux 后端 | 未开始 | 需契约冻结和后续分派。 |
 | .NET 构建 | 已通过 | `$env:AVALONIA_TELEMETRY_OPTOUT = '1'`；`dotnet build .\MonitorControl.sln --no-restore -m:1 -v:minimal`；0 错误，2 个 NU1900 离线警告。 |
 | C# Core 契约检查 | 已通过（无 build 运行） | `dotnet run --project .\tests\MonitorControl.Core.Tests\MonitorControl.Core.Tests.csproj --no-restore --no-build`；111/111 检查通过。精确命令 `dotnet run --project .\tests\MonitorControl.Core.Tests\MonitorControl.Core.Tests.csproj` 在当前 worktree 报 `生成失败。请修复生成错误并重新运行。`（0 错误），未通过；该项目是无第三方测试依赖的控制台检查器，不是 `dotnet test` 项目。 |
