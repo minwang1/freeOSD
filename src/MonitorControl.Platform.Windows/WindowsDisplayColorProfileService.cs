@@ -168,7 +168,9 @@ public sealed class WindowsDisplayColorProfileService : IDisplayColorProfileServ
             if (!File.Exists(sourcePath)) throw new FileNotFoundException("The original ICC profile used as the RGB-adjustment base is unavailable.", sourcePath);
             // The base must not be another monitor's generated file: deriving from it would
             // compound its baked-in gains into this monitor's new profile under our own stamp.
-            EnsureGeneratedProfileOrigin(sourcePath, displayTarget);
+            // A legacy (v1, unprovenanced) file that IS this display's current active profile
+            // is allowed as the base — it is the user's current state, explicitly adjusted.
+            EnsureBaseProfileOrigin(sourcePath, activePath, displayTarget);
             var contentHash = Convert.ToHexString(SHA256.HashData(await File.ReadAllBytesAsync(sourcePath, cancellationToken).ConfigureAwait(false))).ToLowerInvariant();
             return GeneratedRgbProfileFileName.DefaultName(MonitorColorIdentity.Hash16(displayTarget.Id), contentHash, gains);
         }
@@ -288,8 +290,9 @@ public sealed class WindowsDisplayColorProfileService : IDisplayColorProfileServ
             if (!File.Exists(sourceProfilePath))
                 throw new FileNotFoundException("The original ICC profile used as the RGB-adjustment base is no longer available.", sourceProfilePath);
             // Same provenance gate as GetDefaultRgbProfileFileNameAsync: never derive this
-            // monitor's profile from another monitor's generated file.
-            EnsureGeneratedProfileOrigin(sourceProfilePath, displayTarget);
+            // monitor's profile from another monitor's generated file (legacy current-active
+            // base excepted, see EnsureBaseProfileOrigin).
+            EnsureBaseProfileOrigin(sourceProfilePath, previousActivePath, displayTarget);
 
             var contentHash = Convert.ToHexString(SHA256.HashData(await File.ReadAllBytesAsync(sourceProfilePath, cancellationToken).ConfigureAwait(false))).ToLowerInvariant();
             var identityHash16 = MonitorColorIdentity.Hash16(displayTarget.Id);
@@ -459,13 +462,12 @@ public sealed class WindowsDisplayColorProfileService : IDisplayColorProfileServ
                 throw new InvalidOperationException("Only an installed Monitor Control RGB profile can be deleted here.");
 
             var inspection = IccProfileInspector.Inspect(fullPath);
-            var gains = inspection.RgbGainAdjustment
-                ?? throw new InvalidOperationException("The selected file does not contain Monitor Control RGB metadata.");
-            gains.Validate();
-            // Provenance gate: a generated file may be deleted only by the monitor whose
-            // identity it embeds (v1/unprovenanced files are refused — no legacy adoption).
-            if (!MonitorColorIdentity.MatchesOrigin(inspection.RgbGainOriginIdentityHash, displayTarget.Id))
-                throw new InvalidOperationException("The selected profile was generated for a different display and cannot be deleted here.");
+            // Provenance gate (see ValidateDeletableGeneratedProfile): own-origin v2 files
+            // delete by rights; legacy v1 files delete as cleanup under the association,
+            // protection and activity guards below (and must still be associated with this
+            // display — unlike provenanced files they get no uninstall-retry pass).
+            var gains = ValidateDeletableGeneratedProfile(inspection, Path.GetFileName(fullPath), displayTarget);
+            var legacyUnprovenanced = gains is null;
 
             var targetsWithKeys = GetActiveTargetsWithKeys();
             var targets = targetsWithKeys.Select(item => item.Display).ToArray();
@@ -508,6 +510,9 @@ public sealed class WindowsDisplayColorProfileService : IDisplayColorProfileServ
                 relatedScopes.Add((display, scope, stableKey));
             }
 
+            if (legacyUnprovenanced && relatedScopes.Count == 0)
+                throw new InvalidOperationException("The selected profile is not associated with this display.");
+
             foreach (var (display, scope, _) in relatedScopes)
             {
                 var result = Native.ColorProfileRemoveDisplayAssociation(scope, fullPath, display.AdapterId, display.SourceId, false);
@@ -525,7 +530,7 @@ public sealed class WindowsDisplayColorProfileService : IDisplayColorProfileServ
 
             var localCopy = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "MonitorControl", "GeneratedProfiles", MonitorColorIdentity.Hash16(displayTarget.Id), Path.GetFileName(fullPath));
             if (File.Exists(localCopy)) File.Delete(localCopy);
-            Trace.TraceInformation($"display.icc.rgb.profile.deleted display={displayTarget.DisplayName} profile={fullPath} red={gains.RedPercent} green={gains.GreenPercent} blue={gains.BluePercent}");
+            Trace.TraceInformation($"display.icc.rgb.profile.deleted display={displayTarget.DisplayName} profile={fullPath} red={gains?.RedPercent.ToString() ?? "legacy"} green={gains?.GreenPercent.ToString() ?? "legacy"} blue={gains?.BluePercent.ToString() ?? "legacy"}");
         }
         finally { _gate.Release(); }
     }
@@ -677,6 +682,61 @@ public sealed class WindowsDisplayColorProfileService : IDisplayColorProfileServ
     }
 
     private static string FormatLuid(Native.Luid luid) => $"{luid.LowPart:X8}:{luid.HighPart:X8}";
+
+    /// <summary>
+    /// Provenance gate for the RGB-adjustment <em>base</em> profile. Stricter than a plain
+    /// import in one way, looser in another: a positively foreign (v2, mismatched token) base
+    /// is always refused because deriving from it would compound another display's baked-in
+    /// gains under this monitor's stamp. But a legacy unprovenanced (v1) file that is this
+    /// display's <em>current active</em> profile is allowed: it is the user's present state
+    /// being explicitly adjusted (pre-isolation behavior), and refusing it would block the
+    /// save dialog entirely for machines whose active profile predates v2. A v1 file arriving
+    /// via the backup record (not the current active profile) is still refused.
+    /// </summary>
+    internal static void EnsureBaseProfileOrigin(string sourcePath, string currentActivePath, DisplayColorTarget displayTarget)
+    {
+        var looksGenerated = Path.GetFileName(sourcePath)
+            .StartsWith(GeneratedRgbProfileFileName.Prefix, StringComparison.OrdinalIgnoreCase);
+        var isCurrentActive = PathsEqual(sourcePath, currentActivePath);
+        IccProfileInspection inspection;
+        try { inspection = IccProfileInspector.Inspect(sourcePath); }
+        catch (Exception ex) when (ex is InvalidDataException or IOException)
+        {
+            if (looksGenerated && !isCurrentActive)
+                throw new InvalidOperationException(
+                    $"The RGB adjustment base profile appears to be a generated profile but could not be verified for monitor {displayTarget.Id.Value}.", ex);
+            return;
+        }
+        var hasGainMetadata = inspection.Tags.Any(tag => tag.Signature == "mcRG");
+        if (!hasGainMetadata && !looksGenerated) return;
+        if (MonitorColorIdentity.MatchesOrigin(inspection.RgbGainOriginIdentityHash, displayTarget.Id)) return;
+        if (inspection.RgbGainOriginIdentityHash is null && isCurrentActive) return;
+        throw new InvalidOperationException(
+            $"The RGB adjustment base profile was generated for a different display (or is an unverifiable legacy generated profile that is not currently active); switch the active profile to a non-generated profile first (monitor {displayTarget.Id.Value}).");
+    }
+
+    /// <summary>
+    /// Delete-side validation for generated files. Own-origin v2 files return their gains.
+    /// Legacy v1/unprovenanced generated files return null and are allowed through — deletion
+    /// is cleanup, and the caller still applies the association/protection/activity guards
+    /// (including requiring a current association for legacy files). Positively foreign v2
+    /// files and plain non-generated files are refused.
+    /// </summary>
+    internal static RgbGainAdjustment? ValidateDeletableGeneratedProfile(
+        IccProfileInspection inspection, string fileName, DisplayColorTarget displayTarget)
+    {
+        var looksGenerated = fileName.StartsWith(GeneratedRgbProfileFileName.Prefix, StringComparison.OrdinalIgnoreCase);
+        if (inspection.RgbGainAdjustment is { } gains)
+        {
+            gains.Validate();
+            if (!MonitorColorIdentity.MatchesOrigin(inspection.RgbGainOriginIdentityHash, displayTarget.Id))
+                throw new InvalidOperationException("The selected profile was generated for a different display and cannot be deleted here.");
+            return gains;
+        }
+        var hasGainMetadata = inspection.Tags.Any(tag => tag.Signature == "mcRG");
+        if (hasGainMetadata || looksGenerated) return null;
+        throw new InvalidOperationException("The selected file does not contain Monitor Control RGB metadata.");
+    }
 
     /// <summary>
     /// Provenance gate for generated files: a file that is (or claims to be) freeOSD-generated

@@ -208,6 +208,8 @@ internal static class Program
             (nameof(ColorMonitorIsolationTests.CandidateChoicePrefersExactKeyAndToleratesMissingEnumeration), Sync(ColorMonitorIsolationTests.CandidateChoicePrefersExactKeyAndToleratesMissingEnumeration)),
             (nameof(ColorMonitorIsolationTests.StableKeyJoinUsesTargetSideIdentity), Sync(ColorMonitorIsolationTests.StableKeyJoinUsesTargetSideIdentity)),
             (nameof(ColorMonitorIsolationTests.GeneratedOriginGateFailsClosed), Sync(ColorMonitorIsolationTests.GeneratedOriginGateFailsClosed)),
+            (nameof(ColorMonitorIsolationTests.BaseGateAllowsLegacyActiveBaseButRefusesForeign), Sync(ColorMonitorIsolationTests.BaseGateAllowsLegacyActiveBaseButRefusesForeign)),
+            (nameof(ColorMonitorIsolationTests.DeletableGeneratedProfileValidation), Sync(ColorMonitorIsolationTests.DeletableGeneratedProfileValidation)),
             (nameof(ControlViewModelColorPageTests.InspectionOriginMismatchDoesNotAdoptGains), ControlViewModelColorPageTests.InspectionOriginMismatchDoesNotAdoptGains),
             (nameof(ControlViewModelColorPageTests.InspectionNoOriginGainsNotAdopted), ControlViewModelColorPageTests.InspectionNoOriginGainsNotAdopted),
             (nameof(ControlViewModelColorPageTests.InspectionMatchingOriginAdoptsGains), ControlViewModelColorPageTests.InspectionMatchingOriginAdoptsGains),

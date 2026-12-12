@@ -292,6 +292,91 @@ internal static class ColorMonitorIsolationTests
         finally { Directory.Delete(directory, recursive: true); }
     }
 
+    /// <summary>Patches a generated file's mcRG tag size down to the legacy v1 shape (16 bytes).</summary>
+    private static void StripToLegacyV1(string path)
+    {
+        var bytes = File.ReadAllBytes(path);
+        var tagCount = BinaryPrimitives.ReadUInt32BigEndian(bytes.AsSpan(128, 4));
+        for (var i = 0; i < tagCount; i++)
+        {
+            var entry = 132 + i * 12;
+            if (Encoding.ASCII.GetString(bytes.AsSpan(entry, 4)) == "mcRG")
+                BinaryPrimitives.WriteUInt32BigEndian(bytes.AsSpan(entry + 8, 4), 16);
+        }
+        File.WriteAllBytes(path, bytes);
+    }
+
+    public static void BaseGateAllowsLegacyActiveBaseButRefusesForeign()
+    {
+        var directory = TempDirectory();
+        try
+        {
+            var targetA = new DisplayColorTarget(MonitorA, @"\\.\DISPLAY1");
+            var source = WriteMinimalIcc(directory, "base.icc");
+
+            // Legacy v1 file that IS the current active profile: allowed as adjustment base.
+            var legacyActive = Path.Combine(directory, "MonitorControl-RGB-legacy.icc");
+            IccRgbGainProfileWriter.Create(source, legacyActive, new RgbGainAdjustment(80, 90, 110), MonitorA);
+            StripToLegacyV1(legacyActive);
+            WindowsDisplayColorProfileService.EnsureBaseProfileOrigin(legacyActive, legacyActive, targetA);
+
+            // Same legacy file arriving via a backup record (not the current active) is refused.
+            var otherActive = Path.Combine(directory, "plain.icc");
+            File.Copy(source, otherActive);
+            Check.Throws<InvalidOperationException>(() =>
+                WindowsDisplayColorProfileService.EnsureBaseProfileOrigin(legacyActive, otherActive, targetA));
+
+            // Positively foreign v2 base is refused even when it is the current active profile.
+            var foreignActive = Path.Combine(directory, "MonitorControl-RGB-foreign.icc");
+            IccRgbGainProfileWriter.Create(source, foreignActive, new RgbGainAdjustment(80, 90, 110), MonitorB);
+            Check.Throws<InvalidOperationException>(() =>
+                WindowsDisplayColorProfileService.EnsureBaseProfileOrigin(foreignActive, foreignActive, targetA));
+
+            // Own v2 active base passes; plain profiles pass anywhere.
+            var ownActive = Path.Combine(directory, "MonitorControl-RGB-own.icc");
+            IccRgbGainProfileWriter.Create(source, ownActive, new RgbGainAdjustment(80, 90, 110), MonitorA);
+            WindowsDisplayColorProfileService.EnsureBaseProfileOrigin(ownActive, ownActive, targetA);
+            WindowsDisplayColorProfileService.EnsureBaseProfileOrigin(otherActive, foreignActive, targetA);
+        }
+        finally { Directory.Delete(directory, recursive: true); }
+    }
+
+    public static void DeletableGeneratedProfileValidation()
+    {
+        var directory = TempDirectory();
+        try
+        {
+            var targetA = new DisplayColorTarget(MonitorA, @"\\.\DISPLAY1");
+            var source = WriteMinimalIcc(directory, "base.icc");
+
+            var own = Path.Combine(directory, "MonitorControl-RGB-own.icc");
+            IccRgbGainProfileWriter.Create(source, own, new RgbGainAdjustment(80, 90, 110), MonitorA);
+            var ownGains = WindowsDisplayColorProfileService.ValidateDeletableGeneratedProfile(
+                IccProfileInspector.Inspect(own), Path.GetFileName(own), targetA);
+            Check.Equal(new RgbGainAdjustment(80, 90, 110), ownGains);
+
+            var foreign = Path.Combine(directory, "MonitorControl-RGB-foreign.icc");
+            IccRgbGainProfileWriter.Create(source, foreign, new RgbGainAdjustment(80, 90, 110), MonitorB);
+            Check.Throws<InvalidOperationException>(() =>
+                WindowsDisplayColorProfileService.ValidateDeletableGeneratedProfile(
+                    IccProfileInspector.Inspect(foreign), Path.GetFileName(foreign), targetA));
+
+            // Legacy v1 generated file: deletable as cleanup (null gains; association and
+            // protection guards in the caller still apply).
+            var legacy = Path.Combine(directory, "MonitorControl-RGB-legacy.icc");
+            IccRgbGainProfileWriter.Create(source, legacy, new RgbGainAdjustment(80, 90, 110), MonitorA);
+            StripToLegacyV1(legacy);
+            Check.True(WindowsDisplayColorProfileService.ValidateDeletableGeneratedProfile(
+                IccProfileInspector.Inspect(legacy), Path.GetFileName(legacy), targetA) is null);
+
+            // A plain profile with no metadata at all is not deletable through this path.
+            Check.Throws<InvalidOperationException>(() =>
+                WindowsDisplayColorProfileService.ValidateDeletableGeneratedProfile(
+                    IccProfileInspector.Inspect(source), Path.GetFileName(source), targetA));
+        }
+        finally { Directory.Delete(directory, recursive: true); }
+    }
+
     public static void DisplayColorTargetFromDescriptor()
     {
         var monitor = new MonitorDescriptor(MonitorA, "DELL U2415", ConnectionDescription: @"\\.\DISPLAY1");
