@@ -59,6 +59,8 @@
 
 无硬件测试覆盖 WCS 调用。待实机确认：双屏上 A 生成的配置在 B 上不可应用/不采纳增益、预设捕获在 B 上跳过颜色设置并给出提示；同自定义名异增益双屏共存；基底为他方生成文件时拒绝派生；删被他屏关联的文件被拒、卸载失败后可重试删除；共用 GDI 名的双屏操作路由到选中物理屏（不可辨时大声失败）；Gamma Ramp 预览在克隆拓扑下的恢复。
 
+诊断日志（应用路径）：`display.icc.apply.target` 记录解析出的作用域与双适配器 LUID 及基底；`display.icc.apply.association.attempt/returned` 与 `retry` 记录关联尝试；设默认前后分别记录显卡伽马表摘要（`display.icc.apply.ramp.before` 与 `{stage}.ramp.verdict`，含是否变化、是否与生成文件的 vcgt 期望一致）——某块屏“设默认成功但画面不变”时，看 verdict 的 `changed`/`matchesExpectedVcgt` 即可区分是校准加载器没装载曲线还是曲线本身不对。
+
 ## 恢复原配置功能已删除
 
 复审后用户决定整体去掉「恢复原配置」：界面两个按钮、VM 命令、服务接口 `RestoreOriginalProfileAsync`/`HasOriginalProfileAsync` 与平台实现均已删除。备份库保留，仅作基底选择与删除保护，不再提供回滚入口；需要回到原始配置的路径由用户经 Windows 设置自理。
