@@ -27,12 +27,15 @@ public enum SettingValueKind
 /// <summary>
 /// RGB 增益（完整三通道值，作为单一原子设置仲裁与写入）。
 /// <see cref="ProfileFileName"/> 是承载该增益的 ICC 文件名：<c>null</c> 表示由写入器取默认名。
+/// <see cref="BaseProfilePath"/> 是生成基底文件的路径（来自色彩管理页的基底文件下拉；
+/// 没有自动基底选择，必须由调用方提供；预设捕获的增益不带它，本字段不落盘）。
 /// </summary>
 public readonly record struct RgbGainValue(
     double RedPercent,
     double GreenPercent,
     double BluePercent,
-    string? ProfileFileName = null);
+    string? ProfileFileName = null,
+    string? BaseProfilePath = null);
 
 /// <summary>
 /// 类型化设置值。对外只暴露与 <see cref="SettingId"/> 匹配的访问器，
@@ -84,8 +87,8 @@ public sealed record SettingValue
         new(SettingValueKind.RgbGain, 0, 0, false, null, gain, null);
 
     /// <summary>三通道增益是一个原子值，因此只有一个工厂方法，不接受单通道参数。</summary>
-    public static SettingValue Rgb(double redPercent, double greenPercent, double bluePercent, string? profileFileName = null) =>
-        new(SettingValueKind.RgbGain, 0, 0, false, null, new RgbGainValue(redPercent, greenPercent, bluePercent, profileFileName), null);
+    public static SettingValue Rgb(double redPercent, double greenPercent, double bluePercent, string? profileFileName = null, string? baseProfilePath = null) =>
+        new(SettingValueKind.RgbGain, 0, 0, false, null, new RgbGainValue(redPercent, greenPercent, bluePercent, profileFileName, baseProfilePath), null);
 
     public static SettingValue ProfilePath(string path) =>
         new(SettingValueKind.ProfilePath, 0, 0, false, path, default, null);

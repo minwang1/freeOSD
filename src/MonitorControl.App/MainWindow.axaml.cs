@@ -156,8 +156,8 @@ public partial class MainWindow : Window
                 : null;
         if (this.FindControl<TKCode.Arc.Combobox>("FallbackProfilePicker") is { } fallbackPicker)
             fallbackPicker.TextSelector = static item => (item as MonitorProfile)?.Name;
-        if (this.FindControl<TKCode.Arc.Combobox>("ColorProfilePicker") is { } colorProfilePicker)
-            colorProfilePicker.TextSelector = static item => (item as DisplayColorProfile)?.Name;
+        if (this.FindControl<TKCode.Arc.Combobox>("RgbBaseProfilePicker") is { } baseProfilePicker)
+            baseProfilePicker.TextSelector = static item => (item as DisplayColorProfile)?.Name;
         // Settings pickers are bound to the view model; only their label selectors live here.
         if (this.FindControl<TKCode.Arc.Combobox>("AppearancePicker") is { } appearancePicker)
             appearancePicker.TextSelector = static item => (item as AppearanceOption)?.Label;
@@ -327,8 +327,41 @@ public partial class MainWindow : Window
             Content = new StackPanel { Spacing = 8, Children = { message, fileNameBox, buttons } }
         };
         cancelButton.Click += (_, _) => dialog.Close(false);
-        saveButton.Click += (_, _) => dialog.Close(true);
-        dialog.Opened += (_, _) => { fileNameBox.Focus(); fileNameBox.SelectAll(); };
+        // Validate on save: the dialog stays open with an error row until the name is legal
+        // (or the user cancels). Duplicate names are NOT an error here — the platform resolves
+        // them with a numeric suffix (save.icc, save1.icc → save2.icc) when applying.
+        saveButton.Click += (_, _) =>
+        {
+            try
+            {
+                GeneratedRgbProfileFileName.NormalizeFileName(fileNameBox.Text ?? string.Empty);
+                dialog.Close(true);
+            }
+            catch (ArgumentException exception)
+            {
+                fileNameBox.IsInvalid = true;
+                fileNameBox.ErrorMessage = LocalizationService.Translate(exception.Message);
+                fileNameBox.Focus();
+            }
+        };
+        fileNameBox.PropertyChanged += (_, change) =>
+        {
+            if (change.Property == TextBox.TextProperty && fileNameBox.IsInvalid)
+            {
+                fileNameBox.IsInvalid = false;
+                fileNameBox.ErrorMessage = null;
+            }
+        };
+        dialog.Opened += (_, _) =>
+        {
+            fileNameBox.Focus();
+            // Select only the stem before the extension (the user usually keeps the extension
+            // and edits the name); fall back to everything when there is no extension.
+            var text = fileNameBox.Text ?? string.Empty;
+            var stemLength = Path.GetFileNameWithoutExtension(text).Length;
+            fileNameBox.SelectionStart = 0;
+            fileNameBox.SelectionEnd = stemLength > 0 ? stemLength : text.Length;
+        };
         var accepted = await dialog.ShowDialog<bool>(this);
         return accepted ? fileNameBox.Text?.Trim() : null;
     }

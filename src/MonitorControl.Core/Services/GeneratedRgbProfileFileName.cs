@@ -8,9 +8,9 @@ namespace MonitorControl.Core.Services;
 /// monitors can never collide in the shared Windows COLOR directory (and a file's owner is
 /// visible from its name alone). Default names START with the identity segment (no product
 /// prefix — the save dialog's default name belongs to the monitor, not the app brand);
-/// legacy prefixed names are still recognized when reading. Normalization is idempotent:
-/// the name shown in the save prompt normalizes to the same string again at install time.
-/// </summary>
+/// legacy prefixed names are still recognized when reading. User-chosen names are kept
+/// as typed (no identity segment appended); duplicates are resolved by a numeric suffix
+/// (save.icc, save1.icc → save2.icc).</summary>
 public static class GeneratedRgbProfileFileName
 {
     public const string Prefix = "MonitorControl-RGB-";
@@ -26,50 +26,43 @@ public static class GeneratedRgbProfileFileName
     }
 
     /// <summary>
-    /// Validates a user-chosen name (same rules the platform service applied before this
-    /// helper existed) and guarantees the identity segment. Two shapes:
-    ///  - names already carrying our <see cref="Prefix"/> keep it, with the identity segment
-    ///    normalized right after the prefix (inserted when absent, replaced when stale);
-    ///  - free-form custom names keep the user's text at the front, with the identity segment
-    ///    appended before the extension — the user typed the name, so it stays first.
-    /// Both shapes are idempotent (normalizing twice yields the same string).
+    /// Validates a user-chosen file name and returns it trimmed with a normalized extension
+    /// (.icm when no extension was typed; only .icm/.icc are accepted). The user's name is
+    /// kept exactly as typed — no identity segment or other text is appended (isolation is
+    /// carried by the mcRG origin token and the per-monitor folder, not the filename).
     /// </summary>
-    public static string NormalizeCustom(string fileName, string identityHash16)
+    public static string NormalizeFileName(string fileName)
     {
-        ValidateHash16(identityHash16, nameof(identityHash16));
-        var hash16 = identityHash16.ToLowerInvariant();
-        var normalized = fileName.Trim();
+        // Exception messages are the localization keys (the UI translates exception.Message
+        // verbatim), so they carry no parameter-name suffix and blank input uses the same
+        // message as other invalid names.
+        var normalized = (fileName ?? string.Empty).Trim();
         if (normalized.Length == 0 || Path.GetFileName(normalized) != normalized || normalized.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0)
-            throw new ArgumentException("Enter a valid file name without a folder path.", nameof(fileName));
+            throw new ArgumentException("Enter a valid file name without a folder path.");
         if (string.IsNullOrEmpty(Path.GetExtension(normalized))) normalized += ".icm";
         var extension = Path.GetExtension(normalized);
         if (!extension.Equals(".icm", StringComparison.OrdinalIgnoreCase) && !extension.Equals(".icc", StringComparison.OrdinalIgnoreCase))
-            throw new ArgumentException("RGB profile file names must use the .icm or .icc extension.", nameof(fileName));
+            throw new ArgumentException("RGB profile file names must use the .icm or .icc extension.");
+        return normalized;
+    }
 
-        if (normalized.StartsWith(Prefix, StringComparison.OrdinalIgnoreCase))
+    /// <summary>
+    /// Returns <paramref name="fileName"/> when free, otherwise appends the first numeric
+    /// suffix that makes it free: existing save.icc and save1.icc yield save2.icc.
+    /// </summary>
+    public static string ResolveUniqueFileName(string fileName, Func<string, bool> exists)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(fileName);
+        ArgumentNullException.ThrowIfNull(exists);
+        if (!exists(fileName)) return fileName;
+        var extension = Path.GetExtension(fileName);
+        var stem = Path.GetFileNameWithoutExtension(fileName);
+        for (var index = 1; index <= 100000; index++)
         {
-            var remainder = normalized[Prefix.Length..];
-            if (remainder.StartsWith(hash16 + "-", StringComparison.OrdinalIgnoreCase))
-            {
-                // Already carries this monitor's segment; normalize its casing only.
-                remainder = hash16 + remainder[hash16.Length..];
-            }
-            else if (HasHashSegment(remainder))
-            {
-                // Carries some other 16-hex segment (another monitor's, or a stale one): replace it.
-                remainder = hash16 + remainder[16..];
-            }
-            else
-            {
-                remainder = hash16 + "-" + remainder;
-            }
-            return Prefix + remainder;
+            var candidate = $"{stem}{index}{extension}";
+            if (!exists(candidate)) return candidate;
         }
-
-        var baseName = Path.GetFileNameWithoutExtension(normalized);
-        if (!baseName.EndsWith("-" + hash16, StringComparison.OrdinalIgnoreCase))
-            baseName += "-" + hash16;
-        return baseName + extension;
+        throw new IOException($"Could not find a free file name for '{fileName}'.");
     }
 
     /// <summary>
@@ -108,18 +101,6 @@ public static class GeneratedRgbProfileFileName
             if (allHex) return true;
         }
         return false;
-    }
-
-    private static bool HasHashSegment(string remainder)
-    {
-        if (remainder.Length <= 16 || remainder[16] != '-') return false;
-        for (var index = 0; index < 16; index++)
-        {
-            var c = remainder[index];
-            var isHex = c is >= '0' and <= '9' or >= 'a' and <= 'f' or >= 'A' and <= 'F';
-            if (!isHex) return false;
-        }
-        return true;
     }
 
     private static void ValidateHash16(string hash16, string parameterName)

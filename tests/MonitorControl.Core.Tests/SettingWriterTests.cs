@@ -92,7 +92,7 @@ internal static class SettingWriterTests
             .WriteAsync(
                 new SettingKey(MonitorA, SettingId.RgbGain),
                 SettingSource.Manual,
-                SettingValue.Rgb(80, 90, 100));
+                SettingValue.Rgb(80, 90, 100, null, "C:/fake-color/base.icc"));
 
         Assert(result.Succeeded, $"RGB 增益写入应成功，实际 {result.Outcome}：{result.Message}");
         Assert(color.Applied.Count == 1, $"三通道必须作为一次原子写入，实际 {color.Applied.Count} 次。");
@@ -100,6 +100,40 @@ internal static class SettingWriterTests
         Assert(call.Gains.RedPercent == 80 && call.Gains.GreenPercent == 90 && call.Gains.BluePercent == 100,
             $"三通道应完整传递，实际 {call.Gains.RedPercent}/{call.Gains.GreenPercent}/{call.Gains.BluePercent}。");
         Assert(call.Target.Id == MonitorA, "写入目标的显示器身份必须与设置键一致。");
+        Assert(call.BaseProfilePath == "C:/fake-color/base.icc", "必须携带基底路径。");
+    }
+
+    public static async Task RgbGainWithoutBaseIsRefused()
+    {
+        var color = new FakeColorProfileService();
+        var writers = CreateWriters(color: color);
+
+        var result = await Writer(writers, SettingKind.RgbGain)
+            .WriteAsync(
+                new SettingKey(MonitorA, SettingId.RgbGain),
+                SettingSource.Manual,
+                SettingValue.Rgb(80, 90, 100));
+
+        Assert(!result.Succeeded, "没有基底文件时必须失败，不得自动选择基底。");
+        Assert(color.Applied.Count == 0, "没有基底时不得调用平台应用。");
+    }
+
+    public static async Task RgbGainWriterForwardsPickedBaseProfile()
+    {
+        var color = new FakeColorProfileService();
+        var writers = CreateWriters(color: color);
+
+        var result = await Writer(writers, SettingKind.RgbGain)
+            .WriteAsync(
+                new SettingKey(MonitorA, SettingId.RgbGain),
+                SettingSource.Manual,
+                SettingValue.Rgb(80, 90, 100, "named.icc", "C:/fake-color/picked-base.icc"));
+
+        Assert(result.Succeeded, $"RGB 增益写入应成功，实际 {result.Outcome}：{result.Message}");
+        Assert(color.Applied.Count == 1, "应只有一次原子写入。");
+        Assert(color.Applied[0].BaseProfilePath == "C:/fake-color/picked-base.icc",
+            $"手动选中的基底路径必须透传给平台服务，实际 {color.Applied[0].BaseProfilePath ?? "<null>"}。");
+        Assert(color.Applied[0].ProfileFileName == "named.icc", "文件名必须继续透传。");
     }
 
     public static async Task IccApplyAcceptsInstalledReadbackForLocalRequest()
@@ -222,7 +256,7 @@ internal static class SettingWriterTests
 
     private sealed class FakeColorProfileService : IDisplayColorProfileService
     {
-        public List<(DisplayColorTarget Target, RgbGainAdjustment Gains, string? ProfileFileName)> Applied { get; } = new();
+        public List<(DisplayColorTarget Target, RgbGainAdjustment Gains, string? ProfileFileName, string? BaseProfilePath)> Applied { get; } = new();
 
         public bool IsSupported => true;
 
@@ -240,7 +274,10 @@ internal static class SettingWriterTests
         public Task<string> ImportProfileAsync(DisplayColorTarget target, string sourcePath, CancellationToken cancellationToken = default)
             => throw new NotSupportedException("测试替身不支持导入配置文件。");
 
-        public Task<string> GetDefaultRgbProfileFileNameAsync(DisplayColorTarget target, RgbGainAdjustment gains, CancellationToken cancellationToken = default)
+        public Task<IReadOnlyList<DisplayColorProfile>> GetBaseProfileCandidatesAsync(DisplayColorTarget target, CancellationToken cancellationToken = default)
+            => Task.FromResult<IReadOnlyList<DisplayColorProfile>>(Array.Empty<DisplayColorProfile>());
+
+        public Task<string> GetDefaultRgbProfileFileNameAsync(DisplayColorTarget target, RgbGainAdjustment gains, string baseProfilePath, CancellationToken cancellationToken = default)
             => Task.FromResult("generated-rgb.icc");
 
         public Task PreviewRgbAdjustmentAsync(DisplayColorTarget target, RgbGainAdjustment gains, CancellationToken cancellationToken = default)
@@ -252,9 +289,10 @@ internal static class SettingWriterTests
             DisplayColorTarget target,
             RgbGainAdjustment gains,
             string? profileFileName = null,
+            string baseProfilePath = null!,
             CancellationToken cancellationToken = default)
         {
-            Applied.Add((target, gains, profileFileName));
+            Applied.Add((target, gains, profileFileName, baseProfilePath));
             return Task.FromResult(System.IO.Path.Combine("generated", "rgb.icc"));
         }
 

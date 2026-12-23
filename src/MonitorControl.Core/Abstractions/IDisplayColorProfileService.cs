@@ -16,10 +16,19 @@ public interface IDisplayColorProfileService
     Task<string?> GetActiveProfilePathAsync(DisplayColorTarget target, CancellationToken cancellationToken = default);
     Task<DisplayColorPipelineCapabilities> GetPipelineCapabilitiesAsync(DisplayColorTarget target, CancellationToken cancellationToken = default);
     Task<string> ImportProfileAsync(DisplayColorTarget target, string sourcePath, CancellationToken cancellationToken = default);
-    Task<string> GetDefaultRgbProfileFileNameAsync(DisplayColorTarget target, RgbGainAdjustment gains, CancellationToken cancellationToken = default);
+    /// <summary>Every installed/local profile that could serve as an RGB-derivation base for this
+    /// display (writer-acceptable and not another monitor's generated file), for the manual
+    /// base picker. Unlike <see cref="GetProfilesAsync"/> this also enumerates the system
+    /// color directory, because a stock profile there is a legitimate derivation base.</summary>
+    Task<IReadOnlyList<DisplayColorProfile>> GetBaseProfileCandidatesAsync(DisplayColorTarget target, CancellationToken cancellationToken = default);
+    /// <summary><paramref name="baseProfilePath"/> is the user-picked derivation base (base
+    /// picker); there is no automatic base selection, so a blank path is refused.</summary>
+    Task<string> GetDefaultRgbProfileFileNameAsync(DisplayColorTarget target, RgbGainAdjustment gains, string baseProfilePath, CancellationToken cancellationToken = default);
     Task PreviewRgbAdjustmentAsync(DisplayColorTarget target, RgbGainAdjustment gains, CancellationToken cancellationToken = default);
     Task RestoreRgbPreviewAsync(DisplayColorTarget target, CancellationToken cancellationToken = default);
-    Task<string> ApplyRgbAdjustmentAsync(DisplayColorTarget target, RgbGainAdjustment gains, string? profileFileName = null, CancellationToken cancellationToken = default);
+    /// <summary><paramref name="baseProfilePath"/> is the user-picked derivation base (base
+    /// picker); there is no automatic base selection, so a blank path is refused.</summary>
+    Task<string> ApplyRgbAdjustmentAsync(DisplayColorTarget target, RgbGainAdjustment gains, string? profileFileName, string baseProfilePath, CancellationToken cancellationToken = default);
     Task DeleteGeneratedRgbProfileAsync(DisplayColorTarget target, string profilePath, CancellationToken cancellationToken = default);
     Task ApplyProfileAsync(DisplayColorTarget target, string profilePath, CancellationToken cancellationToken = default);
 }

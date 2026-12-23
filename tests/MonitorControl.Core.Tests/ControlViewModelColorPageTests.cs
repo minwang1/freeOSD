@@ -100,7 +100,8 @@ internal static class ControlViewModelColorPageTests
         private readonly object _gate = new();
         private readonly List<(string Display, RgbGainAdjustment Gains)> _previewCalls = [];
         private readonly List<string> _restorePreviewCalls = [];
-        private readonly List<(string Display, RgbGainAdjustment Gains, string? FileName)> _appliedRgb = [];
+        private readonly List<(string Display, RgbGainAdjustment Gains, string? FileName, string? BaseProfilePath)> _appliedRgb = [];
+        private readonly List<(string Display, RgbGainAdjustment Gains, string? BaseProfilePath)> _defaultNameRequests = [];
         private readonly List<(string Display, string Path)> _appliedProfiles = [];
         private readonly List<(string Display, string Path)> _deletedProfiles = [];
 
@@ -108,6 +109,9 @@ internal static class ControlViewModelColorPageTests
         // Keyed by composite (slot id, display name) — deliberately NOT by display name alone,
         // so shared-GDI-name routing tests can tell the two monitors' files apart.
         public Dictionary<string, List<DisplayColorProfile>> ProfilesByDisplay { get; } = new();
+        /// <summary>Base candidates per display; falls back to that display's profiles when unset,
+        /// so pre-existing apply tests each have something selectable.</summary>
+        public Dictionary<string, List<DisplayColorProfile>> BaseCandidatesByDisplay { get; } = new();
         public Dictionary<string, string?> ActiveByDisplay { get; } = new();
         public static string KeyOf(string slotId, string displayName) => slotId + "\n" + displayName;
         private static string KeyOf(DisplayColorTarget target) => KeyOf(target.Id.Value, target.DisplayName);
@@ -127,10 +131,16 @@ internal static class ControlViewModelColorPageTests
         public IReadOnlyList<(string Display, RgbGainAdjustment Gains)> PreviewCallsSnapshot()
         { lock (_gate) return _previewCalls.ToArray(); }
         public int AppliedRgbCount { get { lock (_gate) return _appliedRgb.Count; } }
-        public IReadOnlyList<(string Display, RgbGainAdjustment Gains, string? FileName)> AppliedRgbSnapshot()
+        public IReadOnlyList<(string Display, RgbGainAdjustment Gains, string? FileName, string? BaseProfilePath)> AppliedRgbSnapshot()
         { lock (_gate) return _appliedRgb.ToArray(); }
+        public IReadOnlyList<(string Display, RgbGainAdjustment Gains, string? BaseProfilePath)> DefaultNameRequestsSnapshot()
+        { lock (_gate) return _defaultNameRequests.ToArray(); }
         public int AppliedProfileCount { get { lock (_gate) return _appliedProfiles.Count; } }
+        public IReadOnlyList<(string Display, string Path)> AppliedProfilesSnapshot()
+        { lock (_gate) return _appliedProfiles.ToArray(); }
         public int DeletedCount { get { lock (_gate) return _deletedProfiles.Count; } }
+        public IReadOnlyList<(string Display, string Path)> DeletedProfilesSnapshot()
+        { lock (_gate) return _deletedProfiles.ToArray(); }
         public IReadOnlyList<string> RestorePreviewSnapshot()
         { lock (_gate) return _restorePreviewCalls.ToArray(); }
 
@@ -141,6 +151,7 @@ internal static class ControlViewModelColorPageTests
                 _previewCalls.Clear();
                 _restorePreviewCalls.Clear();
                 _appliedRgb.Clear();
+                _defaultNameRequests.Clear();
                 _appliedProfiles.Clear();
                 _deletedProfiles.Clear();
             }
@@ -182,8 +193,22 @@ internal static class ControlViewModelColorPageTests
             return Task.FromResult(installedPath);
         }
 
-        public Task<string> GetDefaultRgbProfileFileNameAsync(DisplayColorTarget target, RgbGainAdjustment gains, CancellationToken cancellationToken = default)
-            => Task.FromResult("MonitorControl-RGB-test.icc");
+        public Task<IReadOnlyList<DisplayColorProfile>> GetBaseProfileCandidatesAsync(DisplayColorTarget target, CancellationToken cancellationToken = default)
+        {
+            lock (_gate)
+            {
+                var source = BaseCandidatesByDisplay.TryGetValue(KeyOf(target), out var candidates)
+                    ? candidates
+                    : ProfilesByDisplay.GetValueOrDefault(KeyOf(target));
+                return Task.FromResult<IReadOnlyList<DisplayColorProfile>>(source?.ToArray() ?? Array.Empty<DisplayColorProfile>());
+            }
+        }
+
+        public Task<string> GetDefaultRgbProfileFileNameAsync(DisplayColorTarget target, RgbGainAdjustment gains, string baseProfilePath, CancellationToken cancellationToken = default)
+        {
+            lock (_gate) _defaultNameRequests.Add((target.DisplayName, gains, baseProfilePath));
+            return Task.FromResult("MonitorControl-RGB-test.icc");
+        }
 
         public Task PreviewRgbAdjustmentAsync(DisplayColorTarget target, RgbGainAdjustment gains, CancellationToken cancellationToken = default)
         {
@@ -201,14 +226,14 @@ internal static class ControlViewModelColorPageTests
         }
 
         public async Task<string> ApplyRgbAdjustmentAsync(
-            DisplayColorTarget target, RgbGainAdjustment gains, string? profileFileName = null,
+            DisplayColorTarget target, RgbGainAdjustment gains, string? profileFileName = null, string baseProfilePath = null!,
             CancellationToken cancellationToken = default)
         {
             if (ApplyRgbGate is not null) await ApplyRgbGate();
             var path = @"C:/fake-color/" + (profileFileName ?? "MonitorControl-RGB-test.icc");
             lock (_gate)
             {
-                _appliedRgb.Add((target.DisplayName, gains, profileFileName));
+                _appliedRgb.Add((target.DisplayName, gains, profileFileName, baseProfilePath));
                 // Mirror the real service: the generated profile becomes this display's active
                 // (default) profile, so the VM's reload + readback inspection sees it.
                 var list = ProfilesByDisplay.GetValueOrDefault(KeyOf(target)) ?? [];
@@ -383,6 +408,15 @@ internal static class ControlViewModelColorPageTests
 
     private static void Exec(ICommand command) => command.Execute(null);
 
+    /// <summary>Pins the first base candidate so a manual RGB apply has a derivation base
+    /// (the page command is disabled until one is picked; see CanSelectRgbBaseProfile).</summary>
+    private static void SelectFirstBaseCandidate(VmHarness harness)
+    {
+        var candidate = harness.Vm.RgbBaseProfiles.FirstOrDefault();
+        Check.True(candidate is not null, "expected at least one base candidate after load");
+        harness.Vm.SelectedRgbBaseProfile = candidate;
+    }
+
     private static void ConfigureTwoProfiles(FakeColorProfileService service)
     {
         service.ProfilesByDisplay[FakeColorProfileService.KeyOf(SlotA, DisplayA)] =
@@ -409,8 +443,11 @@ internal static class ControlViewModelColorPageTests
         Check.Equal(2, harness.Vm.DisplayColorProfiles.Count);
         Check.Equal(@"C:/fake-color/srgb.icc", harness.Vm.SelectedDisplayColorProfile!.Path);
         Check.True(harness.Vm.IsDisplayColorProfileSupported);
+        Check.False(harness.Vm.ApplyRgbAdjustmentCommand.CanExecute(null),
+            "manual RGB apply stays disabled until a derivation base is picked");
+        SelectFirstBaseCandidate(harness);
         Check.True(harness.Vm.ApplyRgbAdjustmentCommand.CanExecute(null),
-            "supported VCGT + calibration loader + no HDR should allow RGB apply");
+            "supported VCGT + calibration loader + no HDR + picked base should allow RGB apply");
     }
 
     /// <summary>A display with no associated profiles loads an empty list and no selection.</summary>
@@ -527,6 +564,7 @@ internal static class ControlViewModelColorPageTests
         harness.Vm.RedRgbGainPercent = 80;
         harness.Vm.GreenRgbGainPercent = 90;
         harness.Vm.BlueRgbGainPercent = 110;
+        SelectFirstBaseCandidate(harness);
         Exec(harness.Vm.ApplyRgbAdjustmentCommand);
 
         await harness.WaitForAsync(() => harness.ColorService.AppliedRgbCount == 1, "one atomic RGB apply");
@@ -539,6 +577,63 @@ internal static class ControlViewModelColorPageTests
         Check.Equal(80, harness.Vm.RedRgbGainPercent);
     }
 
+    /// <summary>Without a picked derivation base the manual apply command is disabled and writes nothing.</summary>
+    public static async Task ManualApplyWithoutPickedBaseWritesNothing()
+    {
+        using var harness = new VmHarness(ConfigureTwoProfiles);
+        await harness.InitializeAsync();
+        harness.ResetCounters();
+
+        Check.Equal(2, harness.Vm.RgbBaseProfiles.Count);
+        Check.False(harness.Vm.HasSelectedRgbBaseProfile);
+        Check.False(harness.Vm.ApplyRgbAdjustmentCommand.CanExecute(null));
+        Exec(harness.Vm.ApplyRgbAdjustmentCommand);
+        await Task.Delay(200);
+
+        Check.Equal(0, harness.ColorService.AppliedRgbCount);
+        Check.Equal(0, harness.ColorService.DefaultNameRequestsSnapshot().Count);
+    }
+
+    /// <summary>The picked base travels to both the default-name lookup and the platform apply.</summary>
+    public static async Task ManualApplyPassesPickedBaseThrough()
+    {
+        using var harness = new VmHarness(ConfigureTwoProfiles);
+        await harness.InitializeAsync();
+        harness.ResetCounters();
+
+        var picked = harness.Vm.RgbBaseProfiles.First(profile => profile.Name == "other.icc");
+        harness.Vm.SelectedRgbBaseProfile = picked;
+        Check.True(harness.Vm.HasSelectedRgbBaseProfile);
+        harness.Vm.RedRgbGainPercent = 80;
+        Exec(harness.Vm.ApplyRgbAdjustmentCommand);
+
+        await harness.WaitForAsync(() => harness.ColorService.AppliedRgbCount == 1, "one atomic RGB apply");
+        var defaultNameRequest = harness.ColorService.DefaultNameRequestsSnapshot()[0];
+        Check.Equal(picked.Path, defaultNameRequest.BaseProfilePath);
+        var applied = harness.ColorService.AppliedRgbSnapshot()[0];
+        Check.Equal(picked.Path, applied.BaseProfilePath);
+    }
+
+    /// <summary>Switching monitors clears the base pick; switching back starts unpicked again.</summary>
+    public static async Task BaseSelectionClearedOnMonitorSwitch()
+    {
+        using var harness = new VmHarness(ConfigureTwoProfiles);
+        await harness.InitializeAsync();
+        SelectFirstBaseCandidate(harness);
+        Check.True(harness.Vm.HasSelectedRgbBaseProfile);
+
+        harness.SelectMonitor(SlotB);
+        await harness.WaitForColorIdleAsync();
+        Check.Equal(1, harness.Vm.RgbBaseProfiles.Count);
+        Check.False(harness.Vm.HasSelectedRgbBaseProfile);
+        Check.True(harness.Vm.SelectedRgbBaseProfile is null);
+
+        harness.SelectMonitor(SlotA);
+        await harness.WaitForColorIdleAsync();
+        Check.Equal(2, harness.Vm.RgbBaseProfiles.Count);
+        Check.False(harness.Vm.HasSelectedRgbBaseProfile);
+    }
+
     /// <summary>Cancelling the filename prompt writes nothing.</summary>
     public static async Task ApplyRgbPromptCancelWritesNothing()
     {
@@ -547,6 +642,7 @@ internal static class ControlViewModelColorPageTests
         harness.ResetCounters();
 
         harness.Vm.RedRgbGainPercent = 80;
+        SelectFirstBaseCandidate(harness);
         Exec(harness.Vm.ApplyRgbAdjustmentCommand);
 
         await harness.WaitForAsync(() => harness.PromptCalled, "filename prompt shown");
@@ -574,7 +670,8 @@ internal static class ControlViewModelColorPageTests
         harness.Vm.SelectedDisplayColorProfile = harness.ProfileOnPage("srgb.icc");
         Check.False(harness.Vm.CanDeleteSelectedGeneratedRgbProfile, "the active/default profile is protected");
         harness.Vm.SelectedDisplayColorProfile = harness.ProfileOnPage("other.icc");
-        Check.False(harness.Vm.CanDeleteSelectedGeneratedRgbProfile, "profiles not generated by freeOSD are protected");
+        Check.True(harness.Vm.CanDeleteSelectedGeneratedRgbProfile,
+            "plain imported profiles are deletable too");
     }
 
     /// <summary>Declining the delete confirmation deletes nothing; confirming deletes exactly the selected generated profile.</summary>
@@ -601,6 +698,82 @@ internal static class ControlViewModelColorPageTests
         harness.ConfirmDeleteResult = true;
         Exec(harness.Vm.DeleteGeneratedRgbProfileCommand);
         await harness.WaitForAsync(() => harness.ColorService.DeletedCount == 1, "generated profile deleted");
+        await harness.WaitForColorIdleAsync();
+        Check.True(harness.Vm.DisplayColorProfiles.All(profile => profile.Name != "MonitorControl-RGB-old.icc"));
+    }
+
+    /// <summary>List rows mirror the snapshot: names/default flags match, delete eligibility is
+    /// per row (own generated non-default deletable; default and plain profiles protected).</summary>
+    public static async Task ProfileRowsMirrorSnapshotAndDeleteGates()
+    {
+        using var harness = new VmHarness(service =>
+        {
+            ConfigureTwoProfiles(service);
+            service.ProfilesByDisplay[FakeColorProfileService.KeyOf(SlotA, DisplayA)] =
+            [
+                Profile("srgb.icc", true),
+                Profile("MonitorControl-RGB-old.icc", false),
+                Profile("other.icc", false)
+            ];
+        });
+        await harness.InitializeAsync();
+
+        Check.Equal(3, harness.Vm.DisplayColorProfileRows.Count);
+        var defaultRow = harness.Vm.DisplayColorProfileRows.First(row => row.Name == "srgb.icc");
+        Check.True(defaultRow.IsDefault);
+        Check.False(defaultRow.CanDelete, "the active/default profile is protected");
+        Check.True(harness.Vm.DisplayColorProfileRows.First(row => row.Name == "MonitorControl-RGB-old.icc").CanDelete);
+        Check.True(harness.Vm.DisplayColorProfileRows.First(row => row.Name == "other.icc").CanDelete,
+            "plain imported profiles are deletable too");
+        Check.True(harness.Vm.DisplayColorProfileRows.All(row => row.CanApply));
+    }
+
+    /// <summary>A row's Apply button applies that row's profile even when another profile is
+    /// selected; the row selection mirror follows SelectedDisplayColorProfile both ways.</summary>
+    public static async Task RowApplyTargetsRowProfileAndSelectionMirrors()
+    {
+        using var harness = new VmHarness(ConfigureTwoProfiles);
+        await harness.InitializeAsync();
+        harness.ResetCounters();
+
+        // Load selected the active srgb.icc; the row mirror reflects it.
+        Check.Equal("srgb.icc", harness.Vm.SelectedDisplayColorProfileRow?.Name);
+
+        // Picking a row routes through the profile intent setter.
+        var otherRow = harness.Vm.DisplayColorProfileRows.First(row => row.Name == "other.icc");
+        harness.Vm.SelectedDisplayColorProfileRow = otherRow;
+        Check.Equal(@"C:/fake-color/other.icc", harness.Vm.SelectedDisplayColorProfile!.Path);
+
+        // Row Apply with an explicit parameter applies srgb.icc, not the selection (other.icc).
+        var srgbProfile = harness.ProfileOnPage("srgb.icc");
+        harness.Vm.ApplyDisplayColorProfileCommand.Execute(srgbProfile);
+        await harness.WaitForAsync(() => harness.ColorService.AppliedProfileCount == 1, "row profile applied");
+        Check.Equal(srgbProfile.Path, harness.ColorService.AppliedProfilesSnapshot()[0].Path);
+    }
+
+    /// <summary>A row's Delete button deletes that row's generated profile while a different
+    /// profile is selected (the explicit target is not aborted by the selection).</summary>
+    public static async Task RowDeleteTargetsRowProfileWhileAnotherSelected()
+    {
+        using var harness = new VmHarness(service =>
+        {
+            ConfigureTwoProfiles(service);
+            service.ProfilesByDisplay[FakeColorProfileService.KeyOf(SlotA, DisplayA)] =
+            [
+                Profile("srgb.icc", true),
+                Profile("MonitorControl-RGB-old.icc", false)
+            ];
+        });
+        await harness.InitializeAsync();
+        harness.ResetCounters();
+
+        // srgb.icc stays selected (active); delete targets the generated row explicitly.
+        Check.Equal("srgb.icc", harness.Vm.SelectedDisplayColorProfile?.Name);
+        var generatedProfile = harness.ProfileOnPage("MonitorControl-RGB-old.icc");
+        harness.Vm.DeleteGeneratedRgbProfileCommand.Execute(generatedProfile);
+
+        await harness.WaitForAsync(() => harness.ColorService.DeletedCount == 1, "row generated profile deleted");
+        Check.Equal(generatedProfile.Path, harness.ColorService.DeletedProfilesSnapshot()[0].Path);
         await harness.WaitForColorIdleAsync();
         Check.True(harness.Vm.DisplayColorProfiles.All(profile => profile.Name != "MonitorControl-RGB-old.icc"));
     }
@@ -849,6 +1022,7 @@ internal static class ControlViewModelColorPageTests
         };
 
         harness.Vm.RedRgbGainPercent = 80;
+        SelectFirstBaseCandidate(harness);
         Exec(harness.Vm.ApplyRgbAdjustmentCommand);
         await harness.WaitForAsync(() => promptEntered.Task.IsCompleted, "filename prompt opened");
 
@@ -904,6 +1078,7 @@ internal static class ControlViewModelColorPageTests
         harness.Vm.RedRgbGainPercent = 80;
         harness.Vm.GreenRgbGainPercent = 90;
         harness.Vm.BlueRgbGainPercent = 110;
+        SelectFirstBaseCandidate(harness);
         Exec(harness.Vm.ApplyRgbAdjustmentCommand);
         await harness.WaitForAsync(() => entered.Task.IsCompleted, "RGB apply entered the service");
 
@@ -943,6 +1118,7 @@ internal static class ControlViewModelColorPageTests
         harness.Vm.RedRgbGainPercent = 80;
         harness.Vm.GreenRgbGainPercent = 90;
         harness.Vm.BlueRgbGainPercent = 110;
+        SelectFirstBaseCandidate(harness);
         Exec(harness.Vm.ApplyRgbAdjustmentCommand);
         await harness.WaitForAsync(() => entered.Task.IsCompleted, "RGB apply entered the service");
 
@@ -1049,6 +1225,7 @@ internal static class ControlViewModelColorPageTests
         using var harness = new VmHarness(ConfigureTwoProfiles, seedProfiles: [seed]);
         await harness.InitializeAsync();
         Check.Equal("RGBPreset", harness.Vm.SelectedProfile?.Name);
+        SelectFirstBaseCandidate(harness);
         harness.ResetCounters();
 
         // Draft is neutral (100s): gains change -> exactly the adopted preview fires.
@@ -1202,6 +1379,7 @@ internal static class ControlViewModelColorPageTests
         harness.Vm.RedRgbGainPercent = 80;
         harness.Vm.GreenRgbGainPercent = 90;
         harness.Vm.BlueRgbGainPercent = 110;
+        SelectFirstBaseCandidate(harness);
         Exec(harness.Vm.ApplyRgbAdjustmentCommand);
         await harness.WaitForAsync(() => entered.Task.IsCompleted, "RGB apply entered the service");
 
@@ -1329,17 +1507,17 @@ internal static class ControlViewModelColorPageTests
         Check.Equal(@"C:/fake-color/b-only.icc", harness.Vm.SelectedDisplayColorProfile!.Path);
     }
 
-    /// <summary>A custom-named generated profile (user text first, identity segment last) passes the delete gate on its own monitor.</summary>
+    /// <summary>A user-named generated profile (arbitrary name, no identity segment) passes
+    /// the delete gate on its own monitor because the file carries mcRG metadata.</summary>
     public static async Task CustomNamedGeneratedProfilePassesDeleteGate()
     {
-        var hashA = MonitorColorIdentity.Hash16(new MonitorId(SlotA));
         using var harness = new VmHarness(service =>
         {
             ConfigureTwoProfiles(service);
             service.ProfilesByDisplay[FakeColorProfileService.KeyOf(SlotA, DisplayA)] =
             [
                 Profile("srgb.icc", true),
-                new DisplayColorProfile("my-cal", $@"C:/fake-color/my-cal-{hashA}.icm", false)
+                new DisplayColorProfile("my-cal", @"C:/fake-color/my-cal.icm", false)
             ];
         });
         await harness.InitializeAsync();

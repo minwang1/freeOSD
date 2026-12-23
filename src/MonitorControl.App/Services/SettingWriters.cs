@@ -227,6 +227,11 @@ internal static class SettingWriters
                 return SettingWriteResult.Failed("无法确定显示器名称。");
             }
 
+            if (string.IsNullOrWhiteSpace(rgb.BaseProfilePath))
+            {
+                return SettingWriteResult.Failed("RGB 校准：未选择基底文件，请在色彩管理页的“基底文件”下拉中选择基底后再应用。");
+            }
+
             try
             {
                 // 三通道一起下发：禁止按通道拆分写入，否则一次仲裁会被放大成三次设备写入。
@@ -234,6 +239,7 @@ internal static class SettingWriters
                     colorTarget,
                     ToGains(rgb),
                     rgb.ProfileFileName,
+                    rgb.BaseProfilePath,
                     cancellationToken);
                 return SettingWriteResult.Applied(value);
             }

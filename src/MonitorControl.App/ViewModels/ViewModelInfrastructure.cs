@@ -74,6 +74,8 @@ public sealed class AsyncCommand : ICommand
 {
     private readonly Func<Task> _execute;
     private readonly Func<bool>? _canExecute;
+    private readonly Func<object?, Task>? _executeWithParameter;
+    private readonly Func<object?, bool>? _canExecuteWithParameter;
     private bool _isExecuting;
 
     public AsyncCommand(Func<Task> execute, Func<bool>? canExecute = null)
@@ -82,9 +84,20 @@ public sealed class AsyncCommand : ICommand
         _canExecute = canExecute;
     }
 
+    /// <summary>Parameterized variant (list-row buttons): the command parameter is the row's
+    /// target object; a null parameter must be resolved by the handler (usually the current
+    /// selection), so parameterless programmatic execution keeps working unchanged.</summary>
+    public AsyncCommand(Func<object?, Task> execute, Func<object?, bool>? canExecute = null)
+    {
+        _execute = () => Task.CompletedTask;
+        _executeWithParameter = execute;
+        _canExecuteWithParameter = canExecute;
+    }
+
     public event EventHandler? CanExecuteChanged;
 
-    public bool CanExecute(object? parameter) => !_isExecuting && (_canExecute?.Invoke() ?? true);
+    public bool CanExecute(object? parameter) => !_isExecuting &&
+        (_canExecuteWithParameter?.Invoke(parameter) ?? _canExecute?.Invoke() ?? true);
 
     public async void Execute(object? parameter)
     {
@@ -93,7 +106,7 @@ public sealed class AsyncCommand : ICommand
         RaiseCanExecuteChanged();
         try
         {
-            await _execute();
+            await (_executeWithParameter?.Invoke(parameter) ?? _execute());
         }
         finally
         {

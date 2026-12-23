@@ -55,7 +55,7 @@ public static class IccRgbGainProfileWriter
         // gamma curves (shared triple, same data) when the trio is absent.
         if (!workingTags.Any(tag => tag.Signature is "rTRC" or "gTRC" or "bTRC"))
         {
-            var gamma = SyntheticSrgbProfile.Gamma22CurveData();
+            var gamma = CreateGamma22CurveData();
             workingTags.Add(("rTRC", gamma));
             workingTags.Add(("gTRC", gamma));
             workingTags.Add(("bTRC", gamma));
@@ -204,6 +204,16 @@ public static class IccRgbGainProfileWriter
         BinaryPrimitives.WriteUInt16BigEndian(result.AsSpan(12, 2), checked((ushort)gains.BluePercent));
         Encoding.ASCII.GetBytes(MonitorColorIdentity.Hash16(originId), result.AsSpan(16, 16));
         return result;
+    }
+
+    /// <summary>The shared 2.2 gamma curveType payload injected when a LUT base carries no TRC tags.</summary>
+    private static byte[] CreateGamma22CurveData()
+    {
+        var data = new byte[14];
+        "curv"u8.CopyTo(data.AsSpan(0, 4));
+        BinaryPrimitives.WriteUInt32BigEndian(data.AsSpan(8, 4), 1);
+        BinaryPrimitives.WriteUInt16BigEndian(data.AsSpan(12, 2), 563); // u8Fixed8 2.2
+        return data;
     }
 
     private static void Align4(Stream stream)

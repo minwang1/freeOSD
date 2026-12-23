@@ -443,13 +443,25 @@ public sealed partial class ControlViewModel : ObservableObject
                         DiagnosticLog.Write("WARN", "profile.rgb.apply.skipped", $"profile={profile.Name}; display={displayName}; reason=hdr-enabled");
                         issues.Add("当前 HDR 已开启，已跳过 SDR RGB 校准。");
                     }
+                    else if (!IsTargetSelected())
+                    {
+                        // 基底文件下拉只描述当前选中的显示器；后台目标无法取得其选择。
+                        issues.Add("RGB 校准：后台显示器没有可用的基底文件选择，已跳过。");
+                        DiagnosticLog.Write("WARN", "profile.rgb.apply.skipped", $"profile={profile.Name}; monitor={monitor.Id.Value}; reason=background-target-no-base-selection; automation={skipInputSource}");
+                    }
+                    else if (_selectedRgbBaseProfile is not { } pickedBase)
+                    {
+                        // 没有自动基底选择：RGB 生成只使用色彩管理页下拉选中的基底文件。
+                        issues.Add("RGB 校准：未选择基底文件，已跳过。");
+                        DiagnosticLog.Write("WARN", "profile.rgb.apply.skipped", $"profile={profile.Name}; monitor={monitor.Id.Value}; reason=no-base-selected; automation={skipInputSource}");
+                    }
                     else
                     {
                         // RGB 增益是一个原子设置：三通道合成一个候选，绝不拆成三次设备写入。
                         var key = new SettingKey(monitor.Id, SettingId.RgbGain);
                         candidates.Add(new SettingCandidate(
                             key,
-                            SettingValue.Rgb(rgb.RedPercent, rgb.GreenPercent, rgb.BluePercent)));
+                            SettingValue.Rgb(rgb.RedPercent, rgb.GreenPercent, rgb.BluePercent, null, pickedBase.Path)));
                         labels[key] = "RGB 校准";
                         rgbKey = key;
                     }

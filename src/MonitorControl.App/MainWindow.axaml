@@ -422,8 +422,20 @@
                     <Border Background="{arc:ArcDesignTokenResource Surface}" BorderBrush="{arc:ArcDesignTokenResource BorderSubtle}" BorderThickness="1" CornerRadius="{arc:ArcDesignTokenResource RadiusPanel}" Padding="22">
                         <StackPanel Spacing="12">
                             <TextBlock Text="{loc:Loc 'RGB 色彩调整（SDR）'}" FontSize="{arc:ArcDesignTokenResource TypeLG}" FontWeight="SemiBold" />
-                            <TextBlock Text="{loc:Loc '拖动停止后会临时预览颜色；点击应用时可命名并保存 SDR RGB ICC profile。100% 为中性，范围 50–150%。首次调整会保存原始 ICC 作为基底。HDR 模式暂不支持此校准方式。'}"
+                            <TextBlock Text="{loc:Loc '拖动停止后会临时预览颜色；点击应用时可命名并保存 SDR RGB ICC profile。100% 为中性，范围 50–150%。生成时以所选基底文件派生，请先选择基底文件。HDR 模式暂不支持此校准方式。'}"
                                        Foreground="{arc:ArcDesignTokenResource TextSecondary}" TextWrapping="Wrap" />
+                            <Grid ColumnDefinitions="Auto,*" ColumnSpacing="12">
+                                <TextBlock Text="{loc:Loc '基底文件'}" VerticalAlignment="Center" />
+                                <arc:Combobox x:Name="RgbBaseProfilePicker" Grid.Column="1" Classes="field-picker" ItemsSource="{Binding RgbBaseProfiles}"
+                                          SelectedItem="{Binding SelectedRgbBaseProfile, Mode=TwoWay}"
+                                          IsEnabled="{Binding CanSelectRgbBaseProfile}">
+                                    <arc:Combobox.ItemTemplate>
+                                        <DataTemplate x:DataType="core:DisplayColorProfile">
+                                            <TextBlock Text="{Binding Name}" />
+                                        </DataTemplate>
+                                    </arc:Combobox.ItemTemplate>
+                                </arc:Combobox>
+                            </Grid>
                             <Grid ColumnDefinitions="Auto,*,Auto" ColumnSpacing="12">
                                 <arc:Slider x:Name="RedRgbSlider" Grid.Column="1" Minimum="50" Maximum="150" SmallChange="1" Label="{loc:Loc '红色'}"
                                         Value="{Binding RedRgbGainPercent, Mode=TwoWay}" IsEnabled="{Binding CanEditRgbAdjustment}" />
@@ -452,23 +464,38 @@
                                 <arc:Button Content="{loc:Loc '导入 ICC/ICM 文件…'}" Command="{Binding ImportDisplayColorProfileCommand}" />
                                 <arc:Button Content="{loc:Loc '刷新列表'}" Command="{Binding RefreshDisplayColorProfilesCommand}" />
                             </StackPanel>
-                            <Grid ColumnDefinitions="*,Auto,Auto" RowDefinitions="Auto,Auto" ColumnSpacing="10" RowSpacing="4">
-                                <TextBlock Text="{loc:Loc '色彩配置文件'}" Grid.ColumnSpan="3" />
-                                <arc:Combobox x:Name="ColorProfilePicker" Grid.Row="1" Classes="field-picker" ItemsSource="{Binding DisplayColorProfiles}"
-                                          SelectedItem="{Binding SelectedDisplayColorProfile, Mode=TwoWay}"
-                                          IsEnabled="{Binding CanSelectDisplayColorProfile}">
-                                    <arc:Combobox.ItemTemplate>
-                                        <DataTemplate x:DataType="core:DisplayColorProfile">
-                                            <TextBlock Text="{Binding Name}" />
-                                        </DataTemplate>
-                                    </arc:Combobox.ItemTemplate>
-                                </arc:Combobox>
-                                <arc:Button Grid.Row="1" Grid.Column="1" Classes="field-action" Content="{loc:Loc '删除'}" Command="{Binding DeleteGeneratedRgbProfileCommand}" Variant="Danger" />
-                                <TextBlock Grid.Row="1" Grid.Column="2" Text="{loc:Loc '默认项'}" VerticalAlignment="Center" Foreground="{arc:ArcDesignTokenResource TextSecondary}" />
-                            </Grid>
-                            <StackPanel Orientation="Horizontal" Spacing="10">
-                                <arc:Button Content="{loc:Loc '应用配置文件'}" Command="{Binding ApplyDisplayColorProfileCommand}" Variant="Primary" />
-                            </StackPanel>
+                            <TextBlock Text="{loc:Loc '色彩配置文件'}" />
+                            <!-- Row list (soft-select-list matches the profiles page): selecting a
+                                 row inspects it; each row's 应用/删除 buttons act on that row's
+                                 profile directly via the parameterized commands. -->
+                            <ListBox x:Name="ColorProfileList" ItemsSource="{Binding DisplayColorProfileRows}" Classes="soft-select-list"
+                                     SelectedItem="{Binding SelectedDisplayColorProfileRow, Mode=TwoWay}"
+                                     IsEnabled="{Binding CanSelectDisplayColorProfile}" MaxHeight="260">
+                                <ListBox.Styles>
+                                    <Style Selector="ListBox.soft-select-list ListBoxItem:selected /template/ ContentPresenter">
+                                        <Setter Property="Background" Value="{arc:ArcDesignTokenResource AccentSubtle}" />
+                                        <Setter Property="Foreground" Value="{arc:ArcDesignTokenResource Foreground}" />
+                                    </Style>
+                                    <Style Selector="ListBox.soft-select-list TextBlock.color-profile-default-marker">
+                                        <Setter Property="Foreground" Value="{arc:ArcDesignTokenResource TextSecondary}" />
+                                    </Style>
+                                    <Style Selector="ListBox.soft-select-list ListBoxItem:selected TextBlock.color-profile-default-marker">
+                                        <Setter Property="Foreground" Value="{arc:ArcDesignTokenResource Foreground}" />
+                                    </Style>
+                                </ListBox.Styles>
+                                <ListBox.ItemTemplate>
+                                    <DataTemplate x:DataType="vm:DisplayColorProfileRowViewModel">
+                                        <Grid ColumnDefinitions="*,Auto,Auto,Auto" ColumnSpacing="8">
+                                            <TextBlock Text="{Binding Name}" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" />
+                                            <TextBlock Grid.Column="1" Classes="color-profile-default-marker" Text="{loc:Loc '默认项'}" VerticalAlignment="Center" IsVisible="{Binding IsDefault}" />
+                                            <arc:Button Grid.Column="2" Content="{loc:Loc '应用'}" Command="{Binding ApplyCommand}" CommandParameter="{Binding Profile}"
+                                                      IsEnabled="{Binding CanApply}" Variant="Primary" VerticalAlignment="Center" />
+                                            <arc:Button Grid.Column="3" Content="{loc:Loc '删除'}" Command="{Binding DeleteCommand}" CommandParameter="{Binding Profile}"
+                                                      IsEnabled="{Binding CanDelete}" Variant="Danger" VerticalAlignment="Center" />
+                                        </Grid>
+                                    </DataTemplate>
+                                </ListBox.ItemTemplate>
+                            </ListBox>
                             <TextBlock Text="{Binding DisplayColorProfileStatus}" Foreground="{arc:ArcDesignTokenResource TextSecondary}" TextWrapping="Wrap" />
                             <TextBlock Text="{Binding DisplayColorProfileInspectionStatus}" Foreground="{arc:ArcDesignTokenResource Foreground}" TextWrapping="Wrap" />
                             <TextBlock Text="{Binding DisplayColorPipelineStatus}" Foreground="{arc:ArcDesignTokenResource Foreground}" TextWrapping="Wrap" />

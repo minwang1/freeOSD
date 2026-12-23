@@ -67,6 +67,7 @@ public sealed partial class ControlViewModel : ObservableObject
         var activeMs = -1L;
         var profilesMs = -1L;
         var profileCount = 0;
+        var baseCandidatesMs = -1L;
         var pipelineMs = -1L;
         try
         {
@@ -85,6 +86,24 @@ public sealed partial class ControlViewModel : ObservableObject
             if (!IsColorLoadCurrent(generation, monitor.Id, displayName))
             {
                 DiagnosticLog.Write("INFO", "display.icc.stale.load", $"display={displayName}; stage=profiles");
+                return;
+            }
+            // 基底候选（手动下拉）：独立拉取，失败只清空该清单、不拖垮档案加载本身。
+            var baseCandidatesClock = Stopwatch.StartNew();
+            IReadOnlyList<DisplayColorProfile> baseCandidates;
+            try
+            {
+                baseCandidates = await _displayColorProfileService.GetBaseProfileCandidatesAsync(colorTarget);
+            }
+            catch (Exception exception)
+            {
+                DiagnosticLog.Write("WARN", "display.icc.base.candidates.failed", $"display={displayName}; error={exception.Message}");
+                baseCandidates = [];
+            }
+            baseCandidatesMs = baseCandidatesClock.ElapsedMilliseconds;
+            if (!IsColorLoadCurrent(generation, monitor.Id, displayName))
+            {
+                DiagnosticLog.Write("INFO", "display.icc.stale.load", $"display={displayName}; stage=baseCandidates");
                 return;
             }
             // 快照不在此处发布：管线阶段若抛错或过期，可见列表必须仍与旧快照一致，
@@ -110,6 +129,7 @@ public sealed partial class ControlViewModel : ObservableObject
                 intentPath = _colorSelectionIntentPath;
             }
             _displayColorProfilesSnapshot = profiles.ToArray();
+            _rgbBaseCandidatesSnapshot = baseCandidates.ToArray();
             DisplayColorProfileStatus = profiles.Count == 0 ? "此显示器没有可选择的已关联 ICC 配置文件。" : $"已读取 {profiles.Count} 个配置文件。当前：{Path.GetFileName(active)}";
             var desiredSelection = _displayColorProfilesSnapshot.FirstOrDefault(profile => string.Equals(profile.Path, active, StringComparison.OrdinalIgnoreCase)) ?? _displayColorProfilesSnapshot.FirstOrDefault();
             if (intentGeneration == generation && intentPath is { } pickedPath)
@@ -133,7 +153,7 @@ public sealed partial class ControlViewModel : ObservableObject
         {
             // 失败路径也要有耗时：catch 仍然只改状态文案，行为不变。
             DiagnosticLog.Write("INFO", "display.icc.load.timing",
-                $"display={displayName}; activeProfileMs={activeMs}; profilesMs={profilesMs}; profileCount={profileCount}; pipelineMs={pipelineMs}; totalMs={stageClock.ElapsedMilliseconds}");
+                $"display={displayName}; activeProfileMs={activeMs}; profilesMs={profilesMs}; profileCount={profileCount}; baseCandidatesMs={baseCandidatesMs}; pipelineMs={pipelineMs}; totalMs={stageClock.ElapsedMilliseconds}");
         }
     }
 
@@ -289,12 +309,27 @@ public sealed partial class ControlViewModel : ObservableObject
         }
     }
 
+    /// <summary>Row buttons pass their profile as the command parameter; a null parameter
+    /// (programmatic/keyboard execution) resolves to the current selection.</summary>
+    private DisplayColorProfile? ResolveColorProfileCommandTarget(object? parameter) =>
+        parameter as DisplayColorProfile ?? SelectedDisplayColorProfile;
+
+    private bool CanApplyDisplayColorProfile(object? parameter) =>
+        ResolveColorProfileCommandTarget(parameter) is not null && SelectedMonitor is not null;
+
+    private bool CanDeleteGeneratedProfileCommand(object? parameter) =>
+        ResolveColorProfileCommandTarget(parameter) is { } profile && CanDeleteGeneratedProfile(profile);
+
     /// <summary>
     /// 手动应用 ICC：一次性手动命令，直接下发并报告本次结果，不登记候选、不参与仲裁。
+    /// 目标既可由行按钮的参数指定，也可回退到当前选中项（无参执行）。
     /// </summary>
-    private async Task ApplyDisplayColorProfileAsync()
+    private Task ApplyDisplayColorProfileAsync(object? parameter) =>
+        ApplyDisplayColorProfileCoreAsync(ResolveColorProfileCommandTarget(parameter));
+
+    private async Task ApplyDisplayColorProfileCoreAsync(DisplayColorProfile? targetProfile)
     {
-        if (_displayColorProfileService is null || SelectedMonitor is not { } monitor || SelectedDisplayColorProfile is not { } profile || GetSelectedDisplayName(monitor) is not { } displayName) return;
+        if (_displayColorProfileService is null || SelectedMonitor is not { } monitor || targetProfile is not { } profile || GetSelectedDisplayName(monitor) is not { } displayName) return;
         try
         {
             CancelRgbPreviewDebounce();
@@ -330,8 +365,11 @@ public sealed partial class ControlViewModel : ObservableObject
         }
     }
 
+    // The manual color-page apply additionally requires a picked derivation base: there is
+    // no automatic base selection anymore, so without a pick the command is disabled.
     private bool CanApplyRgbAdjustment() => _displayColorProfileService?.IsSupported == true &&
-        SelectedMonitor is not null && !IsHdrEnabled && _supportsVcgtAdjustment && _calibrationLoaderEnabled;
+        SelectedMonitor is not null && !IsHdrEnabled && _supportsVcgtAdjustment && _calibrationLoaderEnabled &&
+        _selectedRgbBaseProfile is not null;
 
     private void ScheduleRgbPreview()
     {
@@ -507,14 +545,21 @@ public sealed partial class ControlViewModel : ObservableObject
         try
         {
             // 捕获快照：落盘的就是这一组数值；弹窗期间用户继续拖动不得改写本次提交。
+            // 基底同样捕获：本次生成只认弹窗打开瞬间下拉选中的文件，期间改选不影响本次。
             var gains = new RgbGainAdjustment(_redRgbGainPercent, _greenRgbGainPercent, _blueRgbGainPercent);
             gains.Validate();
+            var baseProfilePath = _selectedRgbBaseProfile?.Path;
+            if (string.IsNullOrWhiteSpace(baseProfilePath))
+            {
+                RgbGainStatus = "请先在“基底文件”下拉中选择一个基底文件，再应用 RGB 调整。";
+                return;
+            }
             if (PromptRgbProfileFileNameAsync is null)
             {
                 RgbGainStatus = "保存对话框尚未初始化，请关闭并重新打开设置页后重试。";
                 return;
             }
-            var defaultFileName = await _displayColorProfileService.GetDefaultRgbProfileFileNameAsync(new DisplayColorTarget(monitor.Id, displayName), gains);
+            var defaultFileName = await _displayColorProfileService.GetDefaultRgbProfileFileNameAsync(new DisplayColorTarget(monitor.Id, displayName), gains, baseProfilePath);
             if (!IsSameMonitorCurrent(monitor.Id, displayName))
             {
                 DiagnosticLog.Write("INFO", "display.icc.stale.rgb.apply", $"display={displayName}; stage=defaultFileName");
@@ -533,7 +578,7 @@ public sealed partial class ControlViewModel : ObservableObject
             await RestorePendingRgbPreviewAsync();
             if (!IsSameMonitorCurrent(monitor.Id, displayName)) return;
             RgbGainStatus = "正在生成并应用 SDR RGB 校准 profile…";
-            DiagnosticLog.Write("INFO", "display.icc.rgb.apply.started", $"display={displayName}; fileName={profileFileName}; red={gains.RedPercent}; green={gains.GreenPercent}; blue={gains.BluePercent}");
+            DiagnosticLog.Write("INFO", "display.icc.rgb.apply.started", $"display={displayName}; fileName={profileFileName}; base={baseProfilePath}; red={gains.RedPercent}; green={gains.GreenPercent}; blue={gains.BluePercent}");
             var result = await SubmitManualSettingAsync(
                 monitor.Id,
                 SettingId.RgbGain,
@@ -541,7 +586,8 @@ public sealed partial class ControlViewModel : ObservableObject
                     gains.RedPercent,
                     gains.GreenPercent,
                     gains.BluePercent,
-                    profileFileName)).ConfigureAwait(true);
+                    profileFileName,
+                    baseProfilePath)).ConfigureAwait(true);
             // 提交期间切了显示器：旧屏的写入已发生（不可撤），但之后的一切状态写都必须
             // 中止——新屏的镜像/草稿/文案不得被旧屏结果覆盖。旧屏预览已由切屏重置恢复。
             if (!IsSameMonitorCurrent(monitor.Id, displayName))
@@ -645,13 +691,19 @@ public sealed partial class ControlViewModel : ObservableObject
         }
     }
 
-    private async Task DeleteGeneratedRgbProfileAsync()
+    private Task DeleteGeneratedRgbProfileAsync(object? parameter) =>
+        DeleteGeneratedRgbProfileCoreAsync(ResolveColorProfileCommandTarget(parameter));
+
+    private async Task DeleteGeneratedRgbProfileCoreAsync(DisplayColorProfile? targetProfile)
     {
-        if (!CanDeleteSelectedGeneratedRgbProfile || _displayColorProfileService is null ||
-            SelectedMonitor is not { } monitor || SelectedDisplayColorProfile is not { } profile ||
+        if (targetProfile is not { } profile || !CanDeleteGeneratedProfile(profile) || _displayColorProfileService is null ||
+            SelectedMonitor is not { } monitor ||
             GetSelectedDisplayName(monitor) is not { } displayName) return;
         if (ConfirmGeneratedRgbProfileDeletionAsync is null || !await ConfirmGeneratedRgbProfileDeletionAsync(profile.Name)) return;
-        if (!IsSameMonitorCurrent(monitor.Id, displayName) || !string.Equals(SelectedDisplayColorProfile?.Path, profile.Path, StringComparison.OrdinalIgnoreCase))
+        // The target is explicit (row button or selection): a selection change during the
+        // confirmation does not abort it, but a monitor switch does (the captured target
+        // belongs to the previous monitor's folder).
+        if (!IsSameMonitorCurrent(monitor.Id, displayName))
         {
             DiagnosticLog.Write("INFO", "display.icc.stale.delete", $"display={displayName}; profile={profile.Path}; stage=confirm");
             return;
@@ -666,7 +718,8 @@ public sealed partial class ControlViewModel : ObservableObject
                 DiagnosticLog.Write("INFO", "display.icc.stale.delete", $"display={displayName}; profile={profile.Path}; stage=deleted");
                 return;
             }
-            SetSelectedDisplayColorProfileCore(null);
+            if (string.Equals(SelectedDisplayColorProfile?.Path, profile.Path, StringComparison.OrdinalIgnoreCase))
+                SetSelectedDisplayColorProfileCore(null);
             await LoadDisplayColorProfilesAsync();
             if (!IsSameMonitorCurrent(monitor.Id, displayName)) return;
             DisplayColorProfileStatus = $"已删除 RGB profile“{profile.Name}”。";

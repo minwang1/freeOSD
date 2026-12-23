@@ -184,9 +184,9 @@ public sealed partial class ControlViewModel : ObservableObject
         AddAutomationRuleCommand = new AsyncCommand(AddAutomationRuleAsync, CanAddAutomationRule);
         RemoveAutomationRuleCommand = new AsyncCommand(RemoveAutomationRuleAsync, () => SelectedAutomationRule is not null);
         RefreshDisplayColorProfilesCommand = new AsyncCommand(LoadDisplayColorProfilesAsync, () => _displayColorProfileService?.IsSupported == true && SelectedMonitor is not null);
-        ApplyDisplayColorProfileCommand = new AsyncCommand(ApplyDisplayColorProfileAsync, () => SelectedDisplayColorProfile is not null && SelectedMonitor is not null);
+        ApplyDisplayColorProfileCommand = new AsyncCommand(ApplyDisplayColorProfileAsync, CanApplyDisplayColorProfile);
         ImportDisplayColorProfileCommand = new AsyncCommand(ImportDisplayColorProfileAsync, () => _displayColorProfileService?.IsSupported == true && SelectedMonitor is not null);
-        DeleteGeneratedRgbProfileCommand = new AsyncCommand(DeleteGeneratedRgbProfileAsync, () => CanDeleteSelectedGeneratedRgbProfile);
+        DeleteGeneratedRgbProfileCommand = new AsyncCommand(DeleteGeneratedRgbProfileAsync, CanDeleteGeneratedProfileCommand);
         ApplyRgbAdjustmentCommand = new AsyncCommand(ApplyRgbAdjustmentAsync, CanApplyRgbAdjustment);
         ResetRgbAdjustmentCommand = new AsyncCommand(() => { ResetRgbAdjustment(); return Task.CompletedTask; });
         if (_foregroundApplicationMonitor is not null)

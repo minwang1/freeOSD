@@ -36,6 +36,13 @@ public sealed partial class ControlViewModel
 
     private IReadOnlyList<DisplayColorProfile> _displayColorProfilesSnapshot = [];
     private DisplayColorProfile? _selectedDisplayColorProfile;
+    // Manual derivation-base picker: the candidate snapshot is published by the same load
+    // that publishes the profile snapshot; the selection is session state cleared on monitor
+    // switch and restored by path across rebuilds. Null selection means "no manual apply yet"
+    // (the Apply RGB command stays disabled on the color page until a base is picked);
+    // preset/automation RGB applies never consult this and keep the platform's own selection.
+    private IReadOnlyList<DisplayColorProfile> _rgbBaseCandidatesSnapshot = [];
+    private DisplayColorProfile? _selectedRgbBaseProfile;
     private string _displayColorProfileStatus = DefaultColorProfileStatus;
     private string _displayColorProfileInspectionStatus = DefaultColorProfileInspectionStatus;
     private string _displayColorPipelineStatus = DefaultColorPipelineStatus;
@@ -81,6 +88,10 @@ public sealed partial class ControlViewModel
     /// <summary>The profiles of the selected monitor, rebuilt from the snapshot by every refresh.</summary>
     public ObservableCollection<DisplayColorProfile> DisplayColorProfiles { get; } = [];
 
+    /// <summary>List rows (name + per-row Apply/Delete) rebuilt from the same snapshot by every
+    /// refresh; the list's SelectedValuePath resolves a row back to its <see cref="DisplayColorProfileRowViewModel.Profile"/>.</summary>
+    public ObservableCollection<DisplayColorProfileRowViewModel> DisplayColorProfileRows { get; } = [];
+
     /// <summary>
     /// User intent: inspect the picked profile. Internal code never assigns this setter — it
     /// writes through <see cref="SetSelectedDisplayColorProfileCore"/> plus an explicit
@@ -123,6 +134,54 @@ public sealed partial class ControlViewModel
     /// <summary>Internal write path for selection: backing field only; derived state is rebuilt by the refresh.</summary>
     private void SetSelectedDisplayColorProfileCore(DisplayColorProfile? value) =>
         SetField(ref _selectedDisplayColorProfile, value, nameof(SelectedDisplayColorProfile));
+
+    /// <summary>The list's selected row, derived from <see cref="SelectedDisplayColorProfile"/>
+    /// by path (Avalonia's ListBox has no SelectedValuePath). Setting it routes through the
+    /// profile intent setter above, so write-back suppression and inspection kickoff are shared.</summary>
+    public DisplayColorProfileRowViewModel? SelectedDisplayColorProfileRow
+    {
+        get => _selectedDisplayColorProfile is { } selected
+            ? DisplayColorProfileRows.FirstOrDefault(row => string.Equals(row.Profile.Path, selected.Path, StringComparison.OrdinalIgnoreCase))
+            : null;
+        set
+        {
+            if (value is not null) SelectedDisplayColorProfile = value.Profile;
+        }
+    }
+
+    /// <summary>Base-candidate profiles of the selected monitor, rebuilt from the snapshot by every refresh.</summary>
+    public ObservableCollection<DisplayColorProfile> RgbBaseProfiles { get; } = [];
+
+    /// <summary>
+    /// User intent: pin the derivation base for the next manual RGB generation to the picked
+    /// candidate. Same write-back guards as the profile picker (the base picker has no
+    /// "clear" intent — null never comes from the user, internal clearing uses the Core setter).
+    /// Picking a base has no other side effect: preview and inspection are untouched.
+    /// </summary>
+    public DisplayColorProfile? SelectedRgbBaseProfile
+    {
+        get => _selectedRgbBaseProfile;
+        set
+        {
+            if (value is null) return;
+            var epochAtEntry = Volatile.Read(ref _colorRefreshEpoch);
+            lock (_colorPageRefreshGate)
+            {
+                if (_suppressColorPageWriteBack) return;
+                if (epochAtEntry != Volatile.Read(ref _colorRefreshEpoch) &&
+                    string.Equals(value.Path, _selectedRgbBaseProfile?.Path, StringComparison.OrdinalIgnoreCase)) return;
+                if (Equals(value, _selectedRgbBaseProfile)) return;
+                if (!RgbBaseProfiles.Any(profile =>
+                        string.Equals(profile.Path, value.Path, StringComparison.OrdinalIgnoreCase))) return;
+                SetSelectedRgbBaseProfileCore(value);
+                RefreshColorManagementPageState();
+            }
+        }
+    }
+
+    /// <summary>Internal write path for the base selection: backing field only.</summary>
+    private void SetSelectedRgbBaseProfileCore(DisplayColorProfile? value) =>
+        SetField(ref _selectedRgbBaseProfile, value, nameof(SelectedRgbBaseProfile));
 
     public string DisplayColorProfileStatus { get => Localize(_displayColorProfileStatus); private set => SetField(ref _displayColorProfileStatus, value); }
     public string DisplayColorProfileInspectionStatus { get => Localize(_displayColorProfileInspectionStatus); private set => SetField(ref _displayColorProfileInspectionStatus, value); }
@@ -206,14 +265,21 @@ public sealed partial class ControlViewModel
     public bool CanEditRgbAdjustment => IsDisplayColorProfileSupported && SelectedMonitor is not null;
     /// <summary>Derived enablement for the profile picker: a monitor must be selected (and support reported).</summary>
     public bool CanSelectDisplayColorProfile => IsDisplayColorProfileSupported && SelectedMonitor is not null;
+    /// <summary>Derived enablement for the base picker: a monitor must be selected (and support reported) and at least one candidate must exist.</summary>
+    public bool CanSelectRgbBaseProfile => IsDisplayColorProfileSupported && SelectedMonitor is not null && _rgbBaseCandidatesSnapshot.Count > 0;
+    /// <summary>Whether the user has pinned a derivation base for the next manual RGB generation.</summary>
+    public bool HasSelectedRgbBaseProfile => _selectedRgbBaseProfile is not null;
     public ICommand RefreshDisplayColorProfilesCommand { get; }
     public ICommand ApplyDisplayColorProfileCommand { get; }
     public ICommand ImportDisplayColorProfileCommand { get; }
     public ICommand DeleteGeneratedRgbProfileCommand { get; }
-    public bool CanDeleteSelectedGeneratedRgbProfile => _displayColorProfileService?.IsSupported == true &&
-        SelectedMonitor is { } monitor && SelectedDisplayColorProfile is { IsDefault: false } profile &&
-        (Path.GetFileName(profile.Path).StartsWith(GeneratedRgbProfileFileName.Prefix, StringComparison.OrdinalIgnoreCase) ||
-         GeneratedRgbProfileFileName.IsGeneratedFor(profile.Path, MonitorColorIdentity.Hash16(monitor.Id)));
+    public bool CanDeleteSelectedGeneratedRgbProfile => SelectedDisplayColorProfile is { } selected && CanDeleteGeneratedProfile(selected);
+
+    /// <summary>Per-profile delete eligibility: any non-default profile in this monitor's own
+    /// folder is deletable — freeOSD-generated (mcRG) and plain imported ICC files alike.
+    /// Ownership/association guards run at delete time in the platform service.</summary>
+    private bool CanDeleteGeneratedProfile(DisplayColorProfile profile) => _displayColorProfileService?.IsSupported == true &&
+        SelectedMonitor is { } monitor && !profile.IsDefault;
     public Func<string, Task<string?>>? PromptRgbProfileFileNameAsync { get; set; }
     public Func<string, Task<bool>>? ConfirmGeneratedRgbProfileDeletionAsync { get; set; }
     public Func<Task<string?>>? PickDisplayColorProfileFileAsync { get; set; }
@@ -249,6 +315,31 @@ public sealed partial class ControlViewModel
                 SetSelectedDisplayColorProfileCore(restored);
                 _colorInstalledSelectionPath = restored?.Path;
 
+                // Base picker rebuild: same collection-then-selection order. The selection is
+                // restored by path from the candidate snapshot; a pick whose file vanished
+                // from the candidate list (monitor-scoped lists are rebuilt per load) clears.
+                RgbBaseProfiles.Clear();
+                foreach (var candidate in _rgbBaseCandidatesSnapshot)
+                    RgbBaseProfiles.Add(candidate);
+                OnPropertyChanged(nameof(RgbBaseProfiles));
+                var restoredBase = _selectedRgbBaseProfile is null
+                    ? null
+                    : _rgbBaseCandidatesSnapshot.FirstOrDefault(profile =>
+                        string.Equals(profile.Path, _selectedRgbBaseProfile.Path, StringComparison.OrdinalIgnoreCase));
+                SetSelectedRgbBaseProfileCore(restoredBase);
+
+                // List rows: rebuilt from the same snapshot every refresh so each row's
+                // Apply/Delete enablement reflects current monitor/default/ownership state.
+                DisplayColorProfileRows.Clear();
+                var canApplyRow = _displayColorProfileService?.IsSupported == true && SelectedMonitor is not null;
+                foreach (var profile in _displayColorProfilesSnapshot)
+                {
+                    DisplayColorProfileRows.Add(new DisplayColorProfileRowViewModel(
+                        profile, ApplyDisplayColorProfileCommand, DeleteGeneratedRgbProfileCommand,
+                        canApplyRow, CanDeleteGeneratedProfile(profile)));
+                }
+                OnPropertyChanged(nameof(DisplayColorProfileRows));
+
                 NotifyColorManagementDerivedState();
             }
             catch (Exception exception)
@@ -270,6 +361,8 @@ public sealed partial class ControlViewModel
         // Unconditional re-reads: several flows restore the same stored value after a failure
         // (no SetField change, no notification), yet bound controls must be told to re-read.
         OnPropertyChanged(nameof(SelectedDisplayColorProfile));
+        OnPropertyChanged(nameof(SelectedDisplayColorProfileRow));
+        OnPropertyChanged(nameof(SelectedRgbBaseProfile));
         OnPropertyChanged(nameof(DisplayColorProfileStatus));
         OnPropertyChanged(nameof(DisplayColorProfileInspectionStatus));
         OnPropertyChanged(nameof(DisplayColorPipelineStatus));
@@ -282,6 +375,8 @@ public sealed partial class ControlViewModel
         OnPropertyChanged(nameof(IsDisplayColorProfileSupported));
         OnPropertyChanged(nameof(CanEditRgbAdjustment));
         OnPropertyChanged(nameof(CanSelectDisplayColorProfile));
+        OnPropertyChanged(nameof(CanSelectRgbBaseProfile));
+        OnPropertyChanged(nameof(HasSelectedRgbBaseProfile));
         OnPropertyChanged(nameof(CanDeleteSelectedGeneratedRgbProfile));
         OnPropertyChanged(nameof(HasPendingRgbPreview));
         if (RefreshDisplayColorProfilesCommand is AsyncCommand refresh) refresh.RaiseCanExecuteChanged();
@@ -304,6 +399,8 @@ public sealed partial class ControlViewModel
         Interlocked.Increment(ref _colorInspectGeneration);
         _displayColorProfilesSnapshot = [];
         SetSelectedDisplayColorProfileCore(null);
+        _rgbBaseCandidatesSnapshot = [];
+        SetSelectedRgbBaseProfileCore(null);
         SetRgbGainDraftCore(RgbGainAdjustment.Neutral);
         SetAppliedRgbGainsCore(RgbGainAdjustment.Neutral, known: false);
         _supportsVcgtAdjustment = false;

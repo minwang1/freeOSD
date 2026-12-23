@@ -135,25 +135,22 @@ internal static class ColorMonitorIsolationTests
         Check.True(GeneratedRgbProfileFileName.IsGeneratedFor(defaultName, hashA));
         Check.False(GeneratedRgbProfileFileName.IsGeneratedFor(defaultName, hashB));
 
-        // Free-form custom names keep the user's text first; the identity segment is appended.
-        var custom = GeneratedRgbProfileFileName.NormalizeCustom("My Cal.icc", hashA);
-        Check.Equal($"My Cal-{hashA}.icc", custom);
-        Check.Equal(custom, GeneratedRgbProfileFileName.NormalizeCustom(custom, hashA));
-        Check.True(GeneratedRgbProfileFileName.IsGeneratedFor(custom, hashA));
-        Check.False(GeneratedRgbProfileFileName.IsGeneratedFor(custom, hashB));
-        Check.True(GeneratedRgbProfileFileName.LooksGenerated(custom));
+        // User-chosen names are kept exactly as typed — no identity segment or other text is appended.
+        Check.Equal("My Cal.icc", GeneratedRgbProfileFileName.NormalizeFileName("  My Cal.icc  "));
+        Check.Equal("save.icm", GeneratedRgbProfileFileName.NormalizeFileName("save"));
+        Check.Equal("dell RGB.icm", GeneratedRgbProfileFileName.NormalizeFileName("dell RGB.icm"));
+        Check.Equal($"MonitorControl-RGB-{hashB}-My Cal.icc",
+            GeneratedRgbProfileFileName.NormalizeFileName($"MonitorControl-RGB-{hashB}-My Cal.icc"));
+        Check.Throws<ArgumentException>(() => GeneratedRgbProfileFileName.NormalizeFileName("bad/name.icc"));
+        Check.Throws<ArgumentException>(() => GeneratedRgbProfileFileName.NormalizeFileName("name.png"));
+        Check.Throws<ArgumentException>(() => GeneratedRgbProfileFileName.NormalizeFileName("   "));
 
-        // A user-typed name with Dell-style leading text stays leading after normalization.
-        var dellCustom = GeneratedRgbProfileFileName.NormalizeCustom("dell RGB.icm", hashA);
-        Check.True(dellCustom.StartsWith("dell RGB-", StringComparison.Ordinal));
-        Check.True(GeneratedRgbProfileFileName.IsGeneratedFor(dellCustom, hashA));
-
-        // Prefixed names: another monitor's segment is replaced, not kept.
-        var foreign = GeneratedRgbProfileFileName.NormalizeCustom($"MonitorControl-RGB-{hashB}-My Cal.icc", hashA);
-        Check.Equal($"MonitorControl-RGB-{hashA}-My Cal.icc", foreign);
-
-        Check.Throws<ArgumentException>(() => GeneratedRgbProfileFileName.NormalizeCustom("bad/name.icc", hashA));
-        Check.Throws<ArgumentException>(() => GeneratedRgbProfileFileName.NormalizeCustom("name.png", hashA));
+        // Duplicate names get the first free numeric suffix: save.icc, save1.icc → save2.icc.
+        var existing = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "save.icc", "save1.icc" };
+        Check.Equal("save2.icc", GeneratedRgbProfileFileName.ResolveUniqueFileName("save.icc", existing.Contains));
+        Check.Equal("fresh.icc", GeneratedRgbProfileFileName.ResolveUniqueFileName("fresh.icc", existing.Contains));
+        existing.Add("save2.icc");
+        Check.Equal("save3.icc", GeneratedRgbProfileFileName.ResolveUniqueFileName("save.icc", existing.Contains));
     }
 
     public static async Task BackupStoreKeysByIdentity()
@@ -378,38 +375,10 @@ internal static class ColorMonitorIsolationTests
             Check.True(WindowsDisplayColorProfileService.ValidateDeletableGeneratedProfile(
                 IccProfileInspector.Inspect(legacy), Path.GetFileName(legacy), targetA) is null);
 
-            // A plain profile with no metadata at all is not deletable through this path.
-            Check.Throws<InvalidOperationException>(() =>
-                WindowsDisplayColorProfileService.ValidateDeletableGeneratedProfile(
-                    IccProfileInspector.Inspect(source), Path.GetFileName(source), targetA));
-        }
-        finally { Directory.Delete(directory, recursive: true); }
-    }
-
-    public static void RgbBaseProfileFallsBackToSystemSrgb()
-    {
-        // Backup anchor wins, then the active profile, then the system fallback — a display
-        // with no associated ICC profile at all (empty WCS list) must still get a base.
-        Check.Equal("backup.icc", WindowsDisplayColorProfileService.SelectRgbBaseProfile("backup.icc", "active.icc", "srgb.icc"));
-        Check.Equal("active.icc", WindowsDisplayColorProfileService.SelectRgbBaseProfile(null, "active.icc", "srgb.icc"));
-        Check.Equal("srgb.icc", WindowsDisplayColorProfileService.SelectRgbBaseProfile(null, null, "srgb.icc"));
-        Check.Throws<InvalidOperationException>(() => WindowsDisplayColorProfileService.SelectRgbBaseProfile(null, null, null));
-    }
-
-    public static void SyntheticBaseIsAcceptedByWriter()
-    {
-        var directory = TempDirectory();
-        try
-        {
-            var syntheticPath = SyntheticSrgbProfile.WriteTo(Path.Combine(directory, "system-srgb-base.icc"));
-            var inspection = IccProfileInspector.Inspect(syntheticPath);
-            Check.True(IccRgbGainProfileWriter.CanAcceptBase(inspection), "synthetic base must pass writer preconditions");
-
-            var generatedPath = Path.Combine(directory, "generated.icc");
-            IccRgbGainProfileWriter.Create(syntheticPath, generatedPath, new RgbGainAdjustment(80, 90, 110), MonitorA);
-            var generated = IccProfileInspector.Inspect(generatedPath);
-            Check.Equal(new RgbGainAdjustment(80, 90, 110), generated.RgbGainAdjustment);
-            Check.Equal(MonitorColorIdentity.Hash16(MonitorA), generated.RgbGainOriginIdentityHash);
+            // A plain imported profile (no metadata at all) is deletable as cleanup too;
+            // the caller's association/protection/activity guards still apply.
+            Check.True(WindowsDisplayColorProfileService.ValidateDeletableGeneratedProfile(
+                IccProfileInspector.Inspect(source), Path.GetFileName(source), targetA) is null);
         }
         finally { Directory.Delete(directory, recursive: true); }
     }
@@ -433,6 +402,46 @@ internal static class ColorMonitorIsolationTests
                 [new IccProfileTag("MHC2", 132, 36)], null, null, null);
             Check.False(IccRgbGainProfileWriter.CanAcceptBase(mhc2));
             Check.True(IccRgbGainProfileWriter.CanAcceptBase(IccProfileInspector.Inspect(source)));
+        }
+        finally { Directory.Delete(directory, recursive: true); }
+    }
+
+    public static void BaseCandidateFilterAcceptsOwnAndPlainRejectsForeign()
+    {
+        var directory = TempDirectory();
+        try
+        {
+            var source = WriteMinimalIcc(directory, "sRGB.icc");
+            var plain = IccProfileInspector.Inspect(source);
+            Check.True(WindowsDisplayColorProfileService.IsUsableBaseCandidate(plain, "sRGB.icc", MonitorA),
+                "plain system-style profile must be a usable base candidate");
+
+            var spac = new IccProfileInspection(
+                source, 256, "Color space (spac)", "RGB", "XYZ", "", "", [], null, null, null);
+            Check.False(WindowsDisplayColorProfileService.IsUsableBaseCandidate(spac, "preference.icc", MonitorA),
+                "spac-class profiles can never be derivation bases");
+
+            var hashA = MonitorColorIdentity.Hash16(MonitorA);
+            var hashB = MonitorColorIdentity.Hash16(MonitorB);
+            var gains = new RgbGainAdjustment(100, 100, 100);
+
+            var foreignName = GeneratedRgbProfileFileName.DefaultName(hashB, "0123456789abcdef", gains);
+            var foreignPath = Path.Combine(directory, foreignName);
+            IccRgbGainProfileWriter.Create(source, foreignPath, gains, MonitorB);
+            var foreign = IccProfileInspector.Inspect(foreignPath);
+            Check.False(WindowsDisplayColorProfileService.IsUsableBaseCandidate(foreign, foreignName, MonitorA),
+                "another monitor's generated profile must not be offered as this monitor's base");
+            Check.True(WindowsDisplayColorProfileService.IsUsableBaseCandidate(foreign, foreignName, MonitorB),
+                "the owning monitor may pick its own generated profile");
+
+            var ownName = $"custom-{hashA}.icm";
+            var ownPath = Path.Combine(directory, ownName);
+            IccRgbGainProfileWriter.Create(source, ownPath, gains, MonitorA);
+            Check.True(WindowsDisplayColorProfileService.IsUsableBaseCandidate(IccProfileInspector.Inspect(ownPath), ownName, MonitorA),
+                "own custom-named generated profile must be usable");
+
+            Check.False(WindowsDisplayColorProfileService.IsUsableBaseCandidate(plain, $"x-{hashB}.icm", MonitorA),
+                "a foreign generated-looking filename must be excluded even without origin metadata");
         }
         finally { Directory.Delete(directory, recursive: true); }
     }
@@ -477,6 +486,33 @@ internal static class ColorMonitorIsolationTests
             Check.False(merged.Any(p => p.Path.Contains(hashB, StringComparison.OrdinalIgnoreCase)));
             Check.False(merged.Any(p => p.Path.Contains("system-srgb-base", StringComparison.OrdinalIgnoreCase)));
             Check.False(merged.Any(p => p.Path.Contains("sRGB2014", StringComparison.OrdinalIgnoreCase)));
+        }
+        finally { Directory.Delete(directory, recursive: true); }
+    }
+
+    public static void LocalListingMarksActiveByFileName()
+    {
+        var directory = TempDirectory();
+        try
+        {
+            var hashA = MonitorColorIdentity.Hash16(MonitorA);
+            var localDir = Path.Combine(directory, "GeneratedProfiles", hashA);
+            var colorDir = Path.Combine(directory, "color");
+            Directory.CreateDirectory(localDir);
+            Directory.CreateDirectory(colorDir);
+            File.WriteAllBytes(Path.Combine(localDir, "active.icm"), [1]);
+            File.WriteAllBytes(Path.Combine(localDir, "other.icm"), [1]);
+            // WCS reports the installed COLOR-directory path; the listing holds the local copy.
+            var installedActive = Path.Combine(colorDir, "active.icm");
+            File.WriteAllBytes(installedActive, [1]);
+
+            var merged = WindowsDisplayColorProfileService.MergeLocalGeneratedProfiles(
+                new List<DisplayColorProfile>(), installedActive, localDir, null, hashA);
+
+            Check.Equal(2, merged.Count);
+            Check.True(merged.First(p => p.Path.EndsWith("active.icm", StringComparison.OrdinalIgnoreCase)).IsDefault,
+                "local-folder entry whose filename matches the active installed profile must be marked default");
+            Check.False(merged.First(p => p.Path.EndsWith("other.icm", StringComparison.OrdinalIgnoreCase)).IsDefault);
         }
         finally { Directory.Delete(directory, recursive: true); }
     }

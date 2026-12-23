@@ -71,6 +71,78 @@ public sealed class WindowsDisplayColorProfileService : IDisplayColorProfileServ
             return profiles.OrderByDescending(profile => profile.IsDefault).ThenBy(profile => profile.Name, StringComparer.CurrentCultureIgnoreCase).ToArray();
         }, cancellationToken);
 
+    /// <summary>
+    /// The manual base picker's candidate list: this display's local folder profiles first
+    /// (same inclusion rules as the profile dropdown), then every other base-usable profile
+    /// already installed in the system color directory (stock sRGB profiles, factory and
+    /// calibration profiles…), filtered by <see cref="IsUsableBaseCandidate"/>. Unlike the
+    /// profile dropdown this deliberately enumerates the color directory: picking a stock
+    /// profile as the derivation base must not require importing it into the local folder
+    /// first. Existence of a same-named local copy wins (the local copy is the managed one).
+    /// </summary>
+    public Task<IReadOnlyList<DisplayColorProfile>> GetBaseProfileCandidatesAsync(DisplayColorTarget displayTarget, CancellationToken cancellationToken = default) =>
+        Task.Run<IReadOnlyList<DisplayColorProfile>>(() =>
+        {
+            EnsureSupported();
+            cancellationToken.ThrowIfCancellationRequested();
+            var identityHash16 = MonitorColorIdentity.Hash16(displayTarget.Id);
+            var result = MergeLocalGeneratedProfiles(new List<DisplayColorProfile>(), null, GetLocalGeneratedDirectory(displayTarget.Id), null, identityHash16);
+            var seenNames = new HashSet<string>(result.Select(profile => Path.GetFileName(profile.Path)), StringComparer.OrdinalIgnoreCase);
+            var systemCandidates = new List<DisplayColorProfile>();
+            var colorDirectory = GetColorDirectory();
+            try
+            {
+                if (Directory.Exists(colorDirectory))
+                {
+                    foreach (var pattern in new[] { "*.icc", "*.icm" })
+                    {
+                        foreach (var file in Directory.EnumerateFiles(colorDirectory, pattern, SearchOption.TopDirectoryOnly))
+                        {
+                            cancellationToken.ThrowIfCancellationRequested();
+                            var fileName = Path.GetFileName(file);
+                            if (seenNames.Contains(fileName)) continue;
+                            IccProfileInspection inspection;
+                            try
+                            {
+                                inspection = IccProfileInspector.Inspect(file);
+                            }
+                            catch (Exception ex) when (ex is InvalidDataException or IOException or UnauthorizedAccessException)
+                            {
+                                Trace.TraceWarning($"display.icc.base.candidate-rejected display={displayTarget.DisplayName} candidate={file} reason={ex.Message}");
+                                continue;
+                            }
+                            if (!IsUsableBaseCandidate(inspection, fileName, displayTarget.Id))
+                            {
+                                Trace.TraceInformation($"display.icc.base.candidate-skipped display={displayTarget.DisplayName} candidate={Path.GetFullPath(file)} (not a usable derivation base for this display)");
+                                continue;
+                            }
+                            systemCandidates.Add(new DisplayColorProfile(Path.GetFileNameWithoutExtension(fileName), Path.GetFullPath(file), false));
+                        }
+                    }
+                }
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                Trace.TraceWarning($"display.icc.base.candidates-dir-failed display={displayTarget.DisplayName} dir={colorDirectory} error={ex.Message}");
+            }
+            result.AddRange(systemCandidates.OrderBy(profile => profile.Name, StringComparer.CurrentCultureIgnoreCase));
+            Trace.TraceInformation($"display.icc.base.candidates.enumerated display={displayTarget.DisplayName} count={result.Count} paths={string.Join("|", result.Select(profile => profile.Path))}");
+            return result;
+        }, cancellationToken);
+
+    /// <summary>
+    /// Whether a profile may be offered as a manual derivation base for this display: the
+    /// writer must accept it as a base, its mcRG origin (when present) must be this display,
+    /// and a generated-looking filename must carry this display's own identity segment —
+    /// i.e. exactly the files <see cref="EnsureBaseProfileOrigin"/> would not refuse when the
+    /// file is not the active profile. Pure predicate over the inspection; headless-testable.
+    /// </summary>
+    internal static bool IsUsableBaseCandidate(IccProfileInspection inspection, string fileName, MonitorId targetId) =>
+        IccRgbGainProfileWriter.CanAcceptBase(inspection) &&
+        (inspection.RgbGainOriginIdentityHash is null || MonitorColorIdentity.MatchesOrigin(inspection.RgbGainOriginIdentityHash, targetId)) &&
+        (!GeneratedRgbProfileFileName.LooksGenerated(fileName) ||
+         GeneratedRgbProfileFileName.IsGeneratedFor(fileName, MonitorColorIdentity.Hash16(targetId)));
+
     public Task<string?> GetActiveProfilePathAsync(DisplayColorTarget displayTarget, CancellationToken cancellationToken = default) =>
         Task.Run<string?>(() =>
         {
@@ -159,7 +231,7 @@ public sealed class WindowsDisplayColorProfileService : IDisplayColorProfileServ
         return localCopyPath;
     }
 
-    public async Task<string> GetDefaultRgbProfileFileNameAsync(DisplayColorTarget displayTarget, RgbGainAdjustment gains, CancellationToken cancellationToken = default)
+    public async Task<string> GetDefaultRgbProfileFileNameAsync(DisplayColorTarget displayTarget, RgbGainAdjustment gains, string baseProfilePath, CancellationToken cancellationToken = default)
     {
         EnsureSupported();
         gains.Validate();
@@ -169,16 +241,9 @@ public sealed class WindowsDisplayColorProfileService : IDisplayColorProfileServ
             var target = ResolveTarget(displayTarget);
             var scopeResult = Native.ColorProfileGetDisplayUserScope(target.AdapterId, target.SourceId, out var scope);
             EnsureHResult(scopeResult, "Could not determine the active color-profile scope");
-            // No active profile (empty association list) is not fatal: the system sRGB
-            // profile becomes the derivation base (see SelectRgbBaseProfile).
             var activePath = GetActivePath(target, scope);
-            var backups = await LoadBackupsAsync(cancellationToken).ConfigureAwait(false);
-            var backupOriginalPath = backups.TryGetValue(displayTarget.Id.Value, out var backup) ? backup.OriginalProfilePath : null;
-            var sourcePath = SelectRgbBaseProfile(
-                backupOriginalPath,
-                activePath,
-                backupOriginalPath is null && activePath is null ? ResolveFallbackBaseProfilePath(displayTarget) : null);
-            if (!File.Exists(sourcePath)) throw new FileNotFoundException("The original ICC profile used as the RGB-adjustment base is unavailable.", sourcePath);
+            var sourcePath = ResolveExplicitRgbBase(baseProfilePath, displayTarget, "defaultFileName");
+            if (!File.Exists(sourcePath)) throw new FileNotFoundException("The selected RGB-adjustment base ICC profile is unavailable.", sourcePath);
             // The base must not be another monitor's generated file: deriving from it would
             // compound its baked-in gains into this monitor's new profile under our own stamp.
             // A legacy (v1, unprovenanced) file that IS this display's current active profile
@@ -188,6 +253,19 @@ public sealed class WindowsDisplayColorProfileService : IDisplayColorProfileServ
             return GeneratedRgbProfileFileName.DefaultName(MonitorColorIdentity.Hash16(displayTarget.Id), contentHash, gains);
         }
         finally { _gate.Release(); }
+    }
+
+    /// <summary>
+    /// The RGB derivation base is chosen only by the user's base picker: there is no
+    /// automatic backup/active/system fallback. A blank path is a hard error.
+    /// </summary>
+    private static string ResolveExplicitRgbBase(string baseProfilePath, DisplayColorTarget displayTarget, string stage)
+    {
+        if (string.IsNullOrWhiteSpace(baseProfilePath))
+            throw new InvalidOperationException("No RGB derivation base was selected; pick a base file in the color management page first.");
+        var fullPath = Path.GetFullPath(baseProfilePath);
+        Trace.TraceInformation($"display.icc.rgb.base.explicit display={displayTarget.DisplayName} base={fullPath} stage={stage}");
+        return fullPath;
     }
 
     public Task PreviewRgbAdjustmentAsync(DisplayColorTarget displayTarget, RgbGainAdjustment gains, CancellationToken cancellationToken = default) =>
@@ -283,7 +361,7 @@ public sealed class WindowsDisplayColorProfileService : IDisplayColorProfileServ
         }
     }
 
-    public async Task<string> ApplyRgbAdjustmentAsync(DisplayColorTarget displayTarget, RgbGainAdjustment gains, string? profileFileName = null, CancellationToken cancellationToken = default)
+    public async Task<string> ApplyRgbAdjustmentAsync(DisplayColorTarget displayTarget, RgbGainAdjustment gains, string? profileFileName, string baseProfilePath, CancellationToken cancellationToken = default)
     {
         EnsureSupported();
         gains.Validate();
@@ -294,20 +372,14 @@ public sealed class WindowsDisplayColorProfileService : IDisplayColorProfileServ
             var target = ResolveTarget(displayTarget);
             var scopeResult = Native.ColorProfileGetDisplayUserScope(target.AdapterId, target.SourceId, out var scope);
             EnsureHResult(scopeResult, "Could not determine the active color-profile scope");
-            // A display with no associated ICC profile at all (empty WCS list, no default)
-            // has no active base: fall back to the system sRGB profile as the derivation
-            // base instead of failing before the save dialog can even appear.
             var previousActivePath = GetActivePath(target, scope);
             var availableBefore = await GetProfilesAsync(displayTarget, cancellationToken).ConfigureAwait(false);
             var backups = await LoadBackupsAsync(cancellationToken).ConfigureAwait(false);
-            var hadBackup = backups.TryGetValue(displayTarget.Id.Value, out var savedBackup);
-            var backupOriginalPath = hadBackup ? savedBackup!.OriginalProfilePath : null;
-            var sourceProfilePath = SelectRgbBaseProfile(
-                backupOriginalPath,
-                previousActivePath,
-                backupOriginalPath is null && previousActivePath is null ? ResolveFallbackBaseProfilePath(displayTarget) : null);
+            var hadBackup = backups.ContainsKey(displayTarget.Id.Value);
+            // The derivation base is only the explicit pick from the color page's base picker.
+            var sourceProfilePath = ResolveExplicitRgbBase(baseProfilePath, displayTarget, "applyRgb");
             if (!File.Exists(sourceProfilePath))
-                throw new FileNotFoundException("The original ICC profile used as the RGB-adjustment base is no longer available.", sourceProfilePath);
+                throw new FileNotFoundException("The selected RGB-adjustment base ICC profile is no longer available.", sourceProfilePath);
             // Same provenance gate as GetDefaultRgbProfileFileNameAsync: never derive this
             // monitor's profile from another monitor's generated file (legacy current-active
             // base excepted, see EnsureBaseProfileOrigin).
@@ -316,21 +388,23 @@ public sealed class WindowsDisplayColorProfileService : IDisplayColorProfileServ
 
             var contentHash = Convert.ToHexString(SHA256.HashData(await File.ReadAllBytesAsync(sourceProfilePath, cancellationToken).ConfigureAwait(false))).ToLowerInvariant();
             var identityHash16 = MonitorColorIdentity.Hash16(displayTarget.Id);
-            var generatedName = GeneratedRgbProfileFileName.NormalizeCustom(
-                profileFileName ?? GeneratedRgbProfileFileName.DefaultName(identityHash16, contentHash, gains),
-                identityHash16);
+            // User-chosen names are kept as typed (no appended identity text); a name already
+            // in use in this monitor's folder or the shared COLOR directory gets a numeric
+            // suffix (save.icc, save1.icc → save2.icc).
+            var requestedName = GeneratedRgbProfileFileName.NormalizeFileName(
+                profileFileName ?? GeneratedRgbProfileFileName.DefaultName(identityHash16, contentHash, gains));
             var generatedDirectory = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "MonitorControl", "GeneratedProfiles", identityHash16);
+            var colorDirectory = GetColorDirectory();
+            var generatedName = GeneratedRgbProfileFileName.ResolveUniqueFileName(
+                requestedName,
+                candidate => File.Exists(Path.Combine(generatedDirectory, candidate)) ||
+                             File.Exists(Path.Combine(colorDirectory, candidate)));
+            if (!string.Equals(generatedName, requestedName, StringComparison.OrdinalIgnoreCase))
+                Trace.TraceInformation($"display.icc.rgb.apply.renamed display={displayTarget.DisplayName} requested={requestedName} actual={generatedName}");
             var generatedPath = Path.Combine(generatedDirectory, generatedName);
             IccRgbGainProfileWriter.Create(sourceProfilePath, generatedPath, gains, displayTarget.Id);
-            var installedPath = Path.Combine(GetColorDirectory(), generatedName);
-            if (File.Exists(installedPath))
-            {
-                var generatedHash = SHA256.HashData(await File.ReadAllBytesAsync(generatedPath, cancellationToken).ConfigureAwait(false));
-                var installedHash = SHA256.HashData(await File.ReadAllBytesAsync(installedPath, cancellationToken).ConfigureAwait(false));
-                if (!CryptographicOperations.FixedTimeEquals(generatedHash, installedHash))
-                    throw new IOException($"A different color profile already uses the file name '{generatedName}'. Choose another name.");
-            }
-            else if (!Native.InstallColorProfile(IntPtr.Zero, generatedPath))
+            var installedPath = Path.Combine(colorDirectory, generatedName);
+            if (!File.Exists(installedPath) && !Native.InstallColorProfile(IntPtr.Zero, generatedPath))
             {
                 var error = Marshal.GetLastWin32Error();
                 if (error == 5) throw new UnauthorizedAccessException("Installing the generated RGB profile requires administrator permission.");
@@ -379,9 +453,10 @@ public sealed class WindowsDisplayColorProfileService : IDisplayColorProfileServ
             {
                 if (!hadBackup)
                 {
-                    // Record the base actually used (previous active, or the system sRGB
-                    // fallback when the display had no active profile) so repeat applies
-                    // derive from the same clean base instead of compounding gains.
+                    // Record the base actually used so the delete-protection set (and any
+                    // legacy readers) keep knowing the original configuration; the manual base
+                    // picker is the only derivation source now, so this anchor is not used
+                    // to auto-select a future base.
                     backups[displayTarget.Id.Value] = new ColorProfileBackup(scope, sourceProfilePath, availableBefore.Select(profile => profile.Path).ToArray());
                     await SaveBackupsAsync(backups, cancellationToken).ConfigureAwait(false);
                     addedBackup = true;
@@ -530,98 +605,28 @@ public sealed class WindowsDisplayColorProfileService : IDisplayColorProfileServ
         await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            // The dropdown now lists local-folder copies; resolve the installed counterpart
-            // (same filename in the COLOR directory) and operate on that.
+            // Deletion is private-folder-only: the list shows this monitor's own folder, and
+            // deleting removes the copy in that folder. The system COLOR directory copy and any
+            // Windows associations/defaults are left untouched (they are shared, system-owned
+            // state; removing them is done via Windows Color Management). This also means
+            // imported plain ICCs and backup-recorded originals can be removed from the list
+            // without touching the system copy or requiring a WCS association.
             var requestedPath = Path.GetFullPath(profilePath);
-            var colorDirectory = Path.GetFullPath(GetColorDirectory());
-            var localDirectory = GetLocalGeneratedDirectory(displayTarget.Id);
-            var isLocalCopy = requestedPath.StartsWith(localDirectory + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase) ||
-                              requestedPath.StartsWith(localDirectory + Path.AltDirectorySeparatorChar, StringComparison.OrdinalIgnoreCase);
-            var fullPath = isLocalCopy ? Path.Combine(colorDirectory, Path.GetFileName(requestedPath)) : requestedPath;
-            var localCopyPath = isLocalCopy ? requestedPath : Path.Combine(localDirectory, Path.GetFileName(requestedPath));
-            if (!PathsEqual(Path.GetDirectoryName(fullPath), colorDirectory) ||
-                !(Path.GetFileName(fullPath).StartsWith(GeneratedRgbProfileFileName.Prefix, StringComparison.OrdinalIgnoreCase) ||
-                  GeneratedRgbProfileFileName.IsGeneratedFor(fullPath, MonitorColorIdentity.Hash16(displayTarget.Id))) ||
-                (!File.Exists(fullPath) && !File.Exists(localCopyPath)))
-                throw new InvalidOperationException("Only an installed Monitor Control RGB profile can be deleted here.");
-            if (!File.Exists(fullPath))
-            {
-                // Installed copy already gone (e.g. an earlier partial delete uninstalled it);
-                // the local copy is all that remains to clean up.
-                File.Delete(localCopyPath);
-                Trace.TraceInformation($"display.icc.rgb.profile.deleted-local-only display={displayTarget.DisplayName} profile={localCopyPath}");
-                return;
-            }
+            var localDirectory = Path.GetFullPath(GetLocalGeneratedDirectory(displayTarget.Id));
+            var inLocalFolder =
+                requestedPath.StartsWith(localDirectory + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase) ||
+                requestedPath.StartsWith(localDirectory + Path.AltDirectorySeparatorChar, StringComparison.OrdinalIgnoreCase);
+            if (!inLocalFolder)
+                throw new InvalidOperationException("Only a profile in this display's own folder can be deleted here.");
+            if (!File.Exists(requestedPath))
+                throw new FileNotFoundException("The selected profile file was not found in this display's folder.", requestedPath);
 
-            var inspection = IccProfileInspector.Inspect(fullPath);
-            // Provenance gate (see ValidateDeletableGeneratedProfile): own-origin v2 files
-            // delete by rights; legacy v1 files delete as cleanup under the association,
-            // protection and activity guards below (and must still be associated with this
-            // display — unlike provenanced files they get no uninstall-retry pass).
-            var gains = ValidateDeletableGeneratedProfile(inspection, Path.GetFileName(fullPath), displayTarget);
-            var legacyUnprovenanced = gains is null;
+            // Provenance: a foreign generated profile (mcRG origin mismatch) is never deleted.
+            var inspection = IccProfileInspector.Inspect(requestedPath);
+            ValidateDeletableGeneratedProfile(inspection, Path.GetFileName(requestedPath), displayTarget);
 
-            var targetsWithKeys = GetActiveTargetsWithKeys();
-            var targets = targetsWithKeys.Select(item => item.Display).ToArray();
-            // The requesting display must still resolve (identity-verified), but the file need
-            // not still be associated with it: a retry after a failed uninstall lands here with
-            // associations already removed, and must be allowed to finish the job.
-            _ = ResolveTarget(displayTarget);
-            var backups = await LoadBackupsAsync(cancellationToken).ConfigureAwait(false);
-            var protectedPaths = backups.Values
-                .SelectMany(backup => new[] { backup.OriginalProfilePath }.Concat(backup.OriginalAssociatedProfiles))
-                .Where(path => !string.IsNullOrWhiteSpace(path))
-                .ToHashSet(StringComparer.OrdinalIgnoreCase);
-            if (protectedPaths.Contains(fullPath))
-                throw new InvalidOperationException("This profile is saved as an original or original-associated profile and cannot be deleted.");
-
-            foreach (var target in targets)
-            {
-                cancellationToken.ThrowIfCancellationRequested();
-                var display = new TargetDisplay(target.AdapterId, target.SourceId, target.SourceAdapterId);
-                var scopeResult = Native.ColorProfileGetDisplayUserScope(display.AdapterId, display.SourceId, out var scope);
-                EnsureHResult(scopeResult, "Could not determine an active display's profile scope");
-                if (PathsEqual(GetActivePath(display, scope), fullPath))
-                    throw new InvalidOperationException("The selected profile is currently active on a display and cannot be deleted.");
-            }
-
-            // Preflight: classify every display still associating the file BEFORE mutating
-            // anything. Another (or unknown-identity) display's association blocks the delete
-            // outright — the installed file is system-global, so uninstalling it from here
-            // would destroy the other monitor's profile.
-            var relatedScopes = new List<(TargetDisplay Display, int Scope, string? StableKey)>();
-            foreach (var (targetDisplay, stableKey) in targetsWithKeys)
-            {
-                cancellationToken.ThrowIfCancellationRequested();
-                var display = new TargetDisplay(targetDisplay.AdapterId, targetDisplay.SourceId, targetDisplay.SourceAdapterId);
-                var scopeResult = Native.ColorProfileGetDisplayUserScope(display.AdapterId, display.SourceId, out var scope);
-                EnsureHResult(scopeResult, "Could not determine an active display's profile scope");
-                if (!GetAssociatedProfilePaths(display, scope).Any(path => PathsEqual(path, fullPath))) continue;
-                if (stableKey is null || !string.Equals(stableKey, displayTarget.Id.Value, StringComparison.OrdinalIgnoreCase))
-                    throw new InvalidOperationException("The selected profile is still associated with another display and cannot be deleted here.");
-                relatedScopes.Add((display, scope, stableKey));
-            }
-
-            if (legacyUnprovenanced && relatedScopes.Count == 0)
-                throw new InvalidOperationException("The selected profile is not associated with this display.");
-
-            foreach (var (display, scope, _) in relatedScopes)
-            {
-                var result = Native.ColorProfileRemoveDisplayAssociation(scope, fullPath, display.AdapterId, display.SourceId, false);
-                EnsureHResult(result, "Windows could not remove the selected profile association");
-                if (GetAssociatedProfilePaths(display, scope).Any(path => PathsEqual(path, fullPath)))
-                    throw new InvalidOperationException("Windows still lists the profile as associated after removal.");
-            }
-
-            if (!Native.UninstallColorProfile(IntPtr.Zero, Path.GetFileName(fullPath), true))
-            {
-                var error = Marshal.GetLastWin32Error();
-                throw new InvalidOperationException($"Windows could not uninstall the selected profile (Win32 error {error}).");
-            }
-            if (File.Exists(fullPath)) throw new IOException("Windows reported the profile removed, but its file remains.");
-
-            if (File.Exists(localCopyPath)) File.Delete(localCopyPath);
-            Trace.TraceInformation($"display.icc.rgb.profile.deleted display={displayTarget.DisplayName} profile={fullPath} red={gains?.RedPercent.ToString() ?? "legacy"} green={gains?.GreenPercent.ToString() ?? "legacy"} blue={gains?.BluePercent.ToString() ?? "legacy"}");
+            File.Delete(requestedPath);
+            Trace.TraceInformation($"display.icc.rgb.profile.deleted-local display={displayTarget.DisplayName} profile={requestedPath}");
         }
         finally { _gate.Release(); }
     }
@@ -896,62 +901,13 @@ public sealed class WindowsDisplayColorProfileService : IDisplayColorProfileServ
     private static string FormatLuid(Native.Luid luid) => $"{luid.LowPart:X8}:{luid.HighPart:X8}";
 
     /// <summary>
-    /// Picks the RGB derivation base: the recorded original (if any), else the currently
-    /// active profile, else the system sRGB fallback. Throws only when all three are absent —
-    /// a display with no associated ICC profile at all (empty WCS list) must still be able to
-    /// create its first generated profile instead of failing before the save dialog.
-    /// </summary>
-    internal static string SelectRgbBaseProfile(string? backupOriginalPath, string? activePath, string? systemFallbackPath) =>
-        backupOriginalPath ?? activePath ?? systemFallbackPath
-        ?? throw new InvalidOperationException(
-            "The display has no active ICC profile and no system sRGB fallback profile was found; import an ICC profile for this display first.");
-
-    /// <summary>
-    /// Last-resort derivation base for displays with no backup and no active profile.
-    /// Probes the Windows-shipped sRGB profiles in preference order (v4 display-class first —
-    /// the class designed for display association) and keeps the first one the RGB writer
-    /// would accept; damaged/replaced system files are skipped, not trusted blindly. When no
-    /// system candidate qualifies, writes the built-in synthetic sRGB base (see
-    /// <see cref="SyntheticSrgbProfile"/>) under this monitor's generated-profiles directory —
-    /// it is a derivation source only and is never installed or associated itself. This makes
-    /// first-apply possible on every display regardless of its association state.
-    /// </summary>
-    private static string ResolveFallbackBaseProfilePath(DisplayColorTarget displayTarget)
-    {
-        var colorDirectory = GetColorDirectory();
-        foreach (var candidate in new[] { "sRGB_v4_ICC_preference_displayclass.icc", "sRGB2014.icc", "sRGB Color Space Profile.icm", "sRGB.icm" })
-        {
-            var path = Path.Combine(colorDirectory, candidate);
-            if (!File.Exists(path)) continue;
-            try
-            {
-                if (IccRgbGainProfileWriter.CanAcceptBase(IccProfileInspector.Inspect(path)))
-                    return path;
-                Trace.TraceWarning($"display.icc.base.candidate-rejected display={displayTarget.DisplayName} candidate={path} reason=writer-preconditions");
-            }
-            catch (Exception ex) when (ex is InvalidDataException or IOException)
-            {
-                Trace.TraceWarning($"display.icc.base.candidate-rejected display={displayTarget.DisplayName} candidate={path} reason={ex.Message}");
-            }
-        }
-
-        var syntheticPath = Path.Combine(
-            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-            "MonitorControl", "GeneratedProfiles", MonitorColorIdentity.Hash16(displayTarget.Id), "system-srgb-base.icc");
-        SyntheticSrgbProfile.WriteTo(syntheticPath);
-        Trace.TraceInformation($"display.icc.base.synthetic display={displayTarget.DisplayName} base={syntheticPath}");
-        return syntheticPath;
-    }
-
-    /// <summary>
     /// Provenance gate for the RGB-adjustment <em>base</em> profile. Stricter than a plain
     /// import in one way, looser in another: a positively foreign (v2, mismatched token) base
     /// is always refused because deriving from it would compound another display's baked-in
     /// gains under this monitor's stamp. But a legacy unprovenanced (v1) file that is this
     /// display's <em>current active</em> profile is allowed: it is the user's present state
     /// being explicitly adjusted (pre-isolation behavior), and refusing it would block the
-    /// save dialog entirely for machines whose active profile predates v2. A v1 file arriving
-    /// via the backup record (not the current active profile) is still refused.
+    /// save dialog entirely for machines whose active profile predates v2.
     /// </summary>
     internal static void EnsureBaseProfileOrigin(string sourcePath, string currentActivePath, DisplayColorTarget displayTarget)
     {
@@ -975,16 +931,15 @@ public sealed class WindowsDisplayColorProfileService : IDisplayColorProfileServ
     }
 
     /// <summary>
-    /// Delete-side validation for generated files. Own-origin v2 files return their gains.
-    /// Legacy v1/unprovenanced generated files return null and are allowed through — deletion
-    /// is cleanup, and the caller still applies the association/protection/activity guards
-    /// (including requiring a current association for legacy files). Positively foreign v2
-    /// files and plain non-generated files are refused.
+    /// Delete-side validation for profiles in this monitor's own folder. Own-origin v2 files
+    /// return their gains; legacy v1/unprovenanced generated files and plain imported ICC
+    /// files return null and are allowed through — deletion is cleanup, and the caller still
+    /// applies the association/protection/activity guards (including requiring a current
+    /// association for unprovenanced files). Positively foreign v2 files are refused.
     /// </summary>
     internal static RgbGainAdjustment? ValidateDeletableGeneratedProfile(
         IccProfileInspection inspection, string fileName, DisplayColorTarget displayTarget)
     {
-        var looksGenerated = GeneratedRgbProfileFileName.LooksGenerated(fileName);
         if (inspection.RgbGainAdjustment is { } gains)
         {
             gains.Validate();
@@ -992,9 +947,7 @@ public sealed class WindowsDisplayColorProfileService : IDisplayColorProfileServ
                 throw new InvalidOperationException("The selected profile was generated for a different display and cannot be deleted here.");
             return gains;
         }
-        var hasGainMetadata = inspection.Tags.Any(tag => tag.Signature == "mcRG");
-        if (hasGainMetadata || looksGenerated) return null;
-        throw new InvalidOperationException("The selected file does not contain Monitor Control RGB metadata.");
+        return null;
     }
 
     /// <summary>
@@ -1055,7 +1008,7 @@ public sealed class WindowsDisplayColorProfileService : IDisplayColorProfileServ
                 var normalized = Path.GetFullPath(fullPath);
                 if (!seen.Add(normalized)) return;
                 merged.Add(new DisplayColorProfile(
-                    Path.GetFileNameWithoutExtension(normalized), normalized, PathsEqual(normalized, activePath)));
+                    Path.GetFileNameWithoutExtension(normalized), normalized, IsActiveEntry(normalized, activePath)));
             }
             catch (Exception ex) when (ex is ArgumentException or IOException or NotSupportedException)
             {
@@ -1153,9 +1106,9 @@ public sealed class WindowsDisplayColorProfileService : IDisplayColorProfileServ
     }
 
     /// <summary>
-    /// Whether a file in this monitor's local folder belongs in its listing: own generated
-    /// names (either naming shape) and plain user-imported names are in; the synthetic base
-    /// and files carrying another monitor's generated segment are out.
+    /// Whether a file in this monitor's local folder belongs in its listing: everything is
+    /// included except the legacy synthetic base and files carrying another monitor's
+    /// generated segment (user names are arbitrary; own generated and imported names are in).
     /// </summary>
     internal static bool BelongsToLocalFolder(string fileName, string identityHash16)
     {
@@ -1164,24 +1117,6 @@ public sealed class WindowsDisplayColorProfileService : IDisplayColorProfileServ
         if (GeneratedRgbProfileFileName.IsGeneratedFor(name, identityHash16)) return true;
         if (GeneratedRgbProfileFileName.LooksGenerated(name)) return false;
         return true;
-    }
-
-    private static IReadOnlyList<string> GetAssociatedProfilePaths(TargetDisplay target, int scope)
-    {
-        var result = Native.ColorProfileGetDisplayList(scope, target.AdapterId, target.SourceId, out var names, out var count);
-        EnsureHResult(result, "Could not enumerate display color profiles during cleanup");
-        try
-        {
-            var paths = new List<string>((int)count);
-            for (var index = 0; index < count; index++)
-            {
-                var namePointer = Marshal.ReadIntPtr(names, index * IntPtr.Size);
-                var path = Marshal.PtrToStringUni(namePointer);
-                if (!string.IsNullOrWhiteSpace(path)) paths.Add(NormalizeInstalledProfilePath(path));
-            }
-            return paths;
-        }
-        finally { if (names != IntPtr.Zero) Native.LocalFree(names); }
     }
 
     private static IReadOnlyList<ActiveTargetDisplay> GetActiveTargets()
@@ -1226,6 +1161,16 @@ public sealed class WindowsDisplayColorProfileService : IDisplayColorProfileServ
     private static bool PathsEqual(string? left, string? right) =>
         string.Equals(left, right, StringComparison.OrdinalIgnoreCase);
 
+    /// <summary>
+    /// Marks the listed entry that is the active profile. The listing uses local-folder paths
+    /// while the WCS default is the installed COLOR-directory path (same filename), so the
+    /// comparison is by filename — a full-path comparison never matched and left every entry
+    /// non-default (no default marker, active profile deletable, RGB gains never adopted).
+    /// </summary>
+    private static bool IsActiveEntry(string listedPath, string? activePath) =>
+        !string.IsNullOrWhiteSpace(activePath) &&
+        string.Equals(Path.GetFileName(listedPath), Path.GetFileName(activePath), StringComparison.OrdinalIgnoreCase);
+
     private readonly record struct TargetDisplay(Native.Luid AdapterId, uint SourceId, Native.Luid SourceAdapterId);
     private sealed record ActiveTargetDisplay(string DisplayName, Native.Luid AdapterId, uint SourceId, uint TargetId, Native.Luid SourceAdapterId);
 
@@ -1250,12 +1195,9 @@ public sealed class WindowsDisplayColorProfileService : IDisplayColorProfileServ
         [DllImport("mscms.dll", EntryPoint = "ColorProfileGetDeviceCapabilities")] internal static extern int ColorProfileGetDeviceCapabilities(int scope, Luid adapterId, uint sourceId, int capabilityType, ref DeviceMhc2Capabilities capabilities);
         [DllImport("mscms.dll", SetLastError = true)] [return: MarshalAs(UnmanagedType.Bool)] internal static extern bool WcsGetCalibrationManagementState([MarshalAs(UnmanagedType.Bool)] out bool isEnabled);
         [DllImport("mscms.dll")] internal static extern int ColorProfileGetDisplayDefault(int scope, Luid adapterId, uint sourceId, int profileType, int profileSubtype, out IntPtr profileName);
-        [DllImport("mscms.dll")] internal static extern int ColorProfileGetDisplayList(int scope, Luid adapterId, uint sourceId, out IntPtr profileList, out uint profileCount);
         [DllImport("mscms.dll", CharSet = CharSet.Unicode)] internal static extern int ColorProfileAddDisplayAssociation(int scope, string profileName, Luid adapterId, uint sourceId, [MarshalAs(UnmanagedType.Bool)] bool setAsDefault, [MarshalAs(UnmanagedType.Bool)] bool associateAsAdvancedColor);
         [DllImport("mscms.dll", CharSet = CharSet.Unicode)] internal static extern int ColorProfileSetDisplayDefaultAssociation(int scope, string profileName, int profileType, int profileSubtype, Luid adapterId, uint sourceId);
-        [DllImport("mscms.dll", CharSet = CharSet.Unicode)] internal static extern int ColorProfileRemoveDisplayAssociation(int scope, string profileName, Luid adapterId, uint sourceId, [MarshalAs(UnmanagedType.Bool)] bool associateAsAdvancedColor);
         [DllImport("mscms.dll", EntryPoint = "InstallColorProfileW", CharSet = CharSet.Unicode, SetLastError = true)] [return: MarshalAs(UnmanagedType.Bool)] internal static extern bool InstallColorProfile(IntPtr machineName, string profileName);
-        [DllImport("mscms.dll", EntryPoint = "UninstallColorProfileW", CharSet = CharSet.Unicode, SetLastError = true)] [return: MarshalAs(UnmanagedType.Bool)] internal static extern bool UninstallColorProfile(IntPtr machineName, string profileName, [MarshalAs(UnmanagedType.Bool)] bool deleteProfile);
         [DllImport("mscms.dll", EntryPoint = "GetColorDirectoryW", CharSet = CharSet.Unicode, SetLastError = true)] [return: MarshalAs(UnmanagedType.Bool)] internal static extern bool GetColorDirectory(IntPtr machineName, System.Text.StringBuilder buffer, ref uint sizeBytes);
         [DllImport("gdi32.dll", EntryPoint = "CreateDCW", CharSet = CharSet.Unicode, SetLastError = true)] internal static extern IntPtr CreateDisplayDc(string driver, string device, string? output, IntPtr initData);
         [DllImport("gdi32.dll", EntryPoint = "DeleteDC", SetLastError = true)] [return: MarshalAs(UnmanagedType.Bool)] internal static extern bool DeleteDeviceDc(IntPtr deviceContext);
