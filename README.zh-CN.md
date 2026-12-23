@@ -44,6 +44,10 @@ DDC/CI 控制需要显示器和连接链路支持，并在显示器 OSD 中启�
 
 下载并解压后运行 `freeOSD.exe`。首次使用时，先在显示器菜单中开启 DDC/CI，再回到 freeOSD 重新扫描显示器。自动切换预设默认关闭，可在“预设与自动化”页面启用。
 
+### 发布 Release
+
+[Release 工作流](.github/workflows/release.yml)需从 `master` 手动触发（**Actions → Release → Run workflow**）。它读取 `src/MonitorControl.App/MonitorControl.App.csproj` 中配置的版本号（`<Version>`，`X.Y.Z`），若对应 tag 已存在则拒绝执行，然后为当前提交打上 `vX.Y.Z` tag，在该 tag 上构建两个 Windows x64 压缩包，并创建 GitHub Release；Release notes 按 conventional commit 前缀（`feat`、`fix`、`docs` 等）分组，并附带下载说明。两个压缩包会作为附件上传。发布前需先修改并提交 `<Version>`。若构建失败，tag 会保留以便排查，重新运行前需手动删除。
+
 ## 项目结构
 
 ```text

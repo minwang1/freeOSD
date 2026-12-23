@@ -45,6 +45,10 @@ The [Windows builds workflow](.github/workflows/windows-native-aot.yml) creates 
 
 Download and extract the artifact, then run `freeOSD.exe`. On first use, enable DDC/CI in the monitor's menu and rescan in freeOSD. Automatic preset switching is off by default and can be enabled on the **Profiles & Automation** page.
 
+### Publishing a release
+
+The [Release workflow](.github/workflows/release.yml) is triggered manually from `master` (**Actions → Release → Run workflow**). It reads the version configured in `src/MonitorControl.App/MonitorControl.App.csproj` (`<Version>`, `X.Y.Z`), refuses to run if that tag already exists, tags the current commit `vX.Y.Z`, builds both Windows x64 archives on the tag, and creates a GitHub Release whose notes are grouped from conventional-commit prefixes (`feat`, `fix`, `docs`, …) plus download instructions. Both archives are attached as zip files. Bump `<Version>` and commit before dispatching a release. A failed build leaves the tag in place for inspection; delete it before re-running.
+
 ## Project structure
 
 ```text

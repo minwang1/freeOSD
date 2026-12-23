@@ -1,0 +1,195 @@
+name: Release
+
+on:
+  workflow_dispatch:
+
+# The release version comes from <Version> in the application project file; this
+# workflow tags that commit and publishes a GitHub Release. Serialize manual runs
+# so two releases cannot race on the tag or the release.
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.read.outputs.version }}
+      tag: ${{ steps.read.outputs.tag }}
+      previous_tag: ${{ steps.read.outputs.previous_tag }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+          ref: master
+
+      - name: Read configured version
+        id: read
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "${{ github.ref }}" != "refs/heads/master" ]]; then
+            echo "Release must be dispatched from master (got ${{ github.ref }})" >&2
+            exit 1
+          fi
+
+          version="$(sed -n 's:.*<Version>\(.*\)</Version>.*:\1:p' src/MonitorControl.App/MonitorControl.App.csproj | head -n 1)"
+          if [[ -z "$version" ]]; then
+            echo "No <Version> element found in src/MonitorControl.App/MonitorControl.App.csproj" >&2
+            exit 1
+          fi
+          if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Configured version '${version}' is not X.Y.Z" >&2
+            exit 1
+          fi
+
+          tag="v${version}"
+          if git rev-parse -q --verify "refs/tags/${tag}" >/dev/null; then
+            echo "Tag ${tag} already exists; bump <Version> before releasing" >&2
+            exit 1
+          fi
+
+          # Latest released tag for the changelog link.
+          previous_tag="$(git tag --list 'v[0-9]*.[0-9]*.[0-9]*' --sort=-v:refname | head -n 1)"
+
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+          echo "tag=${tag}" >> "$GITHUB_OUTPUT"
+          echo "previous_tag=${previous_tag}" >> "$GITHUB_OUTPUT"
+          echo "Releasing ${tag} (previous: ${previous_tag:-none})"
+
+      - name: Tag release commit
+        shell: bash
+        env:
+          TAG: ${{ steps.read.outputs.tag }}
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git tag -a "$TAG" -m "Release ${TAG}"
+          git push origin "$TAG"
+
+  build-native-aot:
+    needs: prepare
+    runs-on: windows-2022
+    steps:
+      - name: Check out release tag
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.tag }}
+
+      - name: Set up .NET SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 10.0.x
+
+      - name: Publish freeOSD for Windows x64 with Native AOT
+        run: >-
+          dotnet publish src/MonitorControl.App/MonitorControl.App.csproj
+          --configuration Release
+          --runtime win-x64
+          --self-contained true
+          -p:PublishAot=true
+          -p:StripSymbols=true
+
+      - name: Upload Windows x64 artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: freeOSD-win-x64-native-aot
+          path: |
+            src/MonitorControl.App/bin/Release/net10.0/win-x64/publish/
+            !src/MonitorControl.App/bin/Release/net10.0/win-x64/publish/**/*.pdb
+          if-no-files-found: error
+          retention-days: 3
+
+  build-framework-dependent:
+    needs: prepare
+    runs-on: windows-2022
+    steps:
+      - name: Check out release tag
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.tag }}
+
+      - name: Set up .NET SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 10.0.x
+
+      - name: Publish freeOSD for Windows x64 without .NET Runtime
+        run: >-
+          dotnet publish src/MonitorControl.App/MonitorControl.App.csproj
+          --configuration Release
+          --runtime win-x64
+          --no-self-contained
+          -p:PublishAot=false
+
+      - name: Upload framework-dependent artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: freeOSD-win-x64-framework-dependent
+          path: |
+            src/MonitorControl.App/bin/Release/net10.0/win-x64/publish/
+            !src/MonitorControl.App/bin/Release/net10.0/win-x64/publish/**/*.pdb
+          if-no-files-found: error
+          retention-days: 3
+
+  release:
+    needs: [prepare, build-native-aot, build-framework-dependent]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out release tag
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+          ref: ${{ needs.prepare.outputs.tag }}
+
+      - name: Download Native AOT artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: freeOSD-win-x64-native-aot
+          path: dist/native-aot
+
+      - name: Download framework-dependent artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: freeOSD-win-x64-framework-dependent
+          path: dist/framework-dependent
+
+      - name: Package release archives
+        shell: bash
+        env:
+          TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          set -euo pipefail
+          (cd dist/native-aot && zip -qr "../../freeOSD-win-x64-native-aot-${TAG}.zip" .)
+          (cd dist/framework-dependent && zip -qr "../../freeOSD-win-x64-framework-dependent-${TAG}.zip" .)
+
+      - name: Generate release notes
+        shell: bash
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+          PREVIOUS_TAG: ${{ needs.prepare.outputs.previous_tag }}
+        run: |
+          set -euo pipefail
+          bash .github/scripts/generate-release-notes.sh \
+            "$VERSION" "$PREVIOUS_TAG" "${{ github.repository }}" release-notes.md
+          cat release-notes.md
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          set -euo pipefail
+          gh release create "$TAG" \
+            "freeOSD-win-x64-native-aot-${TAG}.zip" \
+            "freeOSD-win-x64-framework-dependent-${TAG}.zip" \
+            --title "freeOSD ${TAG}" \
+            --notes-file release-notes.md \
+            --verify-tag
