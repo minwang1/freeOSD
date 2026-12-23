@@ -22,7 +22,7 @@ jobs:
       previous_tag: ${{ steps.read.outputs.previous_tag }}
     steps:
       - name: Check out repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           fetch-depth: 0
           fetch-tags: true
@@ -78,12 +78,12 @@ jobs:
     runs-on: windows-2022
     steps:
       - name: Check out release tag
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           ref: ${{ needs.prepare.outputs.tag }}
 
       - name: Set up .NET SDK
-        uses: actions/setup-dotnet@v4
+        uses: actions/setup-dotnet@v6
         with:
           dotnet-version: 10.0.x
 
@@ -97,7 +97,7 @@ jobs:
           -p:StripSymbols=true
 
       - name: Upload Windows x64 artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: freeOSD-win-x64-native-aot
           path: |
@@ -111,12 +111,12 @@ jobs:
     runs-on: windows-2022
     steps:
       - name: Check out release tag
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           ref: ${{ needs.prepare.outputs.tag }}
 
       - name: Set up .NET SDK
-        uses: actions/setup-dotnet@v4
+        uses: actions/setup-dotnet@v6
         with:
           dotnet-version: 10.0.x
 
@@ -129,7 +129,7 @@ jobs:
           -p:PublishAot=false
 
       - name: Upload framework-dependent artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: freeOSD-win-x64-framework-dependent
           path: |
@@ -143,20 +143,20 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Check out release tag
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           fetch-depth: 0
           fetch-tags: true
           ref: ${{ needs.prepare.outputs.tag }}
 
       - name: Download Native AOT artifact
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: freeOSD-win-x64-native-aot
           path: dist/native-aot
 
       - name: Download framework-dependent artifact
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: freeOSD-win-x64-framework-dependent
           path: dist/framework-dependent
