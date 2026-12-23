@@ -242,7 +242,7 @@ public sealed partial class ControlViewModel : ObservableObject
             if (_displaySettingsBackend is not null)
             {
                 var hdr = await _displaySettingsBackend.GetHdrStateAsync(monitor.Id);
-                IsHdrEnabled = hdr.IsSupported && hdr.IsEnabled;
+                AdoptHdrEnabled(hdr.IsSupported && hdr.IsEnabled);
                 if (IsHdrEnabled) return;
             }
             var gains = new RgbGainAdjustment(RedRgbGainPercent, GreenRgbGainPercent, BlueRgbGainPercent);
@@ -359,7 +359,7 @@ public sealed partial class ControlViewModel : ObservableObject
         if (_displaySettingsBackend is not null)
         {
             var hdrState = await _displaySettingsBackend.GetHdrStateAsync(monitor.Id);
-            IsHdrEnabled = hdrState.IsSupported && hdrState.IsEnabled;
+            AdoptHdrEnabled(hdrState.IsSupported && hdrState.IsEnabled);
             if (IsHdrEnabled)
             {
                 RgbGainStatus = "当前 HDR 已开启；SDR VCGT RGB 校准不适用于 HDR，请关闭 HDR 后再应用。";

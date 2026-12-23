@@ -77,18 +77,50 @@ public sealed class VcpControlViewModel : ObservableObject
     public ObservableCollection<VcpValueOption> Options { get; }
     public ICommand ApplyCommand { get; }
 
+    /// <summary>
+    /// User intent (slider drag): records the draft value and schedules the debounced hardware
+    /// write. Programmatic code must use <see cref="SetValueCore"/> or the adoption methods
+    /// below so a rebuild can never be mistaken for a user drag. The draft is adopted as the
+    /// confirmed value only after a verified readback (<see cref="SetReadValue"/>).
+    /// </summary>
     public double Value
     {
         get => _value;
         set
         {
             var clamped = Math.Clamp(value, Minimum, Maximum);
-            if (!SetField(ref _value, clamped)) return;
-            OnPropertyChanged(nameof(ValueText));
+            if (!SetValueCore(clamped)) return;
             if (_isContinuous && IsReadable)
             {
                 _owner.OnContinuousValueChanged(this, clamped);
             }
+        }
+    }
+
+    /// <summary>Core write path: backing field + derived notifications only, no hardware intent.</summary>
+    internal bool SetValueCore(double value)
+    {
+        var clamped = Math.Clamp(value, Minimum, Maximum);
+        if (!SetField(ref _value, clamped)) return false;
+        OnPropertyChanged(nameof(ValueText));
+        return true;
+    }
+
+    /// <summary>
+    /// Whether the shown value differs from the last hardware-confirmed value (slider draft in
+    /// flight, or an unapplied discrete selection). Consulted at adoption points
+    /// (<see cref="SetReadValue"/>): a dirty draft is never mirrored over — the confirmed value
+    /// still advances underneath it, and the draft resolves through its own write/apply path or
+    /// an explicit restore-to-confirmed. The control-page rebuild likewise never writes drafts.
+    /// </summary>
+    internal bool HasUnconfirmedDraft
+    {
+        get
+        {
+            if (!TryGetConfirmedValue(out var confirmed)) return false;
+            return _isContinuous
+                ? (uint)Math.Round(_value, MidpointRounding.AwayFromZero) != confirmed
+                : SelectedOption?.Value != confirmed;
         }
     }
 
@@ -115,60 +147,114 @@ public sealed class VcpControlViewModel : ObservableObject
         }
     }
 
+    /// <summary>
+    /// User intent (picker draft): records the selection only; hardware is written by
+    /// <see cref="ApplyCommand"/>. Null assignments are picker write-backs (selection clears
+    /// while collections swap or the window cycles the picker to repaint a localized label) and
+    /// are ignored — clearing happens only through the core path.
+    /// </summary>
     public VcpValueOption? SelectedOption
     {
         get => _selectedOption;
         set
         {
-            if (!SetField(ref _selectedOption, value)) return;
-            if (ApplyCommand is AsyncCommand command) command.RaiseCanExecuteChanged();
+            if (value is null) return;
+            SetSelectedOptionCore(value);
         }
     }
 
-    internal void SetReadValue(uint value)
+    /// <summary>Core write path for the discrete draft: backing field + derived notifications only.</summary>
+    internal void SetSelectedOptionCore(VcpValueOption? value)
     {
-        _confirmedValue = value;
-        _value = _isContinuous ? Math.Clamp(value, Minimum, Maximum) : value;
-        IsReadable = true;
+        if (!SetField(ref _selectedOption, value)) return;
+        if (ApplyCommand is AsyncCommand command) command.RaiseCanExecuteChanged();
+    }
+
+    /// <summary>Unconditional re-read of the discrete selection (picker revert after a failed apply).</summary>
+    internal void RaiseSelectionChanged() => OnPropertyChanged(nameof(SelectedOption));
+
+    /// <summary>Unconditional re-reads of every bound value; used by the owner's single rebuild entry.</summary>
+    internal void NotifyDerivedState()
+    {
         OnPropertyChanged(nameof(Value));
         OnPropertyChanged(nameof(ValueText));
-        if (!_isContinuous)
+        OnPropertyChanged(nameof(SelectedOption));
+        OnPropertyChanged(nameof(IsReadable));
+    }
+
+    /// <summary>
+    /// Adoption point: a hardware readback (or a verified external write) becomes the confirmed
+    /// value. The shown draft mirrors it too — unless a dirty draft is in flight (slider drag
+    /// awaiting its debounced write, unapplied discrete selection): then only the confirmed
+    /// value advances and the draft stays on screen to resolve through its own path (a
+    /// background curve/profile write must not silently swallow the user's drag; the manual
+    /// write paths are unaffected because their completion guard, IsVcpCompletionCurrent,
+    /// already requires draft == requested value before adopting). For discrete controls the
+    /// adopted option is still ensured in <see cref="Options"/> so a later restore finds it.
+    /// </summary>
+    internal void SetReadValue(uint value)
+    {
+        var draftIsDirty = HasUnconfirmedDraft;
+        _confirmedValue = value;
+        var option = !_isContinuous ? EnsureOption(value) : null;
+        if (!draftIsDirty)
         {
-            var option = Options.FirstOrDefault(item => item.Value == value);
-            if (option is null)
-            {
-                option = new VcpValueOption(value, $"当前值 0x{value:X2}（未映射）");
-                Options.Insert(0, option);
-            }
-            SelectedOption = option;
+            SetValueCore(_isContinuous ? Math.Clamp(value, Minimum, Maximum) : value);
+            if (!_isContinuous) SetSelectedOptionCore(option);
         }
+        else if (!_isContinuous)
+        {
+            // The discrete draft lives in _selectedOption; _value is only its hidden mirror of
+            // the confirmed value (the key RestoreSelectedValue looks up). Advance the mirror
+            // without touching the draft selection, or a later cancel-restore would revert to
+            // the pre-adoption value instead of the newly confirmed one.
+            SetValueCore(value);
+        }
+        OnPropertyChanged(nameof(Value));
+        IsReadable = true;
+        _owner.RefreshControlPageState();
+    }
+
+    private VcpValueOption EnsureOption(uint value)
+    {
+        var option = Options.FirstOrDefault(item => item.Value == value);
+        if (option is null)
+        {
+            option = new VcpValueOption(value, $"当前值 0x{value:X2}（未映射）");
+            Options.Insert(0, option);
+        }
+        return option;
     }
 
     internal void RestoreSelectedValue()
     {
-        SelectedOption = Options.FirstOrDefault(option => option.Value == (uint)_value);
+        // Resolve by the confirmed value (the truth), falling back to the hidden mirror only
+        // when nothing is confirmed yet.
+        var target = _confirmedValue ?? (uint)_value;
+        SetSelectedOptionCore(Options.FirstOrDefault(option => option.Value == target));
+        // A failed/cancelled apply can leave the field unchanged (draft already equal), yet the
+        // bound picker must still be told to revert its visual selection.
+        RaiseSelectionChanged();
     }
 
     internal void RestoreConfirmedValue()
     {
         if (!_confirmedValue.HasValue) return;
-        _value = _isContinuous
+        SetValueCore(_isContinuous
             ? Math.Clamp(_confirmedValue.Value, Minimum, Maximum)
-            : _confirmedValue.Value;
+            : _confirmedValue.Value);
         OnPropertyChanged(nameof(Value));
-        OnPropertyChanged(nameof(ValueText));
         if (!_isContinuous) RestoreSelectedValue();
+        _owner.RefreshControlPageState();
     }
 
     internal void MarkValueUnknown()
     {
         _confirmedValue = null;
         IsReadable = false;
-        if (!_isContinuous)
-        {
-            SelectedOption = null;
-        }
+        SetSelectedOptionCore(null);
         OnPropertyChanged(nameof(ValueText));
+        _owner.RefreshControlPageState();
     }
 
     internal bool IsSelectionCurrent(uint value) => _isContinuous

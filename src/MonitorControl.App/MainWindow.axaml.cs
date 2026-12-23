@@ -252,7 +252,10 @@ public partial class MainWindow : Window
         // Raised only after a language intent fully applied (fan-out + refresh), never on the
         // unconditional SelectedLanguageOption re-reads ordinary refreshes emit. The
         // input-source labels are re-read through the selector on selection change, so a
-        // language switch must cycle the selection to repaint the shown label.
+        // language switch must cycle the selection to repaint the shown label. Cycling is
+        // repaint-only: the null write-back between the two assignments is ignored by the
+        // VcpControlViewModel.SelectedOption intent setter, so a concurrent user draft in the
+        // picker can no longer be clobbered to null.
         if (this.FindControl<TKCode.Arc.Combobox>("InputSourcePicker") is { SelectedItem: VcpValueOption selectedInput } inputPicker)
         {
             inputPicker.SelectedItem = null;

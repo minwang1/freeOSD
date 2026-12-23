@@ -75,6 +75,11 @@
 - `App` 不再持有偏好字段，只经 `IAppearanceSettingsApplier` 执行主题与语言意图（先执行、成功才采用）；执行失败不得改变已存选择与文件。
 - 自动变暗的写入权威仍在 Core 策略服务（persist-then-adopt），页面只镜像；不为设置页引入与之并列的第二写入者。
 
+## 控制页面状态（轻量单向流，App 侧）
+
+- 控制页只有一个权威：VM 存储字段（可用显示模式、各 VCP 控件已确认值、已采用 HDR 值与能力标志、试用 id、状态/错误字段），全部派生（面板投影、`Has*`、模式列表与命令状态）只在 `RefreshControlPageState` 重建；控件的公开 setter 只表达用户意图（滑块草稿、离散草稿、模式选择草稿，均忽略 null 回推），读回确认后的采用只发生在具名采用点（`SetReadValue`/`RestoreConfirmedValue`、`AdoptHdrEnabled`），它们写核心字段后自动走同一重建入口。滑块拖动值与离散选择是草稿例外，重建不覆写未确认草稿。完整版经验见 `docs/control-page-unidirectional-data-flow.md`。
+- 本页不持久化：硬件值由设备读回确认，预设保存读已确认值；快照缓存、逐显示器串行门与 15 秒试用双锁域不在本次整理范围、保持原样。
+
 ## Linux/Windows 平台能力
 
 - Core 用例不得根据 OS 名称直接分支。通过后端能力表达可用功能及不可用原因。

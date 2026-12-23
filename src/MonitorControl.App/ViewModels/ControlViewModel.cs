@@ -124,7 +124,6 @@ public sealed partial class ControlViewModel : ObservableObject
     private DisplayMode? _selectedResolutionMode;
     private IReadOnlyList<DisplayMode> _availableDisplayModes = [];
     private string? _availableDisplayModesMonitorId;
-    private bool _updatingModeSelection;
     private string? _activeRefreshRateTrialId;
     private string? _restoreFailureTrialId;
     private CurveScheduler? _curveScheduler;
@@ -241,19 +240,11 @@ public sealed partial class ControlViewModel : ObservableObject
     public ICommand RetryRefreshRateRestoreCommand { get; }
     public ICommand ToggleHdrCommand { get; }
     public bool IsHdrSupported { get => _hdrSupported; private set => SetField(ref _hdrSupported, value); }
+    /// <summary>Core state only; adoption (RGB preview side effects + rebuild) lives in AdoptHdrEnabled.</summary>
     public bool IsHdrEnabled
     {
         get => _hdrEnabled;
-        private set
-        {
-            if (!SetField(ref _hdrEnabled, value)) return;
-            if (ApplyRgbAdjustmentCommand is AsyncCommand command) command.RaiseCanExecuteChanged();
-            if (value)
-            {
-                CancelRgbPreviewDebounce();
-                _ = RestorePendingRgbPreviewAsync();
-            }
-        }
+        private set => SetField(ref _hdrEnabled, value);
     }
     public string HdrStatus { get => Localize(_hdrStatus); private set => SetField(ref _hdrStatus, value); }
     /// <summary>Every saved profile, unfiltered. Rule/default bookkeeping reads this list.</summary>
@@ -694,10 +685,7 @@ public sealed partial class ControlViewModel : ObservableObject
         private set
         {
             if (!SetField(ref _isLoadingRefreshRates, value)) return;
-            OnPropertyChanged(nameof(HasNoRefreshRateModes));
-            OnPropertyChanged(nameof(HasResolutionModes));
-            OnPropertyChanged(nameof(HasNoResolutionModes));
-            RaiseRefreshRateCommandState();
+            RefreshControlPageState();
         }
     }
     public bool CanSetRefreshRate
@@ -706,27 +694,56 @@ public sealed partial class ControlViewModel : ObservableObject
         private set
         {
             if (!SetField(ref _canSetRefreshRate, value)) return;
-            RaiseRefreshRateCommandState();
             OnPropertyChanged(nameof(CanAutomateSelectedProfileDisplayMode));
+            RefreshControlPageState();
         }
     }
+    /// <summary>
+    /// User intent (picker draft): records the selection, then funnels through the rebuild.
+    /// Null is a picker clear write-back and is ignored; clearing happens only through the core
+    /// setter during load/clear rebuilds. A queued write-back carrying the value a concurrent
+    /// rebuild installed is swallowed by the epoch guard.
+    /// </summary>
     public DisplayMode? SelectedRefreshRateMode
     {
         get => _selectedRefreshRateMode;
         set
         {
-            if (!SetField(ref _selectedRefreshRateMode, value)) return;
-            RaiseRefreshRateCommandState();
+            if (value is null) return;
+            var epochAtEntry = Volatile.Read(ref _controlPageRefreshEpoch);
+            lock (_controlPageRefreshGate)
+            {
+                if (_suppressControlPageWriteBack) return;
+                if (epochAtEntry != Volatile.Read(ref _controlPageRefreshEpoch) &&
+                    value.ModeId == _selectedRefreshRateMode?.ModeId)
+                    return;
+                if (!SetField(ref _selectedRefreshRateMode, value)) return;
+                RefreshControlPageState();
+            }
         }
     }
+    /// <summary>
+    /// User intent (picker draft): records the selection and the explanatory status, then the
+    /// rebuild repopulates the refresh-rate list for the new resolution. No cascade lives in
+    /// this setter beyond the funnel; null clear write-backs are ignored (see refresh rate).
+    /// </summary>
     public DisplayMode? SelectedResolutionMode
     {
         get => _selectedResolutionMode;
         set
         {
-            if (!SetField(ref _selectedResolutionMode, value)) return;
-            if (!_updatingModeSelection) PopulateRefreshRatesForResolution(value);
-            RaiseRefreshRateCommandState();
+            if (value is null) return;
+            var epochAtEntry = Volatile.Read(ref _controlPageRefreshEpoch);
+            lock (_controlPageRefreshGate)
+            {
+                if (_suppressControlPageWriteBack) return;
+                if (epochAtEntry != Volatile.Read(ref _controlPageRefreshEpoch) &&
+                    value.ModeId == _selectedResolutionMode?.ModeId)
+                    return;
+                if (!SetField(ref _selectedResolutionMode, value)) return;
+                RefreshRateStatusText = "仅列出所选分辨率下支持的刷新率，按从高到低排列。";
+                RefreshControlPageState();
+            }
         }
     }
     public bool CanSetResolution
@@ -735,8 +752,8 @@ public sealed partial class ControlViewModel : ObservableObject
         private set
         {
             if (!SetField(ref _canSetResolution, value)) return;
-            RaiseRefreshRateCommandState();
             OnPropertyChanged(nameof(CanAutomateSelectedProfileDisplayMode));
+            RefreshControlPageState();
         }
     }
     public string? ResolutionError
@@ -832,8 +849,9 @@ public sealed partial class ControlViewModel : ObservableObject
                 }
             }
 
-            OnPropertyChanged(nameof(HasRefreshRateRestoreFailure));
-            RaiseRefreshRateCommandState();
+            // The coordinator raises this on its worker thread and we marshal here, so the
+            // status/error fields above are written before the single control-page rebuild.
+            RefreshControlPageState();
         });
     }
 
@@ -862,6 +880,14 @@ public sealed partial class ControlViewModel : ObservableObject
                 StatusText = $"正在读取 {value.Name}…";
             }
             RaiseSelectionProperties();
+            try
+            {
+                RefreshControlPageState();
+            }
+            catch (Exception exception)
+            {
+                DiagnosticLog.Write("ERROR", "control.page.refresh.failed", $"monitor={value?.Id.Value}; error={exception.Message}");
+            }
             OnPropertyChanged(nameof(CanChangeMonitorSelection));
             try
             {
@@ -905,9 +931,10 @@ public sealed partial class ControlViewModel : ObservableObject
         {
             if (!SetField(ref _isLoading, value)) return;
             OnPropertyChanged(nameof(HasNoMonitors));
-            OnPropertyChanged(nameof(HasNoContinuousControls));
             OnPropertyChanged(nameof(ConnectionStatus));
             OnPropertyChanged(nameof(IsConnected));
+            // HasNoContinuousControls is a control-page derived flag; the rebuild owns it.
+            RefreshControlPageState();
         }
     }
 
@@ -1442,7 +1469,7 @@ public sealed partial class ControlViewModel : ObservableObject
         ClearControls();
         foreach (var control in continuous) ContinuousControls.Add(control);
         foreach (var control in discrete) DiscreteControls.Add(control);
-        NotifyControlSummaryChanged();
+        RefreshControlPageState();
         StatusText = string.IsNullOrWhiteSpace(capabilities.RawCapabilities)
             ? $"{monitor.Name} 本次未能读取 DDC/CI 能力列表，曲线保持暂停；请稍后重新扫描。"
             : $"已读取 {monitor.Name} 的显示器能力。";
@@ -1549,7 +1576,7 @@ public sealed partial class ControlViewModel : ObservableObject
         ClearRefreshRateModes();
         if (_displaySettingsBackend is null)
         {
-            OnPropertyChanged(nameof(HasRefreshRateSection));
+            RefreshControlPageState();
             return;
         }
 
@@ -1590,17 +1617,18 @@ public sealed partial class ControlViewModel : ObservableObject
                 var hdrState = await _displaySettingsBackend.GetHdrStateAsync(monitor.Id);
                 hdrStateMs = hdrClock.ElapsedMilliseconds;
                 IsHdrSupported = hdrState.IsSupported;
-                IsHdrEnabled = hdrState.IsEnabled;
+                AdoptHdrEnabled(hdrState.IsEnabled);
                 HdrStatus = IsHdrSupported ? (IsHdrEnabled ? "HDR 已开启。" : "HDR 已关闭。") : "当前显示器不支持 HDR。";
             }
             else HdrStatus = "当前显示器或连接路径不支持 HDR 控制。";
-            if (ToggleHdrCommand is AsyncCommand hdrCommand) hdrCommand.RaiseCanExecuteChanged();
+            RefreshControlPageState();
             if (capabilities.EnumerateDisplayModes != CapabilityAvailability.Supported)
             {
                 RefreshRateStatusText = capabilities.EnumerateDisplayModes == CapabilityAvailability.Unsupported
                     ? "当前显示器或平台不支持查询显示模式。"
                     : "当前无法查询显示模式。";
                 ResolutionStatusText = RefreshRateStatusText;
+                RefreshControlPageState();
                 return;
             }
 
@@ -1640,31 +1668,15 @@ public sealed partial class ControlViewModel : ObservableObject
                 RebuildProfileSettingItems(SelectedProfile);
                 NotifyProfilesPageDerivedState();
             }
-            foreach (var mode in allModes
-                         .GroupBy(mode => (mode.Width, mode.Height, mode.BitsPerPixel))
-                         .Select(group => group.OrderByDescending(mode => mode.IsCurrent).First())
-                         .OrderByDescending(mode => mode.IsCurrent)
-                         .ThenByDescending(mode => mode.Width)
-                         .ThenByDescending(mode => mode.Height))
-            {
-                ResolutionModes.Add(mode);
-            }
-
-            OnPropertyChanged(nameof(HasRefreshRateModes));
-            OnPropertyChanged(nameof(HasNoRefreshRateModes));
-            OnPropertyChanged(nameof(HasResolutionModes));
-            OnPropertyChanged(nameof(HasNoResolutionModes));
-            _updatingModeSelection = true;
-            SelectedResolutionMode = ResolutionModes.FirstOrDefault(mode => mode.IsCurrent)
-                ?? ResolutionModes.FirstOrDefault();
-            _updatingModeSelection = false;
-            PopulateRefreshRatesForResolution(SelectedResolutionMode);
+            // The rebuild derives both bound lists and their selections from the stored modes.
+            RefreshControlPageState();
             RefreshRateStatusText = CanSetRefreshRate
                 ? "选择分辨率后显示该分辨率支持的刷新率。选择后可先试用 15 秒。"
                 : "当前平台可读取刷新率，但不支持修改。";
             ResolutionStatusText = CanSetResolution
                 ? "系统支持的分辨率按从高到低排列。"
                 : "当前平台不支持修改分辨率。";
+            RefreshControlPageState();
         }
         catch (Exception exception)
         {
@@ -1676,6 +1688,7 @@ public sealed partial class ControlViewModel : ObservableObject
                 ResolutionError = exception.Message;
                 RefreshRateStatusText = "读取刷新率失败。";
                 ResolutionStatusText = "读取分辨率失败。";
+                RefreshControlPageState();
             }
         }
         finally

@@ -485,7 +485,7 @@ public sealed partial class ControlViewModel : ObservableObject
                         // IsHdrEnabled describes the selected monitor only; a background target
                         // must not overwrite the value shown for the monitor being viewed.
                         if (IsTargetSelected() && result.AppliedValue is { } appliedHdr && appliedHdr.TryGetToggle(out var isEnabled))
-                            IsHdrEnabled = isEnabled;
+                            AdoptHdrEnabled(isEnabled);
                         DiagnosticLog.Write("INFO", "profile.hdr.apply.completed", $"profile={profile.Name}; hdr={result.AppliedValue}; automation={skipInputSource}");
                     }
                     else if (candidateKey.SettingId.Kind is SettingKind.Vcp)

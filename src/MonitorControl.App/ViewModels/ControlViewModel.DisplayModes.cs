@@ -34,6 +34,7 @@ public sealed partial class ControlViewModel : ObservableObject
         if (_displaySettingsBackend is null || monitor is null || !IsHdrSupported) return;
         var requested = !IsHdrEnabled;
         HdrStatus = requested ? "正在开启 HDR…" : "正在关闭 HDR…";
+        RefreshControlPageState();
         DiagnosticLog.Write("INFO", "display.hdr.change.started", $"enabled={requested}");
 
         // HDR 同样是一次性手动命令：直接下发，不登记候选、不参与仲裁。
@@ -44,8 +45,9 @@ public sealed partial class ControlViewModel : ObservableObject
 
         if (result.AppliedValue is { } applied && applied.TryGetToggle(out var actual))
         {
-            IsHdrEnabled = actual;
+            AdoptHdrEnabled(actual);
             HdrStatus = actual == requested ? (requested ? "HDR 已开启。" : "HDR 已关闭。") : "Windows 返回成功，但 HDR 状态读回不匹配。";
+            RefreshControlPageState();
             DiagnosticLog.Write(actual == requested ? "INFO" : "WARN", "display.hdr.change.readback", $"requested={requested} actual={actual}");
             return;
         }
@@ -53,24 +55,8 @@ public sealed partial class ControlViewModel : ObservableObject
         HdrStatus = result.Outcome == SettingWriteOutcome.Masked
             ? $"HDR 未写入：{result.Message}"
             : $"HDR 设置失败：{result.Message}";
+        RefreshControlPageState();
         DiagnosticLog.Write("WARN", "display.hdr.change.failed", $"requested={requested} outcome={result.Outcome} message={result.Message}");
-    }
-
-    private void PopulateRefreshRatesForResolution(DisplayMode? resolution)
-    {
-        var previousSelection = SelectedRefreshRateMode;
-        RefreshRateModes.Clear();
-        var rates = resolution is null
-            ? []
-            : _availableDisplayModes.Where(mode => mode.Width == resolution.Width && mode.Height == resolution.Height && mode.BitsPerPixel == resolution.BitsPerPixel)
-                .OrderByDescending(mode => mode.RefreshRateNumerator / (double)Math.Max(1, mode.RefreshRateDenominator)).ToArray();
-        foreach (var rate in rates) RefreshRateModes.Add(rate);
-        OnPropertyChanged(nameof(HasRefreshRateModes));
-        OnPropertyChanged(nameof(HasNoRefreshRateModes));
-        var currentRate = rates.FirstOrDefault(mode => mode.IsCurrent);
-        SelectedRefreshRateMode = currentRate ?? FindNearestRefreshRate(rates, previousSelection) ?? rates.FirstOrDefault();
-        RefreshRateStatusText = "仅列出所选分辨率下支持的刷新率，按从高到低排列。";
-        RaiseRefreshRateCommandState();
     }
 
     private static DisplayMode? FindNearestRefreshRate(
@@ -136,7 +122,7 @@ public sealed partial class ControlViewModel : ObservableObject
                 monitor.Id, mode, TimeSpan.FromSeconds(15), changeKind);
             DiagnosticLog.Write("INFO", "display.mode.trial.started", $"kind={changeKind} previous={trial.Trial.PreviousMode.Width}x{trial.Trial.PreviousMode.Height}@{trial.Trial.PreviousMode.RefreshRateHz} requested={trial.Trial.RequestedMode.Width}x{trial.Trial.RequestedMode.Height}@{trial.Trial.RequestedMode.RefreshRateHz}");
             _activeRefreshRateTrialId = trial.Trial.TrialId;
-            RaiseRefreshRateCommandState();
+            RefreshControlPageState();
 
             // 自动来源（应用自动化）不做人工确认，改为读回校验目标模式是否真的生效。
             var keep = autoConfirm
@@ -190,8 +176,7 @@ public sealed partial class ControlViewModel : ObservableObject
         finally
         {
             _activeRefreshRateTrialId = null;
-            OnPropertyChanged(nameof(HasRefreshRateRestoreFailure));
-            RaiseRefreshRateCommandState();
+            RefreshControlPageState();
             _displayModeApplyGate.Release();
         }
     }
@@ -267,8 +252,7 @@ public sealed partial class ControlViewModel : ObservableObject
         }
         finally
         {
-            OnPropertyChanged(nameof(HasRefreshRateRestoreFailure));
-            if (RetryRefreshRateRestoreCommand is AsyncCommand command) command.RaiseCanExecuteChanged();
+            RefreshControlPageState();
         }
     }
 
@@ -303,23 +287,19 @@ public sealed partial class ControlViewModel : ObservableObject
             NotifyProfilesPageDerivedState();
         }
         IsLoadingRefreshRates = false;
-        RefreshRateModes.Clear();
-        ResolutionModes.Clear();
-        SelectedRefreshRateMode = null;
-        SelectedResolutionMode = null;
+        // Bound lists and selections are derived: the rebuild (stamp changed because
+        // _availableDisplayModes was just replaced) clears them and nulls selections via cores.
+        RefreshControlPageState();
         CanSetRefreshRate = false;
         CanSetResolution = false;
         IsHdrSupported = false;
-        IsHdrEnabled = false;
+        AdoptHdrEnabled(false);
         HdrStatus = "请先选择显示器。";
         RefreshRateError = null;
         ResolutionError = null;
         RefreshRateStatusText = _displaySettingsBackend is null ? "" : "请先选择显示器。";
         ResolutionStatusText = _displaySettingsBackend is null ? "" : "请先选择显示器。";
-        OnPropertyChanged(nameof(HasRefreshRateModes));
-        OnPropertyChanged(nameof(HasNoRefreshRateModes));
-        OnPropertyChanged(nameof(HasResolutionModes));
-        OnPropertyChanged(nameof(HasNoResolutionModes));
+        RefreshControlPageState();
     }
 
     public static string DescribeRefreshRate(DisplayMode mode) =>
