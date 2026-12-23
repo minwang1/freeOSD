@@ -403,6 +403,11 @@ public sealed partial class ControlViewModel
                 SafeNotify("option", option.NotifyLocalizationChanged);
         }
 
+        // The control page's derived flags and per-control selections are re-read through its
+        // single rebuild entry, so a language switch repaints picker labels from the same
+        // funnel every other flow uses (the window's selection cycle then only repaints).
+        SafeNotify("control-page", RefreshControlPageState);
+
         // The curve page binds channel, chart and automatic-curve view models as list item data
         // contexts, so the root notification above never reaches them.
         foreach (var curve in Curves)

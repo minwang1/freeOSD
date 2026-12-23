@@ -89,15 +89,8 @@ public sealed partial class ControlViewModel : ObservableObject
     {
         ContinuousControls.Clear();
         DiscreteControls.Clear();
-        NotifyControlSummaryChanged();
-    }
-
-    private void NotifyControlSummaryChanged()
-    {
-        OnPropertyChanged(nameof(HasContinuousControls));
-        OnPropertyChanged(nameof(ControlPanelContinuousControls));
-        OnPropertyChanged(nameof(HasNoContinuousControls));
-        OnPropertyChanged(nameof(HasInputSource));
+        // Derived control-page summaries are raised by RefreshControlPageState, which every
+        // load path calls right after repopulating these collections.
     }
 
     private void RaiseSelectionProperties()
@@ -106,7 +99,6 @@ public sealed partial class ControlViewModel : ObservableObject
         OnPropertyChanged(nameof(HasNoMonitors));
         OnPropertyChanged(nameof(ConnectionStatus));
         OnPropertyChanged(nameof(IsConnected));
-        OnPropertyChanged(nameof(HasNoContinuousControls));
         if (RefreshDisplayColorProfilesCommand is AsyncCommand refresh) refresh.RaiseCanExecuteChanged();
         if (ImportDisplayColorProfileCommand is AsyncCommand import) import.RaiseCanExecuteChanged();
         if (DeleteGeneratedRgbProfileCommand is AsyncCommand delete) delete.RaiseCanExecuteChanged();
